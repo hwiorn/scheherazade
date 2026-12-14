@@ -280,6 +280,11 @@ fn sync_index_with_mode(
         // so concurrent read-only queries never report stale=false on a partial index.
         store.set_meta("sync_in_progress", "1")?;
         store.set_meta("last_sync_ts", "0")?;
+        if policy_mismatch {
+            // Invalidate old extraction policy before committing partial batches so a crash
+            // mid-transition cannot leave a mixed-policy index marked as complete.
+            store.set_meta("extraction_policy_version", "")?;
+        }
     }
 
     // Bounded-memory chunked parallel extraction: at most BATCH_COMMIT_SIZE files in RAM at once

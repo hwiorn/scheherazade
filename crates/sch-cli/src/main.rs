@@ -223,12 +223,12 @@ async fn main() -> Result<()> {
                             f.stale_files.push("<indexing_in_progress>".to_string());
                         }
                     }
-                    // Prefer exact file-path lookup when target is a file so large files aren't truncated to 20 partial hits
-                    let file_syms = store.get_symbols_in_file(&target)?;
+                    // Resolve target symbols from the exact same loaded graph snapshot
+                    let file_syms = eng.symbols_in_file(&target);
                     let syms = if !file_syms.is_empty() {
                         file_syms
                     } else {
-                        store.search_symbols(&target, 20)?
+                        eng.search_symbols_in_snapshot(&target, 20)
                     };
                     let reports: Vec<_> = syms
                         .iter()

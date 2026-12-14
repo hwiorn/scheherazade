@@ -71,6 +71,52 @@ impl GraphEngine {
         Ok((Self::from_parts(snap.symbols, snap.edges), stale))
     }
 
+    /// Resolve all symbols belonging to `rel_path` from the already-loaded snapshot.
+    pub fn symbols_in_file(&self, rel_path: &str) -> Vec<SymbolRecord> {
+        let mut hits: Vec<SymbolRecord> = self
+            .symbols
+            .values()
+            .filter(|s| s.file_path == rel_path)
+            .cloned()
+            .collect();
+        hits.sort_by_key(|s| s.start_line);
+        hits
+    }
+
+    /// Search symbols by name, signature, or fqname directly inside the already-loaded snapshot
+    /// so symbol IDs are guaranteed to match the graph edges from the same transaction.
+    pub fn search_symbols_in_snapshot(&self, query: &str, limit: usize) -> Vec<SymbolRecord> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let q_lower = query.to_lowercase();
+        let mut hits: Vec<SymbolRecord> = self
+            .symbols
+            .values()
+            .filter(|s| {
+                s.name.to_lowercase().contains(&q_lower)
+                    || s.signature.to_lowercase().contains(&q_lower)
+                    || s.fqname.to_lowercase().contains(&q_lower)
+            })
+            .cloned()
+            .collect();
+        hits.sort_by(|a, b| {
+            let a_exact = a.name == query;
+            let b_exact = b.name == query;
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| {
+                    b.deprioritize_weight
+                        .partial_cmp(&a.deprioritize_weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
     fn degree(&self, id: i64) -> usize {
         self.outgoing.get(&id).map_or(0, Vec::len) + self.incoming.get(&id).map_or(0, Vec::len)
     }

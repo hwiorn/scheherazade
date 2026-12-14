@@ -298,9 +298,21 @@ impl McpServer {
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
 
                 let mut store = self.store.lock().await;
-                let freshness = sync_index(&self.config, &mut store)?;
-                let syms = store.search_symbols(query, limit)?;
-                let eng = GraphEngine::from_store(&store)?;
+                let mut freshness = sync_index(&self.config, &mut store)?;
+                let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                if snap_stale {
+                    freshness.stale = true;
+                    if !freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>")
+                    {
+                        freshness
+                            .stale_files
+                            .push("<indexing_in_progress>".to_string());
+                    }
+                }
+                let syms = eng.search_symbols_in_snapshot(query, limit);
 
                 let mut items = Vec::new();
                 let mut total_bytes = 0usize;
