@@ -126,7 +126,18 @@ pub fn extract_pdf(path: &Path) -> Result<Vec<DocLine>> {
     Ok(out)
 }
 
-fn extract_xml_text_nodes(xml: &str, text_tags: &[&str], break_tags: &[&str]) -> Vec<String> {
+fn natural_num_key(name: &str) -> (usize, String) {
+    let digits: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
+    let num = digits.parse::<usize>().unwrap_or(0);
+    (num, name.to_string())
+}
+
+fn extract_xml_text_nodes(
+    xml: &str,
+    text_tags: &[&str],
+    break_tags: &[&str],
+    keep_empty: bool,
+) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut lines = Vec::new();
@@ -146,6 +157,11 @@ fn extract_xml_text_nodes(xml: &str, text_tags: &[&str], break_tags: &[&str]) ->
                     current.push_str(&t);
                 }
             }
+            Ok(Event::CData(e)) => {
+                if in_text {
+                    current.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
             Ok(Event::End(ref e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if text_tags.iter().any(|&t| t == name) {
@@ -153,7 +169,7 @@ fn extract_xml_text_nodes(xml: &str, text_tags: &[&str], break_tags: &[&str]) ->
                 }
                 if break_tags.iter().any(|&t| t == name) {
                     let trimmed = current.trim().to_string();
-                    if !trimmed.is_empty() {
+                    if keep_empty || !trimmed.is_empty() {
                         lines.push(trimmed);
                     }
                     current.clear();
@@ -177,7 +193,7 @@ pub fn extract_docx(path: &Path) -> Result<Vec<DocLine>> {
     archive
         .by_name("word/document.xml")?
         .read_to_string(&mut xml)?;
-    let paras = extract_xml_text_nodes(&xml, &["t"], &["p"]);
+    let paras = extract_xml_text_nodes(&xml, &["t"], &["p"], false);
     Ok(paras
         .into_iter()
         .enumerate()
@@ -197,14 +213,14 @@ pub fn extract_pptx(path: &Path) -> Result<Vec<DocLine>> {
         .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
         .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
         .collect();
-    slide_names.sort();
+    slide_names.sort_by_key(|n| natural_num_key(n));
 
     let mut out = Vec::new();
     let mut line_no = 1u32;
     for (idx, name) in slide_names.iter().enumerate() {
         let mut xml = String::new();
         archive.by_name(name)?.read_to_string(&mut xml)?;
-        for para in extract_xml_text_nodes(&xml, &["t"], &["p"]) {
+        for para in extract_xml_text_nodes(&xml, &["t"], &["p"], false) {
             out.push(DocLine {
                 line_no,
                 page_or_sheet: format!("slide-{}", idx + 1),
@@ -221,19 +237,19 @@ pub fn extract_xlsx(path: &Path) -> Result<Vec<DocLine>> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;
 
-    // Parse sharedStrings.xml if present
+    // Parse sharedStrings.xml preserving empty <si> entries so numeric indices never shift
     let mut shared_strings = Vec::new();
     if let Ok(mut ss_entry) = archive.by_name("xl/sharedStrings.xml") {
         let mut xml = String::new();
         ss_entry.read_to_string(&mut xml)?;
-        shared_strings = extract_xml_text_nodes(&xml, &["t"], &["si"]);
+        shared_strings = extract_xml_text_nodes(&xml, &["t"], &["si"], true);
     }
 
     let mut sheet_names: Vec<String> = (0..archive.len())
         .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
         .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
         .collect();
-    sheet_names.sort();
+    sheet_names.sort_by_key(|n| natural_num_key(n));
 
     let mut out = Vec::new();
     let mut line_no = 1u32;
@@ -309,14 +325,14 @@ pub fn extract_hwpx(path: &Path) -> Result<Vec<DocLine>> {
         .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
         .filter(|n| n.starts_with("Contents/section") && n.ends_with(".xml"))
         .collect();
-    sections.sort();
+    sections.sort_by_key(|n| natural_num_key(n));
 
     let mut out = Vec::new();
     let mut line_no = 1u32;
     for (idx, name) in sections.iter().enumerate() {
         let mut xml = String::new();
         archive.by_name(name)?.read_to_string(&mut xml)?;
-        for para in extract_xml_text_nodes(&xml, &["t"], &["p"]) {
+        for para in extract_xml_text_nodes(&xml, &["t"], &["p"], false) {
             out.push(DocLine {
                 line_no,
                 page_or_sheet: format!("section-{idx}"),

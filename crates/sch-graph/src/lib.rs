@@ -123,6 +123,13 @@ impl GraphEngine {
     }
 
     pub fn shortest_path(&self, src_id: i64, dst_id: i64) -> PathResult {
+        if !self.symbols.contains_key(&src_id) || !self.symbols.contains_key(&dst_id) {
+            return PathResult {
+                found: false,
+                nodes: Vec::new(),
+                weakest_confidence: 0.0,
+            };
+        }
         if src_id == dst_id {
             return PathResult {
                 found: true,

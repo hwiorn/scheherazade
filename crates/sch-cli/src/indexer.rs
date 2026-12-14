@@ -1,26 +1,30 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use ignore::WalkBuilder;
-use sch_ast::ExtractedEdgeHint;
 use sch_core::{
     Config, EdgeProvenance, EdgeRecord, FileKind, FreshnessEnvelope, compute_blake3, compute_rev,
-    detect_language, stat_file,
+    detect_language, safe_resolve_path, stat_file,
 };
 use sch_graph::GraphEngine;
 use sch_store::Store;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per file cap
 
 /// Incrementally synchronize the SQLite index with the working tree using daemonless stat checks.
+/// Prunes deleted/ignored files, extracts before committing atomically, and resolves edges from
+/// persistent `edge_hints` so unchanged callers never lose edges when callees are re-indexed.
 pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
     let mut existing: HashMap<String, (i64, i64, u64, i64, u64)> = HashMap::new();
     for f in store.list_files()? {
         existing.insert(f.path, (f.id, f.mtime_ns, f.size, f.ctime_ns, f.inode));
     }
 
+    let mut live_paths = HashSet::new();
+    let mut walk_had_errors = false;
     let mut stale_files = Vec::new();
-    let mut all_edge_hints: Vec<(String, Vec<ExtractedEdgeHint>)> = Vec::new();
+    let force_backfill = store.needs_edge_hints_backfill()?;
+    let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
 
     let walker = WalkBuilder::new(&config.project_root)
         .hidden(false)
@@ -34,7 +38,11 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         })
         .build();
 
-    for entry in walker.flatten() {
+    for entry_res in walker {
+        let Ok(entry) = entry_res else {
+            walk_had_errors = true;
+            continue;
+        };
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
@@ -44,13 +52,16 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let Ok(st) = stat_file(abs_path) else {
+            walk_had_errors = true;
             continue;
         };
         if st.size > MAX_INDEX_FILE_BYTES {
             continue;
         }
+        live_paths.insert(rel_str.clone());
 
-        if let Some(&(_, old_mtime, old_size, old_ctime, old_inode)) = existing.get(&rel_str)
+        if !force_backfill
+            && let Some(&(_, old_mtime, old_size, old_ctime, old_inode)) = existing.get(&rel_str)
             && old_mtime == st.mtime_ns
             && old_size == st.size
             && old_ctime == st.ctime_ns
@@ -59,44 +70,66 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
             continue;
         }
 
-        stale_files.push(rel_str.clone());
         let (kind, lang) = detect_language(abs_path);
         let Ok(bytes) = std::fs::read(abs_path) else {
             continue;
         };
         let hash = compute_blake3(&bytes);
         let rev = compute_rev(&bytes);
-        let file_id = store.upsert_file(&rel_str, kind, &lang, &st, &hash, &rev)?;
 
+        // Extract FIRST, then commit file + symbols/doc_lines atomically so failed parses never advance rev.
         match kind {
             FileKind::Code => {
                 if let Ok(src) = String::from_utf8(bytes) {
                     let weight = config.deprioritize_weight_for(&rel_str, false);
-                    if let Ok(ext) = sch_ast::extract_file(file_id, &rel_str, &lang, &src, weight) {
-                        let _ = store.replace_file_symbols(file_id, &rel_str, &ext.symbols);
-                        if !ext.edge_hints.is_empty() {
-                            all_edge_hints.push((rel_str.clone(), ext.edge_hints));
-                        }
+                    if let Ok(ext) = sch_ast::extract_file(0, &rel_str, &lang, &src, weight) {
+                        let hints: Vec<_> = ext
+                            .edge_hints
+                            .into_iter()
+                            .map(|h| (h.src_name, h.dst_name, h.kind))
+                            .collect();
+                        store.commit_code_file(
+                            &rel_str,
+                            &lang,
+                            &st,
+                            &hash,
+                            &rev,
+                            &ext.symbols,
+                            &hints,
+                        )?;
+                        stale_files.push(rel_str);
+                        code_changed = true;
                     }
                 }
             }
             FileKind::Doc => {
                 if let Ok(lines) = sch_docs::extract_document(abs_path) {
-                    let _ = store.replace_doc_lines(file_id, &rel_str, &lines);
+                    store.commit_doc_file(&rel_str, kind, &lang, &st, &hash, &rev, &lines)?;
+                    stale_files.push(rel_str);
                 }
             }
             FileKind::Config => {
                 if let Ok(src) = String::from_utf8(bytes)
                     && let Ok(lines) = sch_docs::extract_plain(&src)
                 {
-                    let _ = store.replace_doc_lines(file_id, &rel_str, &lines);
+                    store.commit_doc_file(&rel_str, kind, &lang, &st, &hash, &rev, &lines)?;
+                    stale_files.push(rel_str);
                 }
             }
         }
     }
 
-    // Resolve AST call edges across indexed symbols
-    if !all_edge_hints.is_empty() {
+    // Prune deleted / newly ignored files when walk completed cleanly
+    if !walk_had_errors {
+        let pruned = store.prune_missing_files(&live_paths)?;
+        if !pruned.is_empty() {
+            code_changed = true;
+            stale_files.extend(pruned);
+        }
+    }
+
+    // Re-resolve ALL cross-file extracted edges from persistent edge_hints so unchanged callers keep edges
+    if code_changed {
         let syms = store.all_symbols()?;
         let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
         let mut by_file_and_name: HashMap<(String, String), i64> = HashMap::new();
@@ -105,32 +138,34 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
             by_file_and_name.insert((s.file_path, s.name), s.id);
         }
 
-        for (file_path, hints) in all_edge_hints {
-            for h in hints {
-                let Some(&src_id) = by_file_and_name.get(&(file_path.clone(), h.src_name)) else {
-                    continue;
-                };
-                if let Some(targets) = by_name.get(&h.dst_name) {
-                    for &dst_id in targets.iter().take(4) {
-                        if dst_id != src_id {
-                            let _ = store.upsert_edge(&EdgeRecord {
-                                src_id,
-                                dst_id,
-                                kind: h.kind,
-                                provenance: EdgeProvenance::Extracted,
-                                confidence: if targets.len() == 1 { 0.95 } else { 0.7 },
-                            });
-                        }
+        let hints = store.all_edge_hints()?;
+        let mut resolved = Vec::new();
+        for h in hints {
+            let Some(&src_id) = by_file_and_name.get(&(h.file_path, h.src_name)) else {
+                continue;
+            };
+            if let Some(targets) = by_name.get(&h.dst_name) {
+                let conf = if targets.len() == 1 { 0.95 } else { 0.7 };
+                for &dst_id in targets.iter().take(4) {
+                    if dst_id != src_id {
+                        resolved.push(EdgeRecord {
+                            src_id,
+                            dst_id,
+                            kind: h.kind,
+                            provenance: EdgeProvenance::Extracted,
+                            confidence: conf,
+                        });
                     }
                 }
             }
         }
-    }
+        store.replace_extracted_edges(&resolved)?;
 
-    if !stale_files.is_empty() {
         let eng = GraphEngine::from_store(store)?;
         let comms = eng.detect_communities();
-        let _ = store.save_communities(&comms);
+        store.save_communities(&comms)?;
+        store.set_meta("edge_hints_migrated", "1")?;
+        store.set_meta("graph_dirty", "0")?;
     }
 
     Ok(FreshnessEnvelope {
@@ -145,7 +180,10 @@ pub fn read_file_lines_range(
     start_line: usize,
     end_line: usize,
 ) -> Result<(String, usize)> {
-    let abs = project_root.join(rel_path);
+    if start_line == 0 || start_line > end_line {
+        bail!("invalid line range [{start_line}, {end_line}]: must satisfy 1 <= start <= end");
+    }
+    let abs = safe_resolve_path(project_root, rel_path)?;
     let content = std::fs::read_to_string(&abs)?;
     let full_len = content.len();
     let lines: Vec<&str> = content.lines().collect();

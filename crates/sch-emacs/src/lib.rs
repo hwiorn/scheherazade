@@ -57,21 +57,31 @@ pub struct EdiffDecision {
     pub final_content: Option<String>,
 }
 
+type OutboundChannel = (u64, mpsc::UnboundedSender<String>);
+
 pub struct EmacsBridge {
     pub socket_path: PathBuf,
+    db_path: Option<PathBuf>,
     context: Arc<Mutex<EmacsContextSnapshot>>,
-    outbound_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    outbound_tx: Arc<Mutex<Option<OutboundChannel>>>,
+    next_conn_id: Arc<std::sync::atomic::AtomicU64>,
     pending_reviews: Arc<Mutex<HashMap<String, oneshot::Sender<EdiffDecision>>>>,
     events_tx: broadcast::Sender<String>,
 }
 
 impl EmacsBridge {
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::with_db(socket_path, None)
+    }
+
+    pub fn with_db(socket_path: PathBuf, db_path: Option<PathBuf>) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             socket_path,
+            db_path,
             context: Arc::new(Mutex::new(EmacsContextSnapshot::default())),
             outbound_tx: Arc::new(Mutex::new(None)),
+            next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             pending_reviews: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
         }
@@ -95,6 +105,17 @@ impl EmacsBridge {
             std::fs::create_dir_all(parent)?;
         }
         if self.socket_path.exists() {
+            // Probe existing socket first so a secondary dashboard never unlinks an active MCP socket
+            if tokio::net::UnixStream::connect(&self.socket_path)
+                .await
+                .is_ok()
+            {
+                info!(
+                    socket = %self.socket_path.display(),
+                    "active Scheherazade Emacs IPC socket already running; reusing"
+                );
+                return Ok(());
+            }
             let _ = std::fs::remove_file(&self.socket_path);
         }
         let listener = UnixListener::bind(&self.socket_path).with_context(|| {
@@ -108,12 +129,13 @@ impl EmacsBridge {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let bridge = Arc::clone(&self);
+                let conn_id = bridge
+                    .next_conn_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-                    *bridge.outbound_tx.lock().await = Some(tx);
-                    bridge.context.lock().await.connected = true;
-                    bridge.emit_event("emacs: connected via Unix Domain Socket");
+                    let mut registered = false;
 
                     let writer_task = tokio::spawn(async move {
                         while let Some(msg) = rx.recv().await {
@@ -130,14 +152,40 @@ impl EmacsBridge {
                     let mut lines = BufReader::new(reader).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                            let is_valid_rpc = val.get("jsonrpc").and_then(|v| v.as_str())
+                                == Some("2.0")
+                                && val.get("method").and_then(|v| v.as_str()).is_some_and(|m| {
+                                    matches!(
+                                        m,
+                                        "context/update"
+                                            | "context/pin"
+                                            | "context/clear_pins"
+                                            | "ediff/decision"
+                                    )
+                                });
+                            if !is_valid_rpc {
+                                continue;
+                            }
+                            // Promote to active Emacs session ONLY after first valid Scheherazade JSON-RPC 2.0 frame
+                            if !registered {
+                                *bridge.outbound_tx.lock().await = Some((conn_id, tx.clone()));
+                                bridge.context.lock().await.connected = true;
+                                bridge.emit_event("emacs: connected via Unix Domain Socket");
+                                registered = true;
+                            }
                             bridge.handle_incoming_rpc(val).await;
                         }
                     }
 
                     writer_task.abort();
-                    bridge.context.lock().await.connected = false;
-                    *bridge.outbound_tx.lock().await = None;
-                    bridge.emit_event("emacs: disconnected");
+                    if registered {
+                        let mut guard = bridge.outbound_tx.lock().await;
+                        if guard.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                            *guard = None;
+                            bridge.context.lock().await.connected = false;
+                            bridge.emit_event("emacs: disconnected");
+                        }
+                    }
                 });
             }
         });
@@ -177,6 +225,15 @@ impl EmacsBridge {
                         "ediff: review {} -> {}",
                         decision.review_id, decision.status
                     ));
+                    if let Some(ref db_path) = self.db_path
+                        && let Ok(store) = Store::open(db_path)
+                    {
+                        let _ = store.update_ediff_review(
+                            &decision.review_id,
+                            &decision.status,
+                            decision.final_content.as_deref(),
+                        );
+                    }
                     if let Some(tx) = self
                         .pending_reviews
                         .lock()
@@ -193,7 +250,7 @@ impl EmacsBridge {
 
     pub async fn send_rpc(&self, method: &str, params: Value) -> Result<bool> {
         let guard = self.outbound_tx.lock().await;
-        if let Some(ref tx) = *guard {
+        if let Some((_, ref tx)) = *guard {
             let payload = serde_json::to_string(&json!({
                 "jsonrpc": "2.0",
                 "method": method,
@@ -340,7 +397,7 @@ async fn handle_index(State(st): State<HttpState>) -> Html<String> {
 }
 
 async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
-    if let Ok(store) = Store::open(&st.db_path) {
+    if let Ok(store) = Store::open_readonly(&st.db_path) {
         let index = store.get_stats().ok();
         let savings = store.get_savings().ok();
         let emacs = st.bridge.get_context().await;
@@ -351,7 +408,7 @@ async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
 }
 
 async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
-    if let Ok(store) = Store::open(&st.db_path) {
+    if let Ok(store) = Store::open_readonly(&st.db_path) {
         let syms = store.all_symbols().unwrap_or_default();
         let edges = store.all_edges().unwrap_or_default();
         let mut deg: HashMap<i64, usize> = HashMap::new();
@@ -387,12 +444,13 @@ async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
 }
 
 async fn handle_emacs_open(State(st): State<HttpState>, Json(req): Json<OpenReq>) -> Json<Value> {
-    let msg = st
-        .bridge
-        .open_in_emacs(&req.file_path, req.line)
-        .await
-        .unwrap_or_else(|e| e.to_string());
-    Json(json!({ "ok": true, "message": msg }))
+    match st.bridge.open_in_emacs(&req.file_path, req.line).await {
+        Ok(msg) => {
+            let ok = !msg.starts_with("emacs not connected");
+            Json(json!({ "ok": ok, "message": msg }))
+        }
+        Err(e) => Json(json!({ "ok": false, "message": e.to_string() })),
+    }
 }
 
 async fn handle_events(

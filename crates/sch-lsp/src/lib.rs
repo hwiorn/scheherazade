@@ -11,12 +11,46 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::info;
 
+const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspServerStatus {
     pub lang: String,
     pub binary: String,
     pub idle_secs: u64,
     pub alive: bool,
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    encoded.push_str("file://");
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
+fn lsp_stdio_args(binary: &Path) -> &'static [&'static str] {
+    let name = binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    match name {
+        "pyright-langserver"
+        | "typescript-language-server"
+        | "yaml-language-server"
+        | "vscode-json-language-server"
+        | "bash-language-server" => &["--stdio"],
+        _ => &[],
+    }
 }
 
 struct ActiveLsp {
@@ -26,11 +60,14 @@ struct ActiveLsp {
     stdout: BufReader<ChildStdout>,
     next_id: i64,
     last_used: Instant,
+    opened_docs: HashMap<String, i32>,
 }
 
 impl ActiveLsp {
     async fn spawn(binary: PathBuf, workspace_root: &Path) -> Result<Self> {
+        let args = lsp_stdio_args(&binary);
         let mut child = Command::new(&binary)
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -48,9 +85,10 @@ impl ActiveLsp {
             stdout,
             next_id: 1,
             last_used: Instant::now(),
+            opened_docs: HashMap::new(),
         };
 
-        let root_uri = format!("file://{}", workspace_root.display());
+        let root_uri = path_to_file_uri(workspace_root);
         let _ = client
             .request(
                 "initialize",
@@ -65,10 +103,19 @@ impl ActiveLsp {
         Ok(client)
     }
 
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     async fn send_message(&mut self, body: &Value) -> Result<()> {
         let encoded = encode_lsp_frame(body);
-        self.stdin.write_all(&encoded).await?;
-        self.stdin.flush().await?;
+        tokio::time::timeout(LSP_REQUEST_TIMEOUT, async {
+            self.stdin.write_all(&encoded).await?;
+            self.stdin.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .with_context(|| format!("LSP write timed out after {LSP_REQUEST_TIMEOUT:?}"))??;
         self.last_used = Instant::now();
         Ok(())
     }
@@ -104,17 +151,34 @@ impl ActiveLsp {
             "method": method,
             "params": params
         });
-        self.send_message(&payload).await?;
-        // Read until matching response id (skip notifications)
-        loop {
-            let msg = self.read_message().await?;
-            if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
-                if let Some(err) = msg.get("error") {
-                    bail!("LSP error on {method}: {err}");
+        tokio::time::timeout(LSP_REQUEST_TIMEOUT, async {
+            self.send_message(&payload).await?;
+            loop {
+                let msg = self.read_message().await?;
+                let has_method = msg.get("method").is_some();
+                let msg_id = msg.get("id");
+                // Reply cleanly to server-initiated requests (both id & method present)
+                if has_method && let Some(srv_id) = msg_id {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": srv_id,
+                        "result": Value::Null
+                    });
+                    let _ = self.send_message(&reply).await;
+                    continue;
                 }
-                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                if !has_method && msg_id.and_then(|v| v.as_i64()) == Some(id) {
+                    if let Some(err) = msg.get("error") {
+                        bail!("LSP error on {method}: {err}");
+                    }
+                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
             }
-        }
+        })
+        .await
+        .with_context(|| {
+            format!("LSP request '{method}' timed out after {LSP_REQUEST_TIMEOUT:?}")
+        })?
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -126,8 +190,44 @@ impl ActiveLsp {
         self.send_message(&payload).await
     }
 
+    async fn ensure_doc_open(&mut self, lang: &str, abs_file: &Path) -> Result<String> {
+        let uri = path_to_file_uri(abs_file);
+        let text = std::fs::read_to_string(abs_file).unwrap_or_default();
+        if let Some(ver) = self.opened_docs.get_mut(&uri) {
+            *ver += 1;
+            let version = *ver;
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [{ "text": text }]
+                }),
+            )
+            .await?;
+        } else {
+            self.opened_docs.insert(uri.clone(), 1);
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lang,
+                        "version": 1,
+                        "text": text
+                    }
+                }),
+            )
+            .await?;
+        }
+        Ok(uri)
+    }
+
     async fn shutdown(mut self) {
-        let _ = self.request("shutdown", Value::Null).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.request("shutdown", Value::Null),
+        )
+        .await;
         let _ = self.notify("exit", Value::Null).await;
         let _ = self.child.kill().await;
     }
@@ -142,12 +242,12 @@ pub fn encode_lsp_frame(body: &Value) -> Vec<u8> {
     out
 }
 
-/// On-demand lazy LSP pool with configurable idle-timeout graceful shutdown (default 15m).
+/// On-demand lazy LSP pool with per-language locking and configurable idle-timeout graceful shutdown.
 pub struct LspPool {
     workspace_root: PathBuf,
     mason: MasonManager,
     idle_timeout: Duration,
-    servers: Arc<Mutex<HashMap<String, ActiveLsp>>>,
+    servers: Arc<Mutex<HashMap<String, Arc<Mutex<ActiveLsp>>>>>,
 }
 
 impl LspPool {
@@ -161,54 +261,74 @@ impl LspPool {
     }
 
     pub async fn status(&self) -> Vec<LspServerStatus> {
-        let guard = self.servers.lock().await;
-        guard
-            .iter()
-            .map(|(lang, srv)| LspServerStatus {
-                lang: lang.clone(),
+        let handles: Vec<(String, Arc<Mutex<ActiveLsp>>)> = {
+            let guard = self.servers.lock().await;
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (lang, handle) in handles {
+            let mut srv = handle.lock().await;
+            out.push(LspServerStatus {
+                lang,
                 binary: srv.binary.display().to_string(),
                 idle_secs: srv.last_used.elapsed().as_secs(),
-                alive: true,
-            })
-            .collect()
+                alive: srv.is_alive(),
+            });
+        }
+        out
     }
 
-    /// Reap LSP servers idle longer than `idle_timeout`.
+    /// Reap LSP servers idle longer than `idle_timeout` or already exited.
     pub async fn reap_idle(&self) -> usize {
+        let handles: Vec<(String, Arc<Mutex<ActiveLsp>>)> = {
+            let guard = self.servers.lock().await;
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut expired = Vec::new();
+        for (lang, handle) in handles {
+            let mut srv = handle.lock().await;
+            if !srv.is_alive() || srv.last_used.elapsed() >= self.idle_timeout {
+                expired.push(lang);
+            }
+        }
         let mut to_shutdown = Vec::new();
         {
             let mut guard = self.servers.lock().await;
-            let expired: Vec<String> = guard
-                .iter()
-                .filter(|(_, s)| s.last_used.elapsed() >= self.idle_timeout)
-                .map(|(k, _)| k.clone())
-                .collect();
             for lang in expired {
-                if let Some(srv) = guard.remove(&lang) {
-                    info!(lang = lang, "shutting down idle LSP server");
-                    to_shutdown.push(srv);
+                if let Some(handle) = guard.remove(&lang) {
+                    info!(lang = lang, "shutting down idle/exited LSP server");
+                    to_shutdown.push(handle);
                 }
             }
         }
         let count = to_shutdown.len();
-        for srv in to_shutdown {
-            srv.shutdown().await;
+        for handle in to_shutdown {
+            if let Ok(srv) = Arc::try_unwrap(handle) {
+                srv.into_inner().shutdown().await;
+            }
         }
         count
     }
 
-    async fn ensure_running(&self, lang: &str) -> Result<()> {
+    async fn get_or_spawn(&self, lang: &str) -> Result<Arc<Mutex<ActiveLsp>>> {
         {
             let guard = self.servers.lock().await;
-            if guard.contains_key(lang) {
-                return Ok(());
+            if let Some(existing) = guard.get(lang) {
+                return Ok(Arc::clone(existing));
             }
         }
         let binary = self.mason.resolve_or_install_for_lang(lang).await?;
         let srv = ActiveLsp::spawn(binary, &self.workspace_root).await?;
+        let handle = Arc::new(Mutex::new(srv));
         let mut guard = self.servers.lock().await;
-        guard.insert(lang.to_string(), srv);
-        Ok(())
+        guard.insert(lang.to_string(), Arc::clone(&handle));
+        Ok(handle)
     }
 
     pub async fn references(
@@ -218,24 +338,9 @@ impl LspPool {
         line_zero_based: u32,
         character: u32,
     ) -> Result<Value> {
-        self.ensure_running(lang).await?;
-        let mut guard = self.servers.lock().await;
-        let srv = guard.get_mut(lang).context("LSP not running")?;
-        let uri = format!("file://{}", abs_file.display());
-        let text = std::fs::read_to_string(abs_file).unwrap_or_default();
-        let _ = srv
-            .notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": lang,
-                        "version": 1,
-                        "text": text
-                    }
-                }),
-            )
-            .await;
+        let handle = self.get_or_spawn(lang).await?;
+        let mut srv = handle.lock().await;
+        let uri = srv.ensure_doc_open(lang, abs_file).await?;
         srv.request(
             "textDocument/references",
             json!({
@@ -255,10 +360,9 @@ impl LspPool {
         character: u32,
         new_name: &str,
     ) -> Result<Value> {
-        self.ensure_running(lang).await?;
-        let mut guard = self.servers.lock().await;
-        let srv = guard.get_mut(lang).context("LSP not running")?;
-        let uri = format!("file://{}", abs_file.display());
+        let handle = self.get_or_spawn(lang).await?;
+        let mut srv = handle.lock().await;
+        let uri = srv.ensure_doc_open(lang, abs_file).await?;
         srv.request(
             "textDocument/rename",
             json!({
@@ -276,11 +380,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lsp_frame_encodes_content_length_header() {
+    fn lsp_frame_and_uri_encoding_work() {
         let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"});
         let frame = encode_lsp_frame(&msg);
         let text = String::from_utf8(frame).unwrap();
         assert!(text.starts_with("Content-Length: "));
         assert!(text.contains("\r\n\r\n{"));
+
+        let uri = path_to_file_uri(Path::new("/tmp/my project/a#b.rs"));
+        assert_eq!(uri, "file:///tmp/my%20project/a%23b.rs");
     }
 }

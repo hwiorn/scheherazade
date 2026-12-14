@@ -276,6 +276,41 @@ pub fn estimate_tokens(text: &str) -> i64 {
     ((text.len() as f64) / 4.0).ceil() as i64
 }
 
+/// Resolve a relative path strictly inside `project_root`, blocking `..` or absolute path escapes.
+pub fn safe_resolve_path(project_root: &Path, rel_path: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    if rel_path.trim().is_empty() {
+        return Err(SchError::Other("file_path must not be empty".into()));
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return Err(SchError::Other(format!(
+            "absolute path not allowed: {rel_path}"
+        )));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => normalized.push(c),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SchError::Other(format!(
+                    "path traversal rejected: {rel_path}"
+                )));
+            }
+        }
+    }
+    let joined = project_root.join(&normalized);
+    if let (Ok(canon_root), Ok(canon_target)) = (project_root.canonicalize(), joined.canonicalize())
+        && !canon_target.starts_with(&canon_root)
+    {
+        return Err(SchError::Other(format!(
+            "symlink escapes project root: {rel_path}"
+        )));
+    }
+    Ok(joined)
+}
+
 pub fn stat_file(path: &Path) -> Result<FileStat> {
     let meta = fs::metadata(path)?;
     #[cfg(unix)]
@@ -306,25 +341,41 @@ pub fn stat_file(path: &Path) -> Result<FileStat> {
 }
 
 pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> Result<String> {
-    let current = fs::read(path)?;
-    let actual_rev = compute_rev(&current);
-    if actual_rev != expected_rev {
-        return Err(SchError::RevConflict {
-            path: path.display().to_string(),
-            expected: expected_rev.to_string(),
-            actual: actual_rev,
-        });
-    }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = format!(
-        ".sch-tmp-{}-{}",
-        uuid::Uuid::new_v4(),
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("edit")
-    );
-    let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, new_content.as_bytes())?;
-    fs::rename(&tmp_path, path)?;
-    Ok(compute_rev(new_content.as_bytes()))
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let lock_key = compute_rev(canon.to_string_lossy().as_bytes());
+    let lock_path = std::env::temp_dir().join(format!("sch-edit-{lock_key}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    // Advisory exclusive lock on a persistent temp-dir inode (never unlinked to avoid split-brain locks)
+    lock_file.lock()?;
+
+    let result = (|| {
+        let current = fs::read(path)?;
+        let actual_rev = compute_rev(&current);
+        if actual_rev != expected_rev {
+            return Err(SchError::RevConflict {
+                path: path.display().to_string(),
+                expected: expected_rev.to_string(),
+                actual: actual_rev,
+            });
+        }
+        let tmp_name = format!(
+            ".sch-tmp-{}-{}",
+            uuid::Uuid::new_v4(),
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("edit")
+        );
+        let tmp_path = parent.join(tmp_name);
+        fs::write(&tmp_path, new_content.as_bytes())?;
+        fs::rename(&tmp_path, path)?;
+        Ok(compute_rev(new_content.as_bytes()))
+    })();
+
+    let _ = lock_file.unlock();
+    result
 }
 
 pub fn detect_language(path: &Path) -> (FileKind, String) {

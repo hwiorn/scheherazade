@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sch_core::{
     DocLine, EdgeKind, EdgeProvenance, EdgeRecord, EdiffReview, FileKind, FileRecord, FileStat,
     SavingsSummary, SymbolRecord,
 };
+use std::collections::HashSet;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct Store {
     conn: Connection,
@@ -20,6 +21,7 @@ pub struct IndexStats {
     pub edges: i64,
     pub doc_lines: i64,
     pub communities: i64,
+    pub db_bytes: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -29,6 +31,62 @@ pub struct DocSearchHit {
     pub page_or_sheet: String,
     pub section_path: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredEdgeHint {
+    pub file_path: String,
+    pub src_name: String,
+    pub dst_name: String,
+    pub kind: EdgeKind,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MaintenanceReport {
+    pub pruned_sessions: usize,
+    pub pruned_reviews: usize,
+    pub pruned_telemetry: usize,
+    pub wal_checkpointed: bool,
+    pub vacuumed: bool,
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_busy_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn retry_busy<T, F>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> std::result::Result<T, rusqlite::Error>,
+{
+    let mut delay_ms = 15u64;
+    for attempt in 0..8 {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_busy_error(&e) && attempt < 7 => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(400);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
 }
 
 impl Store {
@@ -44,6 +102,19 @@ impl Store {
         Ok(store)
     }
 
+    /// Open a read-only connection (for HTTP dashboard / concurrent readers) so readers never block writers.
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("failed to open readonly sqlite db at {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let store = Self { conn };
@@ -53,131 +124,211 @@ impl Store {
     }
 
     fn configure_pragmas(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        Ok(())
+        // Incremental auto_vacuum + 64 MiB WAL size cap + 10s busy_timeout to eliminate lock contention & unbounded growth.
+        retry_busy(|| {
+            self.conn.execute_batch(
+                "PRAGMA auto_vacuum = INCREMENTAL;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 10000;
+                 PRAGMA wal_autocheckpoint = 1000;
+                 PRAGMA journal_size_limit = 67108864;
+                 PRAGMA temp_store = MEMORY;",
+            )
+        })
     }
 
-    pub fn wal_heal(&self) -> Result<()> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+    pub fn wal_heal(&self) -> Result<bool> {
+        retry_busy(|| {
+            self.conn.execute_batch("PRAGMA incremental_vacuum(200);")?;
+            let busy: i64 = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            self.conn.execute_batch("PRAGMA optimize;")?;
+            Ok(busy == 0)
+        })
+    }
+
+    /// Prune expired ephemeral session/review/telemetry records and reclaim free pages.
+    pub fn prune_and_vacuum(
+        &mut self,
+        retention_days: i64,
+        max_telemetry_rows: i64,
+        full_vacuum: bool,
+    ) -> Result<MaintenanceReport> {
+        let cutoff = Self::now_unix() - retention_days.max(1) * 86_400;
+        let (pruned_sessions, pruned_reviews, pruned_telemetry) = retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let ps = tx.execute(
+                "DELETE FROM session_seen WHERE rowid NOT IN (
+                    SELECT rowid FROM session_seen ORDER BY rowid DESC LIMIT 50000
+                )",
+                [],
+            )?;
+            let pr = tx.execute(
+                "DELETE FROM ediff_reviews WHERE status != 'pending' AND created_at < ?1",
+                params![cutoff],
+            )?;
+            let pt = tx.execute(
+                "DELETE FROM telemetry_savings WHERE id NOT IN (
+                    SELECT id FROM telemetry_savings ORDER BY id DESC LIMIT ?1
+                )",
+                params![max_telemetry_rows.max(100)],
+            )?;
+            tx.commit()?;
+            Ok((ps, pr, pt))
+        })?;
+
+        let wal_checkpointed = if full_vacuum {
+            retry_busy(|| {
+                self.conn.execute_batch("VACUUM;")?;
+                let busy: i64 =
+                    self.conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                self.conn.execute_batch("PRAGMA optimize;")?;
+                Ok(busy == 0)
+            })?
+        } else {
+            self.wal_heal()?
+        };
+
+        Ok(MaintenanceReport {
+            pruned_sessions,
+            pruned_reviews,
+            pruned_telemetry,
+            wal_checkpointed,
+            vacuumed: wal_checkpointed,
+        })
     }
 
     fn migrate(&self) -> Result<()> {
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
         // Intentionally NO project memory tables per design decision Q10.
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT NOT NULL UNIQUE,
-                kind TEXT NOT NULL,
-                lang TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                ctime_ns INTEGER NOT NULL,
-                inode INTEGER NOT NULL,
-                blake3 TEXT NOT NULL,
-                rev TEXT NOT NULL,
-                indexed_at INTEGER NOT NULL
-            );
+        retry_busy(|| {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sch_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS symbols (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                name TEXT NOT NULL,
-                fqname TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                signature TEXT NOT NULL,
-                start_line INTEGER NOT NULL,
-                end_line INTEGER NOT NULL,
-                byte_start INTEGER NOT NULL,
-                byte_end INTEGER NOT NULL,
-                parent_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-                is_test INTEGER NOT NULL DEFAULT 0,
-                deprioritize_weight REAL NOT NULL DEFAULT 1.0
-            );
-            CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-            CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-            CREATE INDEX IF NOT EXISTS idx_symbols_fqname ON symbols(fqname);
+                CREATE TABLE IF NOT EXISTS files (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    lang TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    ctime_ns INTEGER NOT NULL,
+                    inode INTEGER NOT NULL,
+                    blake3 TEXT NOT NULL,
+                    rev TEXT NOT NULL,
+                    indexed_at INTEGER NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS edges (
-                src_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-                dst_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL,
-                provenance TEXT NOT NULL,
-                confidence REAL NOT NULL DEFAULT 1.0,
-                PRIMARY KEY (src_id, dst_id, kind, provenance)
-            );
-            CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
+                CREATE TABLE IF NOT EXISTS symbols (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    fqname TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    byte_start INTEGER NOT NULL,
+                    byte_end INTEGER NOT NULL,
+                    parent_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+                    is_test INTEGER NOT NULL DEFAULT 0,
+                    deprioritize_weight REAL NOT NULL DEFAULT 1.0
+                );
+                CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+                CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+                CREATE INDEX IF NOT EXISTS idx_symbols_fqname ON symbols(fqname);
 
-            CREATE TABLE IF NOT EXISTS communities (
-                symbol_id INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
-                community_id INTEGER NOT NULL,
-                centrality_score REAL NOT NULL DEFAULT 0.0
-            );
+                CREATE TABLE IF NOT EXISTS edge_hints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    src_name TEXT NOT NULL,
+                    dst_name TEXT NOT NULL,
+                    kind TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_edge_hints_file ON edge_hints(file_id);
 
-            CREATE TABLE IF NOT EXISTS doc_lines (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                line_no INTEGER NOT NULL,
-                page_or_sheet TEXT NOT NULL,
-                section_path TEXT NOT NULL,
-                text TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_doc_lines_file ON doc_lines(file_id, line_no);
+                CREATE TABLE IF NOT EXISTS edges (
+                    src_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+                    dst_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    provenance TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    PRIMARY KEY (src_id, dst_id, kind, provenance)
+                );
+                CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
-                symbol_id UNINDEXED,
-                name,
-                fqname,
-                signature,
-                file_path
-            );
+                CREATE TABLE IF NOT EXISTS communities (
+                    symbol_id INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
+                    community_id INTEGER NOT NULL,
+                    centrality_score REAL NOT NULL DEFAULT 0.0
+                );
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts_lines USING fts5(
-                file_id UNINDEXED,
-                file_path,
-                line_no UNINDEXED,
-                page_or_sheet UNINDEXED,
-                section_path,
-                text
-            );
+                CREATE TABLE IF NOT EXISTS doc_lines (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    line_no INTEGER NOT NULL,
+                    page_or_sheet TEXT NOT NULL,
+                    section_path TEXT NOT NULL,
+                    text TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_doc_lines_file ON doc_lines(file_id, line_no);
 
-            CREATE TABLE IF NOT EXISTS session_seen (
-                session_id TEXT NOT NULL,
-                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                rev TEXT NOT NULL,
-                byte_start INTEGER NOT NULL,
-                byte_end INTEGER NOT NULL,
-                PRIMARY KEY (session_id, file_id, rev, byte_start, byte_end)
-            );
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
+                    symbol_id UNINDEXED,
+                    name,
+                    fqname,
+                    signature,
+                    file_path
+                );
 
-            CREATE TABLE IF NOT EXISTS ediff_reviews (
-                review_id TEXT PRIMARY KEY,
-                file_path TEXT NOT NULL,
-                base_rev TEXT NOT NULL,
-                proposed_content TEXT NOT NULL,
-                final_content TEXT,
-                status TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_lines USING fts5(
+                    file_id UNINDEXED,
+                    file_path,
+                    line_no UNINDEXED,
+                    page_or_sheet UNINDEXED,
+                    section_path,
+                    text
+                );
 
-            CREATE TABLE IF NOT EXISTS telemetry_savings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                tool_name TEXT NOT NULL,
-                full_file_tokens INTEGER NOT NULL,
-                returned_tokens INTEGER NOT NULL,
-                saved_tokens INTEGER NOT NULL,
-                ts INTEGER NOT NULL
-            );",
-        )?;
-        Ok(())
+                CREATE TABLE IF NOT EXISTS session_seen (
+                    session_id TEXT NOT NULL,
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    rev TEXT NOT NULL,
+                    byte_start INTEGER NOT NULL,
+                    byte_end INTEGER NOT NULL,
+                    PRIMARY KEY (session_id, file_id, rev, byte_start, byte_end)
+                );
+
+                CREATE TABLE IF NOT EXISTS ediff_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    file_path TEXT NOT NULL,
+                    base_rev TEXT NOT NULL,
+                    proposed_content TEXT NOT NULL,
+                    final_content TEXT,
+                    status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS telemetry_savings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    full_file_tokens INTEGER NOT NULL,
+                    returned_tokens INTEGER NOT NULL,
+                    saved_tokens INTEGER NOT NULL,
+                    ts INTEGER NOT NULL
+                );",
+            )
+        })
     }
 
     pub fn now_unix() -> i64 {
@@ -185,6 +336,281 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM sch_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        retry_busy(|| {
+            self.conn.execute(
+                "INSERT INTO sch_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn needs_edge_hints_backfill(&self) -> Result<bool> {
+        let code_files: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM files WHERE kind = 'code'", [], |r| {
+                    r.get(0)
+                })?;
+        let migrated = self.get_meta("edge_hints_migrated")?.as_deref() == Some("1");
+        Ok(code_files > 0 && !migrated)
+    }
+
+    /// Delete files that no longer exist in the workspace along with their FTS entries atomically.
+    pub fn prune_missing_files(&mut self, live_paths: &HashSet<String>) -> Result<Vec<String>> {
+        let existing = self.list_files()?;
+        let missing: Vec<(i64, String)> = existing
+            .into_iter()
+            .filter(|f| !live_paths.contains(&f.path))
+            .map(|f| (f.id, f.path))
+            .collect();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (fid, _) in &missing {
+                tx.execute(
+                    "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                    params![fid],
+                )?;
+                tx.execute("DELETE FROM fts_lines WHERE file_id = ?1", params![fid])?;
+                tx.execute("DELETE FROM files WHERE id = ?1", params![fid])?;
+            }
+            tx.execute(
+                "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(missing.into_iter().map(|(_, p)| p).collect())
+    }
+
+    /// Atomically upsert a code file + its extracted symbols + raw edge hints in one IMMEDIATE transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_code_file(
+        &mut self,
+        rel_path: &str,
+        lang: &str,
+        stat: &FileStat,
+        blake3: &str,
+        rev: &str,
+        symbols: &[SymbolRecord],
+        edge_hints: &[(String, String, EdgeKind)],
+    ) -> Result<i64> {
+        let now = Self::now_unix();
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at)
+                 VALUES (?1, 'code', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(path) DO UPDATE SET
+                    kind='code', lang=excluded.lang, size=excluded.size,
+                    mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns,
+                    inode=excluded.inode, blake3=excluded.blake3,
+                    rev=excluded.rev, indexed_at=excluded.indexed_at",
+                params![
+                    rel_path,
+                    lang,
+                    stat.size as i64,
+                    stat.mtime_ns,
+                    stat.ctime_ns,
+                    stat.inode as i64,
+                    blake3,
+                    rev,
+                    now
+                ],
+            )?;
+            let file_id: i64 = tx.query_row(
+                "SELECT id FROM files WHERE path = ?1",
+                params![rel_path],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                params![file_id],
+            )?;
+            tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
+            tx.execute(
+                "DELETE FROM edge_hints WHERE file_id = ?1",
+                params![file_id],
+            )?;
+
+            for sym in symbols {
+                tx.execute(
+                    "INSERT INTO symbols (file_id, name, fqname, kind, signature, start_line, end_line, byte_start, byte_end, parent_id, is_test, deprioritize_weight)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        file_id,
+                        sym.name,
+                        sym.fqname,
+                        sym.kind,
+                        sym.signature,
+                        sym.start_line as i64,
+                        sym.end_line as i64,
+                        sym.byte_start as i64,
+                        sym.byte_end as i64,
+                        sym.parent_id,
+                        if sym.is_test { 1 } else { 0 },
+                        sym.deprioritize_weight,
+                    ],
+                )?;
+                let sym_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO fts_symbols (symbol_id, name, fqname, signature, file_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![sym_id, sym.name, sym.fqname, sym.signature, rel_path],
+                )?;
+            }
+            for (src, dst, kind) in edge_hints {
+                tx.execute(
+                    "INSERT INTO edge_hints (file_id, src_name, dst_name, kind) VALUES (?1, ?2, ?3, ?4)",
+                    params![file_id, src, dst, kind.as_str()],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(file_id)
+        })
+    }
+
+    /// Atomically upsert a document/config file + its extracted lines in one IMMEDIATE transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_doc_file(
+        &mut self,
+        rel_path: &str,
+        kind: FileKind,
+        lang: &str,
+        stat: &FileStat,
+        blake3: &str,
+        rev: &str,
+        lines: &[DocLine],
+    ) -> Result<i64> {
+        let now = Self::now_unix();
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(path) DO UPDATE SET
+                    kind=excluded.kind, lang=excluded.lang, size=excluded.size,
+                    mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns,
+                    inode=excluded.inode, blake3=excluded.blake3,
+                    rev=excluded.rev, indexed_at=excluded.indexed_at",
+                params![
+                    rel_path,
+                    kind.as_str(),
+                    lang,
+                    stat.size as i64,
+                    stat.mtime_ns,
+                    stat.ctime_ns,
+                    stat.inode as i64,
+                    blake3,
+                    rev,
+                    now
+                ],
+            )?;
+            let file_id: i64 = tx.query_row(
+                "SELECT id FROM files WHERE path = ?1",
+                params![rel_path],
+                |r| r.get(0),
+            )?;
+            tx.execute("DELETE FROM doc_lines WHERE file_id = ?1", params![file_id])?;
+            tx.execute("DELETE FROM fts_lines WHERE file_id = ?1", params![file_id])?;
+            for line in lines {
+                tx.execute(
+                    "INSERT INTO doc_lines (file_id, line_no, page_or_sheet, section_path, text)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        file_id,
+                        line.line_no as i64,
+                        line.page_or_sheet,
+                        line.section_path,
+                        line.text
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO fts_lines (file_id, file_path, line_no, page_or_sheet, section_path, text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        file_id,
+                        rel_path,
+                        line.line_no as i64,
+                        line.page_or_sheet,
+                        line.section_path,
+                        line.text
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(file_id)
+        })
+    }
+
+    pub fn all_edge_hints(&self) -> Result<Vec<StoredEdgeHint>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, h.src_name, h.dst_name, h.kind
+             FROM edge_hints h
+             JOIN files f ON f.id = h.file_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StoredEdgeHint {
+                file_path: r.get(0)?,
+                src_name: r.get(1)?,
+                dst_name: r.get(2)?,
+                kind: EdgeKind::from_str_lossy(&r.get::<_, String>(3)?),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn replace_extracted_edges(&mut self, edges: &[EdgeRecord]) -> Result<()> {
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM edges WHERE provenance = 'EXTRACTED'", [])?;
+            for e in edges {
+                tx.execute(
+                    "INSERT OR REPLACE INTO edges (src_id, dst_id, kind, provenance, confidence)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        e.src_id,
+                        e.dst_id,
+                        e.kind.as_str(),
+                        e.provenance.as_str(),
+                        e.confidence,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn upsert_file(
@@ -197,38 +623,34 @@ impl Store {
         rev: &str,
     ) -> Result<i64> {
         let now = Self::now_unix();
-        self.conn.execute(
-            "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(path) DO UPDATE SET
-                kind=excluded.kind,
-                lang=excluded.lang,
-                size=excluded.size,
-                mtime_ns=excluded.mtime_ns,
-                ctime_ns=excluded.ctime_ns,
-                inode=excluded.inode,
-                blake3=excluded.blake3,
-                rev=excluded.rev,
-                indexed_at=excluded.indexed_at",
-            params![
-                rel_path,
-                kind.as_str(),
-                lang,
-                stat.size as i64,
-                stat.mtime_ns,
-                stat.ctime_ns,
-                stat.inode as i64,
-                blake3,
-                rev,
-                now
-            ],
-        )?;
-        let id: i64 = self.conn.query_row(
-            "SELECT id FROM files WHERE path = ?1",
-            params![rel_path],
-            |r| r.get(0),
-        )?;
-        Ok(id)
+        retry_busy(|| {
+            self.conn.execute(
+                "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(path) DO UPDATE SET
+                    kind=excluded.kind, lang=excluded.lang, size=excluded.size,
+                    mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns,
+                    inode=excluded.inode, blake3=excluded.blake3,
+                    rev=excluded.rev, indexed_at=excluded.indexed_at",
+                params![
+                    rel_path,
+                    kind.as_str(),
+                    lang,
+                    stat.size as i64,
+                    stat.mtime_ns,
+                    stat.ctime_ns,
+                    stat.inode as i64,
+                    blake3,
+                    rev,
+                    now
+                ],
+            )?;
+            self.conn.query_row(
+                "SELECT id FROM files WHERE path = ?1",
+                params![rel_path],
+                |r| r.get(0),
+            )
+        })
     }
 
     pub fn get_file(&self, rel_path: &str) -> Result<Option<FileRecord>> {
@@ -286,107 +708,78 @@ impl Store {
         file_path: &str,
         symbols: &[SymbolRecord],
     ) -> Result<Vec<i64>> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
-            params![file_id],
-        )?;
-        tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                params![file_id],
+            )?;
+            tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
 
-        let mut ids = Vec::with_capacity(symbols.len());
-        for sym in symbols {
-            tx.execute(
-                "INSERT INTO symbols (file_id, name, fqname, kind, signature, start_line, end_line, byte_start, byte_end, parent_id, is_test, deprioritize_weight)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    file_id,
-                    sym.name,
-                    sym.fqname,
-                    sym.kind,
-                    sym.signature,
-                    sym.start_line as i64,
-                    sym.end_line as i64,
-                    sym.byte_start as i64,
-                    sym.byte_end as i64,
-                    sym.parent_id,
-                    if sym.is_test { 1 } else { 0 },
-                    sym.deprioritize_weight,
-                ],
-            )?;
-            let sym_id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO fts_symbols (symbol_id, name, fqname, signature, file_path) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![sym_id, sym.name, sym.fqname, sym.signature, file_path],
-            )?;
-            ids.push(sym_id);
-        }
-        tx.commit()?;
-        Ok(ids)
+            let mut ids = Vec::with_capacity(symbols.len());
+            for sym in symbols {
+                tx.execute(
+                    "INSERT INTO symbols (file_id, name, fqname, kind, signature, start_line, end_line, byte_start, byte_end, parent_id, is_test, deprioritize_weight)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        file_id,
+                        sym.name,
+                        sym.fqname,
+                        sym.kind,
+                        sym.signature,
+                        sym.start_line as i64,
+                        sym.end_line as i64,
+                        sym.byte_start as i64,
+                        sym.byte_end as i64,
+                        sym.parent_id,
+                        if sym.is_test { 1 } else { 0 },
+                        sym.deprioritize_weight,
+                    ],
+                )?;
+                let sym_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO fts_symbols (symbol_id, name, fqname, signature, file_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![sym_id, sym.name, sym.fqname, sym.signature, file_path],
+                )?;
+                ids.push(sym_id);
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
     }
 
     pub fn upsert_edge(&self, edge: &EdgeRecord) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO edges (src_id, dst_id, kind, provenance, confidence)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(src_id, dst_id, kind, provenance) DO UPDATE SET confidence=excluded.confidence",
-            params![
-                edge.src_id,
-                edge.dst_id,
-                edge.kind.as_str(),
-                edge.provenance.as_str(),
-                edge.confidence,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn replace_doc_lines(
-        &mut self,
-        file_id: i64,
-        file_path: &str,
-        lines: &[DocLine],
-    ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM doc_lines WHERE file_id = ?1", params![file_id])?;
-        tx.execute("DELETE FROM fts_lines WHERE file_id = ?1", params![file_id])?;
-        for line in lines {
-            tx.execute(
-                "INSERT INTO doc_lines (file_id, line_no, page_or_sheet, section_path, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        retry_busy(|| {
+            self.conn.execute(
+                "INSERT INTO edges (src_id, dst_id, kind, provenance, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(src_id, dst_id, kind, provenance) DO UPDATE SET confidence=excluded.confidence",
                 params![
-                    file_id,
-                    line.line_no as i64,
-                    line.page_or_sheet,
-                    line.section_path,
-                    line.text
+                    edge.src_id,
+                    edge.dst_id,
+                    edge.kind.as_str(),
+                    edge.provenance.as_str(),
+                    edge.confidence,
                 ],
             )?;
-            tx.execute(
-                "INSERT INTO fts_lines (file_id, file_path, line_no, page_or_sheet, section_path, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    file_id,
-                    file_path,
-                    line.line_no as i64,
-                    line.page_or_sheet,
-                    line.section_path,
-                    line.text
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Result<Vec<SymbolRecord>> {
-        let like_pat = format!("%{query}%");
+        let escaped = escape_like(query);
+        let like_pat = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
                     s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
                     s.is_test, s.deprioritize_weight
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.name LIKE ?1 OR s.fqname LIKE ?1 OR s.signature LIKE ?1
+             WHERE s.name LIKE ?1 ESCAPE '\\'
+                OR s.fqname LIKE ?1 ESCAPE '\\'
+                OR s.signature LIKE ?1 ESCAPE '\\'
              ORDER BY (s.name = ?2) DESC, s.deprioritize_weight DESC, s.name ASC
              LIMIT ?3",
         )?;
@@ -453,25 +846,30 @@ impl Store {
     }
 
     pub fn save_communities(&mut self, assignments: &[(i64, i64, f64)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM communities", [])?;
-        for &(symbol_id, community_id, centrality) in assignments {
-            tx.execute(
-                "INSERT INTO communities (symbol_id, community_id, centrality_score) VALUES (?1, ?2, ?3)",
-                params![symbol_id, community_id, centrality],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM communities", [])?;
+            for &(symbol_id, community_id, centrality) in assignments {
+                tx.execute(
+                    "INSERT INTO communities (symbol_id, community_id, centrality_score) VALUES (?1, ?2, ?3)",
+                    params![symbol_id, community_id, centrality],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn search_doc_lines(&self, query: &str, limit: usize) -> Result<Vec<DocSearchHit>> {
-        let like_pat = format!("%{query}%");
+        let escaped = escape_like(query);
+        let like_pat = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT f.path, d.line_no, d.page_or_sheet, d.section_path, d.text
              FROM doc_lines d
              JOIN files f ON f.id = d.file_id
-             WHERE d.text LIKE ?1 OR d.section_path LIKE ?1
+             WHERE d.text LIKE ?1 ESCAPE '\\' OR d.section_path LIKE ?1 ESCAPE '\\'
              ORDER BY f.path, d.line_no
              LIMIT ?2",
         )?;
@@ -515,12 +913,14 @@ impl Store {
         byte_start: usize,
         byte_end: usize,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO session_seen (session_id, file_id, rev, byte_start, byte_end)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![session_id, file_id, rev, byte_start as i64, byte_end as i64],
-        )?;
-        Ok(())
+        retry_busy(|| {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO session_seen (session_id, file_id, rev, byte_start, byte_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![session_id, file_id, rev, byte_start as i64, byte_end as i64],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn record_savings(
@@ -531,62 +931,68 @@ impl Store {
         returned_tokens: i64,
     ) -> Result<()> {
         let saved = (full_file_tokens - returned_tokens).max(0);
-        self.conn.execute(
-            "INSERT INTO telemetry_savings (session_id, tool_name, full_file_tokens, returned_tokens, saved_tokens, ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                session_id,
-                tool_name,
-                full_file_tokens,
-                returned_tokens,
-                saved,
-                Self::now_unix()
-            ],
-        )?;
-        Ok(())
+        retry_busy(|| {
+            self.conn.execute(
+                "INSERT INTO telemetry_savings (session_id, tool_name, full_file_tokens, returned_tokens, saved_tokens, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    session_id,
+                    tool_name,
+                    full_file_tokens,
+                    returned_tokens,
+                    saved,
+                    Self::now_unix()
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_savings(&self) -> Result<SavingsSummary> {
-        self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(full_file_tokens), 0), COALESCE(SUM(returned_tokens), 0), COALESCE(SUM(saved_tokens), 0)
-             FROM telemetry_savings",
-            [],
-            |r| {
-                let total_calls: i64 = r.get(0)?;
-                let full: i64 = r.get(1)?;
-                let returned: i64 = r.get(2)?;
-                let saved: i64 = r.get(3)?;
-                let pct = if full > 0 {
-                    (saved as f64 / full as f64) * 100.0
-                } else {
-                    0.0
-                };
-                Ok(SavingsSummary {
-                    total_calls,
-                    full_file_tokens: full,
-                    returned_tokens: returned,
-                    saved_tokens: saved,
-                    savings_pct: (pct * 10.0).round() / 10.0,
-                })
-            },
-        ).map_err(Into::into)
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(full_file_tokens), 0), COALESCE(SUM(returned_tokens), 0), COALESCE(SUM(saved_tokens), 0)
+                 FROM telemetry_savings",
+                [],
+                |r| {
+                    let total_calls: i64 = r.get(0)?;
+                    let full: i64 = r.get(1)?;
+                    let returned: i64 = r.get(2)?;
+                    let saved: i64 = r.get(3)?;
+                    let pct = if full > 0 {
+                        (saved as f64 / full as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    Ok(SavingsSummary {
+                        total_calls,
+                        full_file_tokens: full,
+                        returned_tokens: returned,
+                        saved_tokens: saved,
+                        savings_pct: (pct * 10.0).round() / 10.0,
+                    })
+                },
+            )
+            .map_err(Into::into)
     }
 
     pub fn create_ediff_review(&self, review: &EdiffReview) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO ediff_reviews (review_id, file_path, base_rev, proposed_content, final_content, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                review.review_id,
-                review.file_path,
-                review.base_rev,
-                review.proposed_content,
-                review.final_content,
-                review.status,
-                review.created_at
-            ],
-        )?;
-        Ok(())
+        retry_busy(|| {
+            self.conn.execute(
+                "INSERT INTO ediff_reviews (review_id, file_path, base_rev, proposed_content, final_content, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    review.review_id,
+                    review.file_path,
+                    review.base_rev,
+                    review.proposed_content,
+                    review.final_content,
+                    review.status,
+                    review.created_at
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn update_ediff_review(
@@ -595,11 +1001,13 @@ impl Store {
         status: &str,
         final_content: Option<&str>,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE ediff_reviews SET status = ?1, final_content = ?2 WHERE review_id = ?3",
-            params![status, final_content, review_id],
-        )?;
-        Ok(())
+        retry_busy(|| {
+            self.conn.execute(
+                "UPDATE ediff_reviews SET status = ?1, final_content = ?2 WHERE review_id = ?3",
+                params![status, final_content, review_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_stats(&self) -> Result<IndexStats> {
@@ -630,6 +1038,14 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let page_count: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap_or(4096);
         Ok(IndexStats {
             files,
             code_files,
@@ -638,6 +1054,7 @@ impl Store {
             edges,
             doc_lines,
             communities,
+            db_bytes: (page_count.max(0) as u64) * (page_size.max(0) as u64),
         })
     }
 
@@ -712,5 +1129,14 @@ mod tests {
         let sav = store.get_savings().unwrap();
         assert_eq!(sav.saved_tokens, 880);
         assert_eq!(sav.savings_pct, 88.0);
+
+        // Verify prune_missing_files removes stale files & FTS rows
+        let pruned = store.prune_missing_files(&HashSet::new()).unwrap();
+        assert_eq!(pruned, vec!["src/lib.rs".to_string()]);
+        assert_eq!(store.search_symbols("hello", 10).unwrap().len(), 0);
+
+        // Verify prune_and_vacuum succeeds cleanly
+        let maint = store.prune_and_vacuum(7, 1000, false).unwrap();
+        assert!(maint.vacuumed);
     }
 }

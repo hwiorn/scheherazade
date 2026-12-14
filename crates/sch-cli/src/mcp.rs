@@ -1,7 +1,8 @@
 use crate::indexer::{read_file_lines_range, sync_index};
 use anyhow::Result;
 use sch_core::{
-    Config, EdiffReview, apply_atomic_edit, compute_rev, detect_language, estimate_tokens, slim_log,
+    Config, EdiffReview, apply_atomic_edit, compute_rev, detect_language, estimate_tokens,
+    safe_resolve_path, slim_log,
 };
 use sch_emacs::{EmacsBridge, default_socket_path, start_ondemand_http_dashboard};
 use sch_graph::GraphEngine;
@@ -34,7 +35,7 @@ impl McpServer {
             config.lsp_idle_timeout_secs,
         ));
         let sock = default_socket_path(&config.project_root);
-        let bridge = Arc::new(EmacsBridge::new(sock));
+        let bridge = Arc::new(EmacsBridge::with_db(sock, Some(config.db_path.clone())));
         let _ = bridge.clone().start_ipc_listener().await;
 
         // Background 15-minute idle LSP reaper
@@ -68,8 +69,20 @@ impl McpServer {
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
+            let req = match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    });
+                    let encoded = serde_json::to_string(&err_resp)?;
+                    stdout.write_all(encoded.as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
+                    continue;
+                }
             };
             if let Some(resp) = self.handle_jsonrpc(req).await {
                 let encoded = serde_json::to_string(&resp)?;
@@ -366,10 +379,12 @@ impl McpServer {
                 Ok(json!({ "freshness": freshness, "results": items }))
             }
             "find_referencing_symbols" => {
-                let rel = args["file_path"].as_str().unwrap_or("");
+                let rel = args["file_path"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("missing required string argument: file_path")
+                })?;
                 let line = args["line"].as_u64().unwrap_or(1) as u32;
                 let ch = args["character"].as_u64().unwrap_or(0) as u32;
-                let abs = self.config.project_root.join(rel);
+                let abs = safe_resolve_path(&self.config.project_root, rel)?;
                 let (_, lang) = detect_language(&abs);
                 let refs = self
                     .lsp_pool
@@ -461,13 +476,31 @@ impl McpServer {
                 Ok(json!({ "freshness": freshness, "hits": hits }))
             }
             "read_ranges" => {
-                let file_path = args["file_path"].as_str().unwrap_or("");
-                let ranges = args["ranges"].as_array().cloned().unwrap_or_default();
+                let file_path = args["file_path"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("missing required string argument: file_path")
+                })?;
+                let ranges = args["ranges"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("missing required array argument: ranges"))?
+                    .clone();
                 let mut out = Vec::new();
                 let mut total_bytes = 0usize;
                 for r in ranges.into_iter().take(20) {
-                    let s = r.get(0).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                    let e = r.get(1).and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
+                    let arr = r
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| anyhow::anyhow!("each range must be a [start, end] pair"))?;
+                    let s = arr[0]
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("range start must be a positive integer"))?
+                        as usize;
+                    let e = arr[1]
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("range end must be a positive integer"))?
+                        as usize;
+                    if s == 0 || s > e {
+                        anyhow::bail!("invalid range [{s}, {e}]: require 1 <= start <= end");
+                    }
                     if total_bytes >= self.config.max_response_bytes {
                         out.push(json!({ "range": [s, e], "truncated": true }));
                         continue;
@@ -493,13 +526,33 @@ impl McpServer {
                 Ok(json!({ "slim_log": slim }))
             }
             "replace_symbol_body" | "insert_before_symbol" | "insert_after_symbol" => {
-                let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
-                let rev = args["rev"].as_str().unwrap_or("");
-                let store = self.store.lock().await;
+                let sym_id = args["symbol_id"].as_i64().ok_or_else(|| {
+                    anyhow::anyhow!("missing required integer argument: symbol_id")
+                })?;
+                let rev = args["rev"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing required string argument: rev"))?;
+                let text_arg = if name == "replace_symbol_body" {
+                    args["replacement"].as_str().ok_or_else(|| {
+                        anyhow::anyhow!("missing required string argument: replacement")
+                    })?
+                } else {
+                    args["snippet"].as_str().ok_or_else(|| {
+                        anyhow::anyhow!("missing required string argument: snippet")
+                    })?
+                };
+                let allow_empty = args["allow_empty"].as_bool().unwrap_or(false);
+                if !allow_empty && text_arg.trim().is_empty() {
+                    anyhow::bail!(
+                        "refusing empty replacement/snippet (pass allow_empty=true to explicitly delete)"
+                    );
+                }
+                let mut store = self.store.lock().await;
+                let _ = sync_index(&self.config, &mut store)?;
                 let sym = store
                     .get_symbol_by_id(sym_id)?
                     .ok_or_else(|| anyhow::anyhow!("symbol {sym_id} not found"))?;
-                let abs = self.config.project_root.join(&sym.file_path);
+                let abs = safe_resolve_path(&self.config.project_root, &sym.file_path)?;
                 let (_, lang) = detect_language(&abs);
                 let src = std::fs::read_to_string(&abs)?;
                 let updated = match name {
@@ -508,32 +561,38 @@ impl McpServer {
                         &src,
                         sym.byte_start,
                         sym.byte_end,
-                        args["replacement"].as_str().unwrap_or(""),
+                        text_arg,
                     )?,
                     "insert_before_symbol" => sch_ast::insert_relative_to_symbol(
                         &lang,
                         &src,
                         sym.byte_start,
-                        args["snippet"].as_str().unwrap_or(""),
+                        text_arg,
                         true,
                     )?,
                     _ => sch_ast::insert_relative_to_symbol(
                         &lang,
                         &src,
                         sym.byte_end,
-                        args["snippet"].as_str().unwrap_or(""),
+                        text_arg,
                         false,
                     )?,
                 };
                 let new_rev = apply_atomic_edit(&abs, rev, &updated)?;
+                // Immediately re-index so subsequent symbol edits have fresh byte offsets
+                let _ = sync_index(&self.config, &mut store)?;
                 Ok(json!({ "ok": true, "file_path": sym.file_path, "new_rev": new_rev }))
             }
             "rename_symbol" => {
-                let rel = args["file_path"].as_str().unwrap_or("");
+                let rel = args["file_path"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("missing required string argument: file_path")
+                })?;
                 let line = args["line"].as_u64().unwrap_or(1) as u32;
                 let ch = args["character"].as_u64().unwrap_or(0) as u32;
-                let new_name = args["new_name"].as_str().unwrap_or("");
-                let abs = self.config.project_root.join(rel);
+                let new_name = args["new_name"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing required string argument: new_name"))?;
+                let abs = safe_resolve_path(&self.config.project_root, rel)?;
                 let (_, lang) = detect_language(&abs);
                 let edit = self
                     .lsp_pool
@@ -718,8 +777,11 @@ impl McpServer {
                 Ok(json!({ "freshness": freshness, "stats": stats, "savings": savings }))
             }
             "read_file" if self.config.enable_basic_tools => {
-                let rel = args["file_path"].as_str().unwrap_or("");
-                let content = std::fs::read_to_string(self.config.project_root.join(rel))?;
+                let rel = args["file_path"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("missing required string argument: file_path")
+                })?;
+                let abs = safe_resolve_path(&self.config.project_root, rel)?;
+                let content = std::fs::read_to_string(abs)?;
                 Ok(json!({ "file_path": rel, "content": content }))
             }
             _ => anyhow::bail!("unknown tool: {name}"),

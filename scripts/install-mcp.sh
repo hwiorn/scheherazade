@@ -28,22 +28,34 @@ register_json_mcp() {
   local cfg="$1"
   mkdir -p "$(dirname "$cfg")"
   python3 - "$cfg" "$BIN" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 cfg_path, bin_path = sys.argv[1], sys.argv[2]
-data = {}
 if os.path.exists(cfg_path):
-    try:
-        with open(cfg_path) as f:
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        try:
             data = json.load(f)
-    except Exception:
-        data = {}
+        except Exception as e:
+            print(f"  [error] refusing to overwrite malformed JSON in {cfg_path}: {e}", file=sys.stderr)
+            sys.exit(1)
+    if not isinstance(data, dict):
+        print(f"  [error] expected JSON object in {cfg_path}", file=sys.stderr)
+        sys.exit(1)
+else:
+    data = {}
 servers = data.setdefault("mcpServers", {})
 servers["scheherazade"] = {
     "command": bin_path,
     "args": ["mcp"]
 }
-with open(cfg_path, "w") as f:
-    json.dump(data, f, indent=2)
+fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(cfg_path), prefix=".sch-mcp-")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, cfg_path)
+except Exception:
+    os.unlink(tmp_path)
+    raise
 print(f"  [mcp]   registered -> {cfg_path}")
 PY
 }

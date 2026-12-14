@@ -218,8 +218,9 @@ fn extract_callee_name(node: Node<'_>, src: &[u8]) -> Option<String> {
 fn first_line_signature(slice: &[u8]) -> String {
     let text = String::from_utf8_lossy(slice);
     let first = text.lines().next().unwrap_or("").trim();
-    if first.len() > 160 {
-        format!("{}...", &first[..160])
+    if first.chars().count() > 160 {
+        let prefix: String = first.chars().take(160).collect();
+        format!("{prefix}...")
     } else {
         first.to_string()
     }
@@ -233,7 +234,8 @@ fn extract_fallback(
 ) -> FileExtraction {
     let mut symbols = Vec::new();
     let mut offset = 0usize;
-    for (idx, line) in source.lines().enumerate() {
+    for (idx, raw_line) in source.split_inclusive('\n').enumerate() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim();
         let name = if let Some(rest) = trimmed.strip_prefix("(defun ") {
             rest.split_whitespace().next().map(|s| ("function", s))
@@ -264,7 +266,7 @@ fn extract_fallback(
                 deprioritize_weight,
             });
         }
-        offset += line.len() + 1;
+        offset += raw_line.len();
     }
     FileExtraction {
         symbols,
@@ -279,8 +281,14 @@ pub fn replace_symbol_body(
     byte_end: usize,
     replacement: &str,
 ) -> std::result::Result<String, SchError> {
-    if byte_start > byte_end || byte_end > source.len() {
-        return Err(SchError::Other("symbol byte range out of bounds".into()));
+    if byte_start > byte_end
+        || byte_end > source.len()
+        || !source.is_char_boundary(byte_start)
+        || !source.is_char_boundary(byte_end)
+    {
+        return Err(SchError::Other(
+            "symbol byte range out of bounds or not on UTF-8 char boundary".into(),
+        ));
     }
     let mut updated = String::with_capacity(source.len() + replacement.len());
     updated.push_str(&source[..byte_start]);
@@ -297,8 +305,10 @@ pub fn insert_relative_to_symbol(
     snippet: &str,
     before: bool,
 ) -> std::result::Result<String, SchError> {
-    if byte_pos > source.len() {
-        return Err(SchError::Other("symbol byte position out of bounds".into()));
+    if byte_pos > source.len() || !source.is_char_boundary(byte_pos) {
+        return Err(SchError::Other(
+            "symbol byte position out of bounds or not on UTF-8 char boundary".into(),
+        ));
     }
     let mut updated = String::with_capacity(source.len() + snippet.len() + 2);
     updated.push_str(&source[..byte_pos]);

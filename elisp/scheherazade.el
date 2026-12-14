@@ -124,6 +124,12 @@
 (defvar scheherazade--dashboard-process nil
   "Running `scheherazade dashboard' process.")
 
+(defvar scheherazade--ipc-buffer ""
+  "Pending incomplete NDJSON line buffer for the Unix Domain Socket stream.")
+
+(defvar scheherazade--dashboard-buffer ""
+  "Pending stdout accumulator for detecting the dashboard HTTP URL.")
+
 ;;; ============================================================================
 ;;; 1. Mason Shared PATH & Release Binary Downloader
 ;;; ============================================================================
@@ -431,6 +437,7 @@ When FORCE is nil, skips redundant identical payloads."
   (when (scheherazade--connected-p)
     (delete-process scheherazade--process))
   (setq scheherazade--current-socket socket-path)
+  (setq scheherazade--ipc-buffer "")
   (setq scheherazade--process
         (make-network-process
          :name "scheherazade-ipc"
@@ -439,8 +446,14 @@ When FORCE is nil, skips redundant identical payloads."
          :coding 'utf-8
          :sentinel (lambda (_proc _event) (force-mode-line-update t))
          :filter (lambda (_proc chunk)
-                   (dolist (line (split-string chunk "\n" t))
-                     (scheherazade--handle-rpc-line line)))))
+                   (setq scheherazade--ipc-buffer
+                         (concat scheherazade--ipc-buffer chunk))
+                   (while (string-match "\n" scheherazade--ipc-buffer)
+                     (let ((line (substring scheherazade--ipc-buffer 0 (match-beginning 0))))
+                       (setq scheherazade--ipc-buffer
+                             (substring scheherazade--ipc-buffer (match-end 0)))
+                       (unless (string-empty-p line)
+                         (scheherazade--handle-rpc-line line)))))))
   (when (timerp scheherazade--idle-timer)
     (cancel-timer scheherazade--idle-timer))
   (setq scheherazade--idle-timer
@@ -632,6 +645,7 @@ When FORCE is nil, skips redundant identical payloads."
     (when (and scheherazade--dashboard-process
                (process-live-p scheherazade--dashboard-process))
       (delete-process scheherazade--dashboard-process))
+    (setq scheherazade--dashboard-buffer "")
     (setq scheherazade--dashboard-process
           (make-process
            :name "scheherazade-dashboard"
@@ -641,8 +655,13 @@ When FORCE is nil, skips redundant identical payloads."
                      (with-current-buffer (process-buffer proc)
                        (goto-char (point-max))
                        (insert chunk))
-                     (when (string-match "\\(http://127\\.0\\.0\\.1:[0-9]+\\)" chunk)
-                       (scheherazade--open-url (match-string 1 chunk))))))
+                     (setq scheherazade--dashboard-buffer
+                           (concat scheherazade--dashboard-buffer chunk))
+                     (when (string-match "\\(http://127\\.0\\.0\\.1:[0-9]+\\)"
+                                         scheherazade--dashboard-buffer)
+                       (let ((url (match-string 1 scheherazade--dashboard-buffer)))
+                         (setq scheherazade--dashboard-buffer "")
+                         (scheherazade--open-url url))))))
     (message "Scheherazade: starting interactive HTML/JS dashboard...")))
 
 ;;; ============================================================================
@@ -754,8 +773,8 @@ When FORCE is nil, skips redundant identical payloads."
   "Return compact mode-line status indicator for Scheherazade."
   (if (scheherazade--connected-p) " [Sch:✓]" " [Sch:○]"))
 
-(defun scheherazade--on-buffer-switch ()
-  "Hook run on buffer/window switch to auto-connect project socket."
+(defun scheherazade--on-window-buffer-change (_win)
+  "Hook run on window buffer switch to auto-connect project socket."
   (when (and scheherazade-auto-connect (buffer-file-name))
     (scheherazade-auto-connect-project)))
 
@@ -768,11 +787,13 @@ When FORCE is nil, skips redundant identical payloads."
       (progn
         (scheherazade-setup-mason-path)
         (add-hook 'window-buffer-change-functions
-                  (lambda (_win) (scheherazade--on-buffer-switch)))
+                  #'scheherazade--on-window-buffer-change)
         (add-hook 'prog-mode-hook #'scheherazade-enable-xref)
         (scheherazade-auto-connect-project))
     (when (timerp scheherazade--idle-timer)
       (cancel-timer scheherazade--idle-timer))
+    (remove-hook 'window-buffer-change-functions
+                 #'scheherazade--on-window-buffer-change)
     (remove-hook 'prog-mode-hook #'scheherazade-enable-xref)))
 
 (provide 'scheherazade)

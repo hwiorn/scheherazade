@@ -62,6 +62,15 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         max_lines: usize,
     },
+    /// Prune expired session/review/telemetry records and vacuum SQLite DB
+    Prune {
+        #[arg(long, default_value_t = 7)]
+        retention_days: i64,
+        #[arg(long, default_value_t = 5000)]
+        max_telemetry: i64,
+        #[arg(long)]
+        full_vacuum: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -125,6 +134,16 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Commands::Query { kind } => {
+            if matches!(kind, QueryKind::SocketPath) {
+                let sock = default_socket_path(&config.project_root);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "socket_path": sock.display().to_string()
+                    }))?
+                );
+                return Ok(());
+            }
             let mut store = Store::open(&config.db_path)?;
             let freshness = indexer::sync_index(&config, &mut store)?;
             let out = match kind {
@@ -206,6 +225,19 @@ async fn main() -> Result<()> {
             } else {
                 println!("{res}");
             }
+        }
+        Commands::Prune {
+            retention_days,
+            max_telemetry,
+            full_vacuum,
+        } => {
+            let mut store = Store::open(&config.db_path)?;
+            let report = store.prune_and_vacuum(retention_days, max_telemetry, full_vacuum)?;
+            let stats = store.get_stats()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "maintenance": report, "stats": stats }))?
+            );
         }
     }
     Ok(())
