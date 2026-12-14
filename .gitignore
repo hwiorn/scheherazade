@@ -8,3 +8,4 @@ handoff/
 .DS_Store
 *.swp
 *~
+*.elc
