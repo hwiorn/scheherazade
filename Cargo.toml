@@ -54,4 +54,12 @@ tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-go = "0.23"
 dirs = "6.0"
+mimalloc = "0.1"
 tempfile = "3.19"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

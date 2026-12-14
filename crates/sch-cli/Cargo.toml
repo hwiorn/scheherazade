@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 ignore.workspace = true
+mimalloc.workspace = true
 regex.workspace = true
 sch-ast = { path = "../sch-ast" }
 sch-core = { path = "../sch-core" }
