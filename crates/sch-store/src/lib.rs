@@ -77,13 +77,14 @@ pub struct GraphSnapshot {
     pub file_revs: std::collections::HashMap<i64, String>,
     pub graph_dirty: bool,
     pub sync_in_progress: bool,
+    pub last_sync_incomplete: bool,
     pub last_sync_ts: Option<i64>,
     pub extraction_policy_version: Option<String>,
 }
 
 impl GraphSnapshot {
     pub fn is_stale(&self) -> bool {
-        self.graph_dirty || self.sync_in_progress
+        self.graph_dirty || self.sync_in_progress || self.last_sync_incomplete
     }
 }
 
@@ -1154,7 +1155,7 @@ impl Store {
         let mut stale = false;
         {
             let mut stmt = tx.prepare(
-                "SELECT value FROM sch_meta WHERE key IN ('graph_dirty', 'sync_in_progress')",
+                "SELECT value FROM sch_meta WHERE key IN ('graph_dirty', 'sync_in_progress', 'last_sync_incomplete')",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in rows {
@@ -1205,12 +1206,13 @@ impl Store {
         }
         let mut graph_dirty = false;
         let mut sync_in_progress = false;
+        let mut last_sync_incomplete = false;
         let mut last_sync_ts = None;
         let mut extraction_policy_version = None;
         {
             let mut stmt = tx.prepare(
                 "SELECT key, value FROM sch_meta
-                 WHERE key IN ('graph_dirty', 'sync_in_progress', 'last_sync_ts', 'extraction_policy_version')",
+                 WHERE key IN ('graph_dirty', 'sync_in_progress', 'last_sync_incomplete', 'last_sync_ts', 'extraction_policy_version')",
             )?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -1219,6 +1221,7 @@ impl Store {
                 match k.as_str() {
                     "graph_dirty" => graph_dirty = v == "1",
                     "sync_in_progress" => sync_in_progress = v == "1",
+                    "last_sync_incomplete" => last_sync_incomplete = v == "1",
                     "last_sync_ts" => last_sync_ts = v.parse::<i64>().ok(),
                     "extraction_policy_version" => extraction_policy_version = Some(v),
                     _ => {}
@@ -1232,6 +1235,7 @@ impl Store {
             file_revs,
             graph_dirty,
             sync_in_progress,
+            last_sync_incomplete,
             last_sync_ts,
             extraction_policy_version,
         })

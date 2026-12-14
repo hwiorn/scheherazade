@@ -51,6 +51,15 @@ pub fn is_index_fresh_within_ttl(store: &Store) -> bool {
         return false;
     }
     if store
+        .get_meta("last_sync_incomplete")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+    {
+        return false;
+    }
+    if store
         .get_meta("extraction_policy_version")
         .ok()
         .flatten()
@@ -451,9 +460,16 @@ fn sync_index_with_mode(
     if needs_write || was_in_progress {
         store.set_meta("sync_in_progress", "0")?;
     }
-    if !walk_had_errors && extraction_failures.is_empty() {
+    if !walk_had_errors {
+        // Every healthy file has now been indexed under `expected_policy`; stamp policy version
+        // so persistent per-file extraction errors do not repeatedly re-index healthy files and churn symbol IDs.
         store.set_meta("extraction_policy_version", expected_policy)?;
+    }
+    if !walk_had_errors && extraction_failures.is_empty() {
+        store.set_meta("last_sync_incomplete", "0")?;
         store.set_meta("last_sync_ts", &Store::now_unix().to_string())?;
+    } else {
+        store.set_meta("last_sync_incomplete", "1")?;
     }
     Ok(FreshnessEnvelope {
         stale: !stale_files.is_empty() || walk_had_errors || !extraction_failures.is_empty(),
