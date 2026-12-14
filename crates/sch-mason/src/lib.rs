@@ -290,7 +290,13 @@ impl MasonManager {
             let venv = stage_dir.join("venv");
             let venv_s = venv.to_string_lossy().to_string();
             Self::run_isolated_cmd("python3", &["-m", "venv", &venv_s], &[]).await?;
-            let pip = venv.join("bin").join("pip").to_string_lossy().to_string();
+            let pip = if cfg!(windows) {
+                venv.join("Scripts").join("pip.exe")
+            } else {
+                venv.join("bin").join("pip")
+            }
+            .to_string_lossy()
+            .to_string();
             Self::run_isolated_cmd(&pip, &["install", "--no-input", &spec], &[]).await
         } else if let Some(rest) = purl.strip_prefix("pkg:cargo/") {
             let crate_name = rest.split('@').next().unwrap_or(rest);
@@ -417,6 +423,11 @@ impl MasonManager {
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(&target_abs, &tmp_link)?;
+                fs::rename(&tmp_link, &link_path)?;
+            }
+            #[cfg(windows)]
+            {
+                fs::copy(&target_abs, &tmp_link)?;
                 fs::rename(&tmp_link, &link_path)?;
             }
         }

@@ -154,6 +154,8 @@
       "x86_64-apple-darwin")
      ((and (eq system-type 'gnu/linux) (string= arch "x86_64"))
       "x86_64-unknown-linux-gnu")
+     ((memq system-type '(windows-nt ms-dos cygwin))
+      "x86_64-pc-windows-msvc")
      (t
       (user-error "Unsupported platform (%s / %s); build from source with cargo"
                   system-type system-configuration)))))
@@ -215,26 +217,34 @@ Verifies SHA-256 against SHA256SUMS.txt, extracts the binary, updates
    (list (let ((v (read-string "Scheherazade release tag (blank for latest): ")))
            (unless (string-empty-p (string-trim v)) (string-trim v)))))
   (let* ((target (scheherazade--detect-target))
+         (is-win (string-suffix-p "windows-msvc" target))
          (tag (if (or (null version) (string-empty-p version) (string= version "latest"))
                   (scheherazade--latest-release-tag)
                 version))
          (pkg-name (format "scheherazade-%s-%s" tag target))
-         (archive-name (concat pkg-name ".tar.gz"))
+         (archive-name (concat pkg-name (if is-win ".zip" ".tar.gz")))
+         (bin-name (if is-win "scheherazade.exe" "scheherazade"))
          (base-url (format "https://github.com/%s/releases/download/%s"
                            scheherazade-github-repo tag))
          (archive-url (format "%s/%s" base-url archive-name))
          (sums-url (format "%s/SHA256SUMS.txt" base-url))
          (tmp-dir (make-temp-file "scheherazade-dl-" t))
          (archive-file (expand-file-name archive-name tmp-dir))
-         (dest-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
+         (dest-bin (expand-file-name bin-name scheherazade-install-dir)))
     (unwind-protect
         (progn
           (message "Scheherazade: downloading %s..." archive-url)
           (url-copy-file archive-url archive-file t)
           (scheherazade--verify-sha256 archive-file sums-url archive-name)
-          (unless (zerop (call-process "tar" nil nil nil "-xzf" archive-file "-C" tmp-dir))
-            (error "Scheherazade: failed to extract %s" archive-file))
-          (let ((extracted-bin (expand-file-name "scheherazade"
+          (let ((extract-exit
+                 (if is-win
+                     (call-process "powershell" nil nil nil "-NoProfile" "-Command"
+                                   (format "Expand-Archive -Path '%s' -DestinationPath '%s' -Force"
+                                           archive-file tmp-dir))
+                   (call-process "tar" nil nil nil "-xzf" archive-file "-C" tmp-dir))))
+            (unless (zerop extract-exit)
+              (error "Scheherazade: failed to extract %s" archive-file)))
+          (let ((extracted-bin (expand-file-name bin-name
                                                  (expand-file-name pkg-name tmp-dir))))
             (unless (file-exists-p extracted-bin)
               (error "Scheherazade: binary not found in archive at %s" extracted-bin))

@@ -15,7 +15,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -99,7 +101,9 @@ impl EmacsBridge {
         self.context.lock().await.clone()
     }
 
-    /// Start the bidirectional Unix Domain Socket JSON-RPC 2.0 (NDJSON) server for `scheherazade.el`.
+    /// Start the bidirectional IPC JSON-RPC 2.0 (NDJSON) server for `scheherazade.el`.
+    /// Uses Unix Domain Socket on macOS/Linux and localhost TCP fallback on Windows.
+    #[cfg(unix)]
     pub async fn start_ipc_listener(self: Arc<Self>) -> Result<()> {
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -129,67 +133,95 @@ impl EmacsBridge {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let bridge = Arc::clone(&self);
-                let conn_id = bridge
-                    .next_conn_id
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (reader, writer) = stream.into_split();
                 tokio::spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
-                    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-                    let mut registered = false;
-
-                    let writer_task = tokio::spawn(async move {
-                        while let Some(msg) = rx.recv().await {
-                            if writer.write_all(msg.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            if writer.write_all(b"\n").await.is_err() {
-                                break;
-                            }
-                            let _ = writer.flush().await;
-                        }
-                    });
-
-                    let mut lines = BufReader::new(reader).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                            let is_valid_rpc = val.get("jsonrpc").and_then(|v| v.as_str())
-                                == Some("2.0")
-                                && val.get("method").and_then(|v| v.as_str()).is_some_and(|m| {
-                                    matches!(
-                                        m,
-                                        "context/update"
-                                            | "context/pin"
-                                            | "context/clear_pins"
-                                            | "ediff/decision"
-                                    )
-                                });
-                            if !is_valid_rpc {
-                                continue;
-                            }
-                            // Promote to active Emacs session ONLY after first valid Scheherazade JSON-RPC 2.0 frame
-                            if !registered {
-                                *bridge.outbound_tx.lock().await = Some((conn_id, tx.clone()));
-                                bridge.context.lock().await.connected = true;
-                                bridge.emit_event("emacs: connected via Unix Domain Socket");
-                                registered = true;
-                            }
-                            bridge.handle_incoming_rpc(val).await;
-                        }
-                    }
-
-                    writer_task.abort();
-                    if registered {
-                        let mut guard = bridge.outbound_tx.lock().await;
-                        if guard.as_ref().is_some_and(|(id, _)| *id == conn_id) {
-                            *guard = None;
-                            bridge.context.lock().await.connected = false;
-                            bridge.emit_event("emacs: disconnected");
-                        }
-                    }
+                    bridge.serve_ipc_stream(reader, writer).await;
                 });
             }
         });
         Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub async fn start_ipc_listener(self: Arc<Self>) -> Result<()> {
+        if let Some(parent) = self.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        std::fs::write(&self.socket_path, addr.to_string())?;
+        info!(addr = %addr, "Emacs bidirectional TCP IPC listening (Windows)");
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let bridge = Arc::clone(&self);
+                let (reader, writer) = stream.into_split();
+                tokio::spawn(async move {
+                    bridge.serve_ipc_stream(reader, writer).await;
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn serve_ipc_stream<R, W>(self: Arc<Self>, reader: R, mut writer: W)
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let conn_id = self
+            .next_conn_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let mut registered = false;
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if writer.write_all(msg.as_bytes()).await.is_err() {
+                    break;
+                }
+                if writer.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        });
+
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                let is_valid_rpc = val.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
+                    && val.get("method").and_then(|v| v.as_str()).is_some_and(|m| {
+                        matches!(
+                            m,
+                            "context/update"
+                                | "context/pin"
+                                | "context/clear_pins"
+                                | "ediff/decision"
+                        )
+                    });
+                if !is_valid_rpc {
+                    continue;
+                }
+                if !registered {
+                    *self.outbound_tx.lock().await = Some((conn_id, tx.clone()));
+                    self.context.lock().await.connected = true;
+                    self.emit_event("emacs: connected via IPC");
+                    registered = true;
+                }
+                self.handle_incoming_rpc(val).await;
+            }
+        }
+
+        writer_task.abort();
+        if registered {
+            let mut guard = self.outbound_tx.lock().await;
+            if guard.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                *guard = None;
+                self.context.lock().await.connected = false;
+                self.emit_event("emacs: disconnected");
+            }
+        }
     }
 
     async fn handle_incoming_rpc(&self, msg: Value) {
@@ -469,7 +501,7 @@ pub fn default_socket_path(project_root: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("scheherazade-{hash}.sock"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::net::UnixStream;
