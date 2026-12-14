@@ -278,10 +278,11 @@ without extracting an archive, updates `scheherazade-binary', and adds
                      local-bin))
                  (scheherazade-install-binary))))
     (unless scheherazade--version-checked
-      (setq scheherazade--version-checked t)
-      (unless (scheherazade--binary-version-ok-p bin)
-        (message "Scheherazade: %s is older than %s; run M-x scheherazade-install-binary to upgrade."
-                 bin scheherazade-required-version)))
+      (if (scheherazade--binary-version-ok-p bin)
+          (setq scheherazade--version-checked t)
+        (user-error
+         "Scheherazade binary %s is older than %s; run M-x scheherazade-install-binary to upgrade"
+         bin scheherazade-required-version)))
     bin))
 
 ;;; ============================================================================

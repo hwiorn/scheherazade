@@ -498,19 +498,29 @@ impl MasonManager {
             );
         }
         let canon_pkg = fs::canonicalize(&pkg_dir)?;
-        for bin_name in info.bins.keys() {
+        for (bin_name, rel_target) in &info.bins {
             validate_single_normal_name("binary", bin_name)?;
             let link_path = self.bin_dir().join(bin_name);
             let Ok(meta) = link_path.symlink_metadata() else {
                 continue;
             };
-            // Only remove symlink that actually resolves inside THIS package's directory
-            if meta.file_type().is_symlink() && is_owned_by_pkg(&link_path, &canon_pkg) {
+            // Only remove bin entry actually owned by THIS package (symlink on Unix, or verified copy on Windows)
+            let owned = if meta.file_type().is_symlink() {
+                is_symlink_owned_by_pkg(&link_path, &canon_pkg)
+            } else {
+                #[cfg(windows)]
+                {
+                    is_copied_bin_owned_by_pkg(&link_path, &pkg_dir, rel_target)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = rel_target;
+                    false
+                }
+            };
+            if owned {
                 fs::remove_file(&link_path).with_context(|| {
-                    format!(
-                        "failed to remove mason bin symlink '{}'",
-                        link_path.display()
-                    )
+                    format!("failed to remove mason bin entry '{}'", link_path.display())
                 })?;
             }
         }
@@ -525,12 +535,26 @@ impl MasonManager {
             return None;
         }
         let canon_pkg = fs::canonicalize(&info.install_dir).ok()?;
-        for bin_name in info.bins.keys() {
+        for (bin_name, rel_target) in &info.bins {
             if validate_single_normal_name("binary", bin_name).is_err() {
                 return None;
             }
             let link_path = self.bin_dir().join(bin_name);
-            if !is_owned_by_pkg(&link_path, &canon_pkg) {
+            let meta = link_path.symlink_metadata().ok()?;
+            let owned = if meta.file_type().is_symlink() {
+                is_symlink_owned_by_pkg(&link_path, &canon_pkg)
+            } else {
+                #[cfg(windows)]
+                {
+                    is_copied_bin_owned_by_pkg(&link_path, &info.install_dir, rel_target)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = rel_target;
+                    false
+                }
+            };
+            if !owned {
                 return None;
             }
             let target_meta = fs::metadata(&link_path).ok()?;
@@ -644,7 +668,7 @@ fn validate_single_normal_name(kind: &str, name: &str) -> Result<()> {
     }
 }
 
-fn is_owned_by_pkg(link_path: &Path, canon_pkg: &Path) -> bool {
+fn is_symlink_owned_by_pkg(link_path: &Path, canon_pkg: &Path) -> bool {
     let Ok(target) = fs::read_link(link_path) else {
         return false;
     };
@@ -659,6 +683,15 @@ fn is_owned_by_pkg(link_path: &Path, canon_pkg: &Path) -> bool {
     fs::canonicalize(&resolved)
         .map(|c| c.starts_with(canon_pkg))
         .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_copied_bin_owned_by_pkg(bin_path: &Path, pkg_dir: &Path, rel_target: &str) -> bool {
+    let candidate = pkg_dir.join(rel_target);
+    let (Ok(a), Ok(b)) = (fs::read(bin_path), fs::read(&candidate)) else {
+        return false;
+    };
+    !a.is_empty() && a == b
 }
 
 fn resolve_bin_target_path(raw: &str) -> String {

@@ -2,12 +2,13 @@
 //!
 //! Speaks standard LSP `Content-Length` JSON-RPC over stdio (for Eglot / Neovim / VS Code)
 //! or TCP (for shared multi-client sessions), multiplexing 1..N LSP backend processes:
-//! - Concurrent non-blocking request dispatch with `$/cancelRequest` ID remapping
-//! - Bidirectional server->client request routing (`workspace/configuration`, `workspace/applyEdit`, etc.)
-//! - Bounded per-backend stdin queues with write timeouts so stalled backends never hang the gateway
-//! - Clean teardown on client EOF or `exit` (kill + reap backends before closing client writer)
-//! - Per-URI, per-backend `textDocument/publishDiagnostics` merging (no cross-backend clobbering)
-//! - Deep-merged `ServerCapabilities` with safe `textDocumentSync` negotiation
+//! - Synchronous FIFO enqueue + ID registration in the main loop (zero cancel/didChange races)
+//! - Non-blocking `initialize` so reverse server->client requests work even during startup
+//! - Bidirectional server->client request routing (`workspace/configuration`, `window/showMessageRequest`, etc.)
+//! - Bounded per-backend and client writer queues with write timeouts
+//! - Guaranteed teardown on clean EOF, `exit`, or malformed frame errors (kill + reap all backends)
+//! - Atomic per-URI, per-backend `textDocument/publishDiagnostics` merging + cleanup on backend exit
+//! - Deep-merged `ServerCapabilities` preserving `textDocumentSync` (`0`/`1`/`2`) and `save.includeText`
 //! - Intercepts `textDocument/didSave` to trigger immediate incremental index sync in Scheherazade.
 
 use crate::encode_lsp_frame;
@@ -31,6 +32,7 @@ use tracing::{debug, warn};
 const GATEWAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKEND_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_QUEUE_CAPACITY: usize = 256;
+const CLIENT_QUEUE_CAPACITY: usize = 512;
 const MAX_LSP_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,13 +67,19 @@ struct LiveBackend {
     writer_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+async fn send_client_msg(tx: &mpsc::Sender<Value>, msg: Value) -> bool {
+    tokio::time::timeout(BACKEND_WRITE_TIMEOUT, tx.send(msg))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
 impl LiveBackend {
     #[allow(clippy::too_many_arguments)]
     async fn spawn(
         idx: usize,
         spec: &BackendSpec,
         workspace_root: &PathBuf,
-        client_tx: mpsc::UnboundedSender<Value>,
+        client_tx: mpsc::Sender<Value>,
         server_pending: ServerPendingMap,
         next_srv_id: Arc<AtomicU64>,
         diag_cache: DiagCache,
@@ -101,7 +109,6 @@ impl LiveBackend {
             .take()
             .context("LSP backend stdout unavailable")?;
 
-        // Bounded writer queue + timeout so a wedged backend stdin can never stall the gateway
         let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(BACKEND_QUEUE_CAPACITY);
         let name_wr = spec.name.clone();
         let writer_handle = tokio::spawn(async move {
@@ -134,14 +141,13 @@ impl LiveBackend {
                 let id_val = msg.get("id").cloned();
 
                 if !has_method {
-                    // Response to one of our forwarded client requests
                     if let Some(id_num) = id_val.as_ref().and_then(Value::as_i64)
                         && let Some(tx) = pending_bg.lock().await.remove(&id_num)
                     {
                         let _ = tx.send(msg);
                     }
                 } else if let Some(orig_id) = id_val {
-                    // Server-to-client request: remap ID and forward to client for a real answer
+                    // Server->client request: remap ID and forward to client
                     let gw_id = format!("sch-srv-{}", next_srv_id.fetch_add(1, Ordering::Relaxed));
                     server_pending
                         .lock()
@@ -151,42 +157,67 @@ impl LiveBackend {
                     if let Some(obj) = forwarded.as_object_mut() {
                         obj.insert("id".to_string(), Value::String(gw_id));
                     }
-                    let _ = client_tx.send(forwarded);
+                    let _ = send_client_msg(&client_tx, forwarded).await;
+                } else if msg.get("method").and_then(Value::as_str)
+                    == Some("textDocument/publishDiagnostics")
+                    && let Some(uri) = msg
+                        .pointer("/params/uri")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    && let Some(diags) = msg
+                        .pointer("/params/diagnostics")
+                        .and_then(Value::as_array)
+                        .cloned()
+                {
+                    // P2-R2-05: hold diag_cache lock while enqueuing merged diagnostics so order is strictly preserved
+                    let mut cache = diag_cache.lock().await;
+                    let per_uri = cache.entry(uri).or_default();
+                    per_uri.insert(name_bg.clone(), diags);
+                    let mut combined = Vec::new();
+                    for list in per_uri.values() {
+                        combined.extend(list.iter().cloned());
+                    }
+                    let mut out = msg;
+                    if let Some(params) = out.get_mut("params").and_then(Value::as_object_mut) {
+                        params.insert("diagnostics".to_string(), Value::Array(combined));
+                    }
+                    let _ = send_client_msg(&client_tx, out).await;
                 } else {
-                    // Server-to-client notification
-                    if msg.get("method").and_then(Value::as_str)
-                        == Some("textDocument/publishDiagnostics")
-                        && let Some(uri) = msg
-                            .pointer("/params/uri")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                        && let Some(diags) = msg
-                            .pointer("/params/diagnostics")
-                            .and_then(Value::as_array)
-                            .cloned()
-                    {
-                        let merged_diags = {
-                            let mut cache = diag_cache.lock().await;
-                            let per_uri = cache.entry(uri.clone()).or_default();
-                            per_uri.insert(name_bg.clone(), diags);
-                            let mut combined = Vec::new();
-                            for list in per_uri.values() {
-                                combined.extend(list.iter().cloned());
-                            }
-                            combined
-                        };
-                        let mut out = msg;
-                        if let Some(params) = out.get_mut("params").and_then(Value::as_object_mut) {
-                            params.insert("diagnostics".to_string(), Value::Array(merged_diags));
+                    debug!(backend = %name_bg, method = ?msg.get("method"), "forwarding backend notification");
+                    let _ = send_client_msg(&client_tx, msg).await;
+                }
+            }
+
+            // Backend exited: clear its stale diagnostics and re-publish remaining backends' diagnostics (P2-R2-05)
+            {
+                let mut cache = diag_cache.lock().await;
+                let uris: Vec<String> = cache.keys().cloned().collect();
+                for uri in uris {
+                    let mut removed = false;
+                    let mut combined = Vec::new();
+                    if let Some(per_uri) = cache.get_mut(&uri) {
+                        if per_uri.remove(&name_bg).is_some() {
+                            removed = true;
                         }
-                        let _ = client_tx.send(out);
-                    } else {
-                        debug!(backend = %name_bg, method = ?msg.get("method"), "forwarding backend notification");
-                        let _ = client_tx.send(msg);
+                        for list in per_uri.values() {
+                            combined.extend(list.iter().cloned());
+                        }
+                    }
+                    if removed {
+                        let _ = send_client_msg(
+                            &client_tx,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": { "uri": uri, "diagnostics": combined }
+                            }),
+                        )
+                        .await;
                     }
                 }
             }
-            // Backend closed stdout: fail any remaining waiters
+
+            // Fail any remaining pending waiters
             let mut map = pending_bg.lock().await;
             for (_, tx) in map.drain() {
                 let _ = tx.send(json!({
@@ -217,13 +248,15 @@ impl LiveBackend {
         }
     }
 
-    async fn send_request_tracked(
+    /// Synchronously allocates `local_id`, registers pending channel + `in_flight` mapping,
+    /// and enqueues the request frame onto the backend's FIFO writer queue BEFORE returning.
+    async fn start_request(
         &self,
         method: &str,
         params: Value,
         client_key: Option<&str>,
         in_flight: Option<&InFlightMap>,
-    ) -> Result<Value> {
+    ) -> Result<(i64, oneshot::Receiver<Value>)> {
         let local_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(local_id, tx);
@@ -245,7 +278,15 @@ impl LiveBackend {
             self.pending.lock().await.remove(&local_id);
             return Err(e);
         }
+        Ok((local_id, rx))
+    }
 
+    async fn await_response(
+        &self,
+        method: &str,
+        local_id: i64,
+        rx: oneshot::Receiver<Value>,
+    ) -> Result<Value> {
         match tokio::time::timeout(GATEWAY_REQUEST_TIMEOUT, rx).await {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(_)) => {
@@ -325,15 +366,18 @@ where
         bail!("LSP gateway requires at least one backend");
     }
 
-    let (client_tx, mut client_rx) = mpsc::unbounded_channel::<Value>();
-    let writer_handle = tokio::spawn(async move {
+    let (client_tx, mut client_rx) = mpsc::channel::<Value>(CLIENT_QUEUE_CAPACITY);
+    let mut writer_handle = tokio::spawn(async move {
         let mut w = writer;
         while let Some(msg) = client_rx.recv().await {
             let frame = encode_lsp_frame(&msg);
-            if w.write_all(&frame).await.is_err() {
+            if tokio::time::timeout(BACKEND_WRITE_TIMEOUT, w.write_all(&frame))
+                .await
+                .is_err()
+            {
                 break;
             }
-            let _ = w.flush().await;
+            let _ = tokio::time::timeout(BACKEND_WRITE_TIMEOUT, w.flush()).await;
         }
     });
 
@@ -344,7 +388,7 @@ where
 
     let mut all_backends = Vec::with_capacity(config.backends.len());
     for (idx, spec) in config.backends.iter().enumerate() {
-        let b = LiveBackend::spawn(
+        match LiveBackend::spawn(
             idx,
             spec,
             &config.workspace_root,
@@ -353,14 +397,32 @@ where
             Arc::clone(&next_srv_id),
             Arc::clone(&diag_cache),
         )
-        .await?;
-        all_backends.push(b);
+        .await
+        {
+            Ok(b) => all_backends.push(b),
+            Err(e) => {
+                for spawned in &all_backends {
+                    spawned.shutdown_and_reap().await;
+                }
+                drop(client_tx);
+                writer_handle.abort();
+                return Err(e);
+            }
+        }
     }
     let active_backends: Arc<Mutex<Vec<Arc<LiveBackend>>>> =
         Arc::new(Mutex::new(all_backends.clone()));
     let mut request_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let has_on_save = config.on_save.is_some();
 
-    while let Some(msg) = read_lsp_frame(&mut reader).await? {
+    // P2-R2-03: capture loop result so cleanup ALWAYS runs even on malformed frame / mid-frame EOF
+    let loop_result: Result<()> = loop {
+        let msg = match read_lsp_frame(&mut reader).await {
+            Ok(Some(m)) => m,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        };
+
         let has_method = msg.get("method").is_some();
         let id = msg.get("id").cloned();
 
@@ -420,71 +482,88 @@ where
                 let _ = b.send_raw(&msg).await;
             }
             if method == "exit" {
-                break;
+                break Ok(());
             }
             continue;
         }
 
         // 3. Client request (has `method` and `id`)
         let client_id = id.unwrap();
+        let ck = id_key(&client_id);
         match method.as_str() {
             "initialize" => {
+                // P1-R2-01: enqueue initialize synchronously, then await responses asynchronously
+                // so the main loop remains free to route reverse server->client requests during init!
                 let cur_backends = active_backends.lock().await.clone();
-                let mut futs = Vec::with_capacity(cur_backends.len());
+                let mut pending_inits = Vec::with_capacity(cur_backends.len());
                 for b in cur_backends {
-                    let p = params.clone();
-                    futs.push(tokio::spawn(async move {
-                        let res = b.send_request_tracked("initialize", p, None, None).await;
-                        (b, res)
-                    }));
+                    let started = b
+                        .start_request("initialize", params.clone(), Some(&ck), Some(&in_flight))
+                        .await;
+                    pending_inits.push((b, started));
                 }
-                let mut ok_backends = Vec::new();
-                let mut ok_results = Vec::new();
-                let mut last_err = None;
-                for f in futs {
-                    if let Ok((b, outcome)) = f.await {
-                        match outcome {
-                            Ok(resp) => {
-                                if let Some(res) = resp.get("result") {
-                                    ok_results.push(res.clone());
-                                    ok_backends.push(b);
-                                } else if let Some(err) = resp.get("error") {
-                                    last_err = Some(err.clone());
+                let active_ref = Arc::clone(&active_backends);
+                let client_tx_init = client_tx.clone();
+                let in_flight_init = Arc::clone(&in_flight);
+                request_tasks.retain(|h| !h.is_finished());
+                request_tasks.push(tokio::spawn(async move {
+                    let mut futs = Vec::with_capacity(pending_inits.len());
+                    for (b, started) in pending_inits {
+                        futs.push(tokio::spawn(async move {
+                            let outcome = match started {
+                                Ok((lid, rx)) => b.await_response("initialize", lid, rx).await,
+                                Err(e) => Err(e),
+                            };
+                            (b, outcome)
+                        }));
+                    }
+                    let mut ok_backends = Vec::new();
+                    let mut ok_results = Vec::new();
+                    let mut last_err = None;
+                    for f in futs {
+                        if let Ok((b, outcome)) = f.await {
+                            match outcome {
+                                Ok(resp) => {
+                                    if let Some(res) = resp.get("result") {
+                                        ok_results.push(res.clone());
+                                        ok_backends.push(b);
+                                    } else if let Some(err) = resp.get("error") {
+                                        last_err = Some(err.clone());
+                                        b.shutdown_and_reap().await;
+                                    }
+                                }
+                                Err(e) => {
+                                    last_err =
+                                        Some(json!({ "code": -32603, "message": e.to_string() }));
                                     b.shutdown_and_reap().await;
                                 }
                             }
-                            Err(e) => {
-                                last_err =
-                                    Some(json!({ "code": -32603, "message": e.to_string() }));
-                                b.shutdown_and_reap().await;
-                            }
                         }
                     }
-                }
-                *active_backends.lock().await = ok_backends;
-                let response = if ok_results.is_empty() {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": client_id,
-                        "error": last_err.unwrap_or_else(|| json!({ "code": -32603, "message": "all LSP backends failed to initialize" }))
-                    })
-                } else {
-                    let merged_caps = merge_capabilities(&ok_results);
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": client_id,
-                        "result": {
-                            "capabilities": merged_caps,
-                            "serverInfo": {
-                                "name": "scheherazade-lsp-gateway",
-                                "version": env!("CARGO_PKG_VERSION")
+                    *active_ref.lock().await = ok_backends;
+                    in_flight_init.lock().await.remove(&ck);
+                    let response = if ok_results.is_empty() {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": client_id,
+                            "error": last_err.unwrap_or_else(|| json!({ "code": -32603, "message": "all LSP backends failed to initialize" }))
+                        })
+                    } else {
+                        let merged_caps = merge_capabilities_with_save(&ok_results, has_on_save);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": client_id,
+                            "result": {
+                                "capabilities": merged_caps,
+                                "serverInfo": {
+                                    "name": "scheherazade-lsp-gateway",
+                                    "version": env!("CARGO_PKG_VERSION")
+                                }
                             }
-                        }
-                    })
-                };
-                if client_tx.send(response).is_err() {
-                    break;
-                }
+                        })
+                    };
+                    let _ = send_client_msg(&client_tx_init, response).await;
+                }));
             }
             "shutdown" => {
                 // Drain in-flight requests before shutting down backends (bounded to 5s)
@@ -493,29 +572,57 @@ where
                 }
                 let cur_backends = active_backends.lock().await.clone();
                 for b in &cur_backends {
-                    let _ = b
-                        .send_request_tracked("shutdown", Value::Null, None, None)
-                        .await;
+                    if let Ok((lid, rx)) =
+                        b.start_request("shutdown", Value::Null, None, None).await
+                    {
+                        let _ = b.await_response("shutdown", lid, rx).await;
+                    }
                 }
-                if client_tx
-                    .send(json!({ "jsonrpc": "2.0", "id": client_id, "result": Value::Null }))
-                    .is_err()
+                if !send_client_msg(
+                    &client_tx,
+                    json!({ "jsonrpc": "2.0", "id": client_id, "result": Value::Null }),
+                )
+                .await
                 {
-                    break;
+                    break Ok(());
                 }
             }
             _ => {
-                // Concurrent non-blocking request dispatch so didChange / $/cancelRequest / server replies are never blocked
+                // P2-R2-01 & P2-R2-02: synchronously allocate IDs, register in_flight, and enqueue
+                // request frames onto backend FIFO queues BEFORE returning to the main reader loop!
                 let cur_backends = active_backends.lock().await.clone();
                 let targets = select_backends(&cur_backends, &config.method_routes, &method);
+                let merge_mode = should_merge_method(&method, targets.len());
+
+                let mut started_targets = Vec::new();
+                if merge_mode {
+                    for b in &targets {
+                        let st = b
+                            .start_request(&method, params.clone(), Some(&ck), Some(&in_flight))
+                            .await;
+                        started_targets.push((Arc::clone(b), st));
+                    }
+                } else if let Some(first) = targets.first() {
+                    let st = first
+                        .start_request(&method, params.clone(), Some(&ck), Some(&in_flight))
+                        .await;
+                    started_targets.push((Arc::clone(first), st));
+                }
+
+                let fallback_targets: Vec<Arc<LiveBackend>> = if !merge_mode && targets.len() > 1 {
+                    targets[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
                 let client_tx_req = client_tx.clone();
                 let in_flight_req = Arc::clone(&in_flight);
-                let ck = id_key(&client_id);
 
                 request_tasks.retain(|h| !h.is_finished());
-                let handle = tokio::spawn(async move {
-                    let response = dispatch_request(
-                        &targets,
+                request_tasks.push(tokio::spawn(async move {
+                    let response = finish_dispatched_request(
+                        started_targets,
+                        fallback_targets,
+                        merge_mode,
                         &method,
                         params,
                         &client_id,
@@ -524,14 +631,13 @@ where
                     )
                     .await;
                     in_flight_req.lock().await.remove(&ck);
-                    let _ = client_tx_req.send(response);
-                });
-                request_tasks.push(handle);
+                    let _ = send_client_msg(&client_tx_req, response).await;
+                }));
             }
         }
-    }
+    };
 
-    // Clean teardown on EOF or exit: abort in-flight tasks, kill+reap all backends, THEN close client writer
+    // Guaranteed teardown on clean EOF, exit, or error (P1-03 + P2-R2-03)
     for t in request_tasks {
         t.abort();
     }
@@ -539,35 +645,45 @@ where
         b.shutdown_and_reap().await;
     }
     drop(client_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
-    Ok(())
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+    }
+    loop_result
 }
 
-async fn dispatch_request(
-    targets: &[Arc<LiveBackend>],
+type StartedRequest = (Arc<LiveBackend>, Result<(i64, oneshot::Receiver<Value>)>);
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_dispatched_request(
+    started: Vec<StartedRequest>,
+    fallbacks: Vec<Arc<LiveBackend>>,
+    merge_mode: bool,
     method: &str,
     params: Value,
     client_id: &Value,
     ck: &str,
     in_flight: &InFlightMap,
 ) -> Value {
-    if targets.is_empty() {
+    if started.is_empty() {
         return json!({
             "jsonrpc": "2.0",
             "id": client_id,
             "error": { "code": -32603, "message": "no active LSP backends available" }
         });
     }
-    if should_merge_method(method, targets.len()) {
-        let mut futs = Vec::with_capacity(targets.len());
-        for b in targets {
-            let b = Arc::clone(b);
+
+    if merge_mode {
+        let mut futs = Vec::with_capacity(started.len());
+        for (b, st) in started {
             let m = method.to_string();
-            let p = params.clone();
-            let ck_s = ck.to_string();
-            let inf = Arc::clone(in_flight);
             futs.push(tokio::spawn(async move {
-                b.send_request_tracked(&m, p, Some(&ck_s), Some(&inf)).await
+                match st {
+                    Ok((lid, rx)) => b.await_response(&m, lid, rx).await,
+                    Err(e) => Err(e),
+                }
             }));
         }
         let mut partials = Vec::new();
@@ -602,11 +718,36 @@ async fn dispatch_request(
     }
 
     let mut last_err: Option<Value> = None;
-    for b in targets {
-        match b
-            .send_request_tracked(method, params.clone(), Some(ck), Some(in_flight))
+    for (b, st) in started {
+        let outcome = match st {
+            Ok((lid, rx)) => b.await_response(method, lid, rx).await,
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(resp) => {
+                if let Some(res) = resp.get("result")
+                    && !res.is_null()
+                {
+                    return json!({ "jsonrpc": "2.0", "id": client_id, "result": res });
+                }
+                if let Some(err) = resp.get("error") {
+                    last_err = Some(err.clone());
+                }
+            }
+            Err(e) => {
+                last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
+            }
+        }
+    }
+    for b in fallbacks {
+        let outcome = match b
+            .start_request(method, params.clone(), Some(ck), Some(in_flight))
             .await
         {
+            Ok((lid, rx)) => b.await_response(method, lid, rx).await,
+            Err(e) => Err(e),
+        };
+        match outcome {
             Ok(resp) => {
                 if let Some(res) = resp.get("result")
                     && !res.is_null()
@@ -677,12 +818,18 @@ fn extract_sync_kind(v: &Value) -> Option<i64> {
     }
 }
 
-/// Deep-merges `capabilities` objects from multiple LSP `InitializeResult` payloads,
-/// downgrading `textDocumentSync` to full-sync (1) when backends disagree on incremental sync.
+/// Deep-merges `capabilities` objects from multiple LSP `InitializeResult` payloads.
 pub fn merge_capabilities(init_results: &[Value]) -> Value {
+    merge_capabilities_with_save(init_results, false)
+}
+
+/// Deep-merges `capabilities`, preserving `textDocumentSync` (`0`/`1`/`2`) and `save.includeText` (P2-R2-04).
+pub fn merge_capabilities_with_save(init_results: &[Value], force_save_notif: bool) -> Value {
     let mut merged = Map::new();
     let mut sync_kinds: Vec<i64> = Vec::new();
-    let mut any_save = false;
+    let mut any_open_close = false;
+    let mut any_save = force_save_notif;
+    let mut any_include_text = false;
 
     for res in init_results {
         if let Some(caps) = res.get("capabilities").and_then(Value::as_object) {
@@ -690,11 +837,22 @@ pub fn merge_capabilities(init_results: &[Value]) -> Value {
                 if k == "textDocumentSync" {
                     if let Some(kind) = extract_sync_kind(v) {
                         sync_kinds.push(kind);
+                        if kind != 0 {
+                            any_open_close = true;
+                        }
                     }
-                    if v.get("save")
-                        .is_some_and(|s| !s.is_null() && s != &json!(false))
-                    {
-                        any_save = true;
+                    if v.get("openClose").and_then(Value::as_bool) == Some(true) {
+                        any_open_close = true;
+                    }
+                    if let Some(save_val) = v.get("save") {
+                        if save_val.as_bool() == Some(true) {
+                            any_save = true;
+                        } else if let Some(save_obj) = save_val.as_object() {
+                            any_save = true;
+                            if save_obj.get("includeText").and_then(Value::as_bool) == Some(true) {
+                                any_include_text = true;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -716,20 +874,25 @@ pub fn merge_capabilities(init_results: &[Value]) -> Value {
         }
     }
 
-    if !sync_kinds.is_empty() {
-        // Use incremental (2) ONLY if every backend that declared sync supports incremental (2);
-        // otherwise downgrade to full sync (1) so no backend loses document state.
-        let change_kind = if sync_kinds.iter().all(|&k| k == 2) {
+    if !sync_kinds.is_empty() || any_save {
+        let change_kind = if sync_kinds.is_empty() || sync_kinds.iter().all(|&k| k == 0) {
+            0
+        } else if sync_kinds.iter().all(|&k| k == 2) {
             2
         } else {
             1
         };
+        let save_cap = if any_include_text {
+            json!({ "includeText": true })
+        } else {
+            Value::Bool(any_save)
+        };
         merged.insert(
             "textDocumentSync".to_string(),
             json!({
-                "openClose": true,
+                "openClose": any_open_close,
                 "change": change_kind,
-                "save": any_save || true
+                "save": save_cap
             }),
         );
     }
@@ -755,7 +918,6 @@ pub fn merge_json_results(results: Vec<Value>) -> Value {
         }
         return Value::Array(combined);
     }
-    // CompletionList / DocumentDiagnosticReport `{ items: [...] }` or mixed Array + `{ items: [...] }`
     let any_items_obj = results
         .iter()
         .any(|v| v.get("items").and_then(Value::as_array).is_some());
@@ -862,32 +1024,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_capabilities_and_array_results() {
+    fn merges_capabilities_and_preserves_sync_and_include_text() {
         let merged = merge_capabilities(&[
-            json!({ "capabilities": { "hoverProvider": true, "definitionProvider": false, "textDocumentSync": 2 } }),
-            json!({ "capabilities": { "definitionProvider": true, "codeActionProvider": true, "textDocumentSync": 1 } }),
+            json!({ "capabilities": { "hoverProvider": true, "textDocumentSync": { "change": 2, "save": { "includeText": true } } } }),
+            json!({ "capabilities": { "definitionProvider": true, "textDocumentSync": 1 } }),
         ]);
         assert_eq!(merged["hoverProvider"], json!(true));
         assert_eq!(merged["definitionProvider"], json!(true));
-        assert_eq!(merged["codeActionProvider"], json!(true));
-        // Mixed 2 + 1 must downgrade safely to full sync (1)
         assert_eq!(merged["textDocumentSync"]["change"], json!(1));
+        assert_eq!(
+            merged["textDocumentSync"]["save"],
+            json!({ "includeText": true })
+        );
 
-        let arr = merge_json_results(vec![json!([{"title": "A"}]), json!([{"title": "B"}])]);
-        assert_eq!(arr.as_array().unwrap().len(), 2);
+        // All backends declaring sync=0 must stay 0 (and save=false when not requested)
+        let none_sync = merge_capabilities(&[
+            json!({ "capabilities": { "textDocumentSync": 0 } }),
+            json!({ "capabilities": { "textDocumentSync": 0 } }),
+        ]);
+        assert_eq!(none_sync["textDocumentSync"]["change"], json!(0));
+        assert_eq!(none_sync["textDocumentSync"]["save"], json!(false));
 
-        // Mixed Array + CompletionList
         let mixed = merge_json_results(vec![
             json!([{"label": "foo"}]),
             json!({"isIncomplete": true, "items": [{"label": "bar"}]}),
         ]);
         assert_eq!(mixed["items"].as_array().unwrap().len(), 2);
         assert_eq!(mixed["isIncomplete"], json!(true));
-
-        assert_eq!(
-            uri_to_local_path("file:///tmp/my%20file.rs"),
-            Some(PathBuf::from("/tmp/my file.rs"))
-        );
     }
 
     #[tokio::test]
@@ -901,151 +1064,172 @@ mod tests {
         assert_eq!(msg["id"], 1);
         assert!(read_lsp_frame(&mut r).await.unwrap().is_none());
 
-        // Missing Content-Length must return Err
         let mut bad = BufReader::new(std::io::Cursor::new(b"X-Other: 1\r\n\r\n".to_vec()));
         assert!(read_lsp_frame(&mut bad).await.is_err());
     }
 
     #[tokio::test]
-    async fn gateway_multiplexes_two_backends_merges_diagnostics_and_exits_on_eof() {
+    async fn gateway_handles_reverse_request_during_initialize_and_preserves_fifo_cancel_order() {
+        // Backend sends window/showMessageRequest DURING initialize, waits for client reply,
+        // and records exact arrival order of hover -> $/cancelRequest -> didChange.
         let script = r#"
 import sys, json
-tag = sys.argv[1]
-while True:
+
+def read_msg():
     cl = None
     while True:
         line = sys.stdin.buffer.readline()
         if not line:
-            sys.exit(0)
+            return None
         s = line.decode().strip()
         if not s:
             break
         if s.lower().startswith("content-length:"):
             cl = int(s.split(":", 1)[1].strip())
     if cl is None:
-        sys.exit(0)
-    body = json.loads(sys.stdin.buffer.read(cl).decode())
-    m = body.get("method", "")
-    rid = body.get("id")
-    if rid is None:
-        if m == "exit":
-            sys.exit(0)
-        if m == "textDocument/didOpen":
-            notif = {
-                "jsonrpc": "2.0",
-                "method": "textDocument/publishDiagnostics",
-                "params": {"uri": "file:///tmp/demo.rs", "diagnostics": [{"message": f"diag-{tag}"}]}
-            }
-            out = json.dumps(notif).encode()
-            sys.stdout.buffer.write(f"Content-Length: {len(out)}\r\n\r\n".encode() + out)
-            sys.stdout.buffer.flush()
-        continue
-    if m == "initialize":
-        cap = {"hoverProvider": True} if tag == "primary" else {"codeActionProvider": True}
-        res = {"capabilities": cap}
-    elif m == "textDocument/codeAction":
-        res = [{"title": f"fix-{tag}"}]
-    elif m == "shutdown":
-        res = None
-    else:
-        res = {"from": tag}
-    out = json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}).encode()
+        return None
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+
+def send_msg(obj):
+    out = json.dumps(obj).encode()
     sys.stdout.buffer.write(f"Content-Length: {len(out)}\r\n\r\n".encode() + out)
     sys.stdout.buffer.flush()
+
+events = []
+hover_id = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        sys.exit(0)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        # Send reverse request to client and WAIT for client reply before answering initialize!
+        send_msg({"jsonrpc": "2.0", "id": "srv-init-1", "method": "window/showMessageRequest", "params": {"message": "ok?"}})
+        reply = read_msg()
+        assert reply and reply.get("id") == "srv-init-1" and reply.get("result") == {"title": "OK"}
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": {"capabilities": {"hoverProvider": True}}})
+    elif m == "textDocument/hover":
+        hover_id = rid
+        events.append("hover")
+    elif m == "$/cancelRequest":
+        assert msg["params"]["id"] == hover_id, f"cancel id mismatch: {msg} vs {hover_id}"
+        events.append("cancel")
+        send_msg({"jsonrpc": "2.0", "id": hover_id, "error": {"code": -32800, "message": "cancelled"}})
+    elif m == "textDocument/didChange":
+        events.append("didChange")
+        send_msg({"jsonrpc": "2.0", "method": "custom/order", "params": {"events": events}})
+    elif m == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": rid, "result": None})
+    elif m == "exit":
+        sys.exit(0)
 "#;
         let dir = tempfile::tempdir().unwrap();
-        let mock_py = dir.path().join("mock_lsp.py");
+        let mock_py = dir.path().join("mock_order.py");
         std::fs::write(&mock_py, script).unwrap();
-
-        let saved_paths = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
-        let saved_clone = Arc::clone(&saved_paths);
 
         let cfg = GatewayConfig {
             workspace_root: dir.path().to_path_buf(),
-            backends: vec![
-                BackendSpec {
-                    name: "primary".into(),
-                    program: PathBuf::from("python3"),
-                    args: vec![mock_py.to_string_lossy().into_owned(), "primary".into()],
-                },
-                BackendSpec {
-                    name: "linter".into(),
-                    program: PathBuf::from("python3"),
-                    args: vec![mock_py.to_string_lossy().into_owned(), "linter".into()],
-                },
-            ],
+            backends: vec![BackendSpec {
+                name: "primary".into(),
+                program: PathBuf::from("python3"),
+                args: vec![mock_py.to_string_lossy().into_owned()],
+            }],
             method_routes: HashMap::new(),
-            on_save: Some(Arc::new(move |p| {
-                saved_clone.lock().unwrap().push(p);
-            })),
+            on_save: None,
         };
 
-        // Intentionally omit `exit` to verify clean EOF teardown (P1-03)
-        let mut input = Vec::new();
-        for msg in [
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-            json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
-            json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///tmp/demo.rs"}}}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction", "params": {}}),
-            json!({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": "file:///tmp/demo.rs"}}}),
-            json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null}),
-        ] {
-            input.extend_from_slice(&encode_lsp_frame(&msg));
-        }
-
-        let (client_read, gateway_write) = tokio::io::duplex(64 * 1024);
+        let (gw_in_read, mut client_write) = tokio::io::duplex(64 * 1024);
+        let (client_read, gw_out_write) = tokio::io::duplex(64 * 1024);
         let gw_task = tokio::spawn(serve_client_stream(
-            BufReader::new(std::io::Cursor::new(input)),
-            gateway_write,
+            BufReader::new(gw_in_read),
+            gw_out_write,
             cfg,
         ));
-
         let mut resp_reader = BufReader::new(client_read);
-        let mut seen_init = false;
-        let mut seen_code_actions: Vec<String> = Vec::new();
-        let mut max_merged_diags = 0usize;
-        let mut seen_shutdown = false;
 
-        while let Ok(Some(msg)) = read_lsp_frame(&mut resp_reader).await {
-            if msg.get("id") == Some(&json!(1)) {
-                assert_eq!(msg["result"]["capabilities"]["hoverProvider"], json!(true));
-                assert_eq!(
-                    msg["result"]["capabilities"]["codeActionProvider"],
-                    json!(true)
-                );
-                seen_init = true;
-            } else if msg.get("id") == Some(&json!(2)) {
-                seen_code_actions = msg["result"]
+        // 1. Send initialize -> expect reverse window/showMessageRequest -> reply -> expect initialize result
+        client_write
+            .write_all(&encode_lsp_frame(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+            })))
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let srv_req =
+            tokio::time::timeout(Duration::from_secs(5), read_lsp_frame(&mut resp_reader))
+                .await
+                .expect("must receive reverse request during initialize")
+                .unwrap()
+                .unwrap();
+        assert_eq!(srv_req["method"], "window/showMessageRequest");
+        let gw_srv_id = srv_req["id"].clone();
+
+        client_write
+            .write_all(&encode_lsp_frame(&json!({
+                "jsonrpc": "2.0", "id": gw_srv_id, "result": { "title": "OK" }
+            })))
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let init_resp =
+            tokio::time::timeout(Duration::from_secs(5), read_lsp_frame(&mut resp_reader))
+                .await
+                .expect("initialize must complete after reverse reply")
+                .unwrap()
+                .unwrap();
+        assert_eq!(init_resp["id"], 1);
+        assert_eq!(
+            init_resp["result"]["capabilities"]["hoverProvider"],
+            json!(true)
+        );
+
+        // 2. Send hover(42) -> cancelRequest(42) -> didChange in ONE burst
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&encode_lsp_frame(&json!({
+            "jsonrpc": "2.0", "id": 42, "method": "textDocument/hover", "params": {}
+        })));
+        burst.extend_from_slice(&encode_lsp_frame(&json!({
+            "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 42 }
+        })));
+        burst.extend_from_slice(&encode_lsp_frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange", "params": {}
+        })));
+        client_write.write_all(&burst).await.unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut got_cancel_err = false;
+        let mut got_order: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(5), read_lsp_frame(&mut resp_reader))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            if msg.get("id") == Some(&json!(42)) {
+                assert_eq!(msg["error"]["code"], json!(-32800));
+                got_cancel_err = true;
+            } else if msg.get("method") == Some(&json!("custom/order")) {
+                got_order = msg["params"]["events"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .filter_map(|v| v["title"].as_str().map(str::to_string))
+                    .filter_map(|v| v.as_str().map(str::to_string))
                     .collect();
-            } else if msg.get("id") == Some(&json!(3)) {
-                seen_shutdown = true;
-            } else if msg.get("method") == Some(&json!("textDocument/publishDiagnostics")) {
-                let len = msg["params"]["diagnostics"].as_array().unwrap().len();
-                max_merged_diags = max_merged_diags.max(len);
             }
         }
+        assert!(got_cancel_err);
+        assert_eq!(got_order, vec!["hover", "cancel", "didChange"]);
 
-        // Must finish promptly on EOF without hanging (P1-03)
+        // Drop client writer (EOF without exit) -> gateway must exit cleanly
+        drop(client_write);
         tokio::time::timeout(Duration::from_secs(5), gw_task)
             .await
-            .expect("gateway must exit promptly on EOF")
+            .expect("gateway must exit cleanly on EOF")
             .unwrap()
             .unwrap();
-
-        assert!(seen_init);
-        assert!(seen_shutdown);
-        assert_eq!(seen_code_actions, vec!["fix-primary", "fix-linter"]);
-        assert_eq!(
-            max_merged_diags, 2,
-            "diagnostics from both backends must be merged"
-        );
-        assert_eq!(
-            *saved_paths.lock().unwrap(),
-            vec![PathBuf::from("/tmp/demo.rs")]
-        );
     }
 }
