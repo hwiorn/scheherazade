@@ -5,6 +5,58 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${SCHEHERAZADE_BIN:-$(command -v scheherazade || echo "$HOME/.local/bin/scheherazade")}"
 CLIENT="${1:-all}"
 
+detect_target() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "$os:$arch" in
+    Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
+    Darwin:x86_64)               echo "x86_64-apple-darwin" ;;
+    Linux:x86_64)                echo "x86_64-unknown-linux-gnu" ;;
+    *)
+      echo "Unsupported platform for prebuilt binary: ${os}/${arch}" >&2
+      return 1
+      ;;
+  esac
+}
+
+download_release_binary() {
+  local target asset repo ver base_url tmp_bin tmp_sums expected actual
+  target="$(detect_target)"
+  asset="scheherazade-${target}"
+  repo="${SCHEHERAZADE_GITHUB_REPO:-hwiorn/scheherazade}"
+  ver="${SCHEHERAZADE_VERSION:-latest}"
+  if [ "$ver" = "latest" ]; then
+    base_url="https://github.com/${repo}/releases/latest/download"
+  else
+    base_url="https://github.com/${repo}/releases/download/${ver}"
+  fi
+  tmp_bin="$(mktemp)"
+  tmp_sums="$(mktemp)"
+  trap 'rm -f "$tmp_bin" "$tmp_sums"' RETURN
+  echo "  [bin]   downloading ${base_url}/${asset}..."
+  curl -fsSL "${base_url}/${asset}" -o "$tmp_bin"
+  if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$tmp_sums" 2>/dev/null; then
+    expected="$(awk -v f="$asset" '$2 == f { print $1 }' "$tmp_sums")"
+    if [ -n "$expected" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$tmp_bin" | awk '{print $1}')"
+      else
+        actual="$(shasum -a 256 "$tmp_bin" | awk '{print $1}')"
+      fi
+      if [ "$expected" != "$actual" ]; then
+        echo "  [error] SHA-256 mismatch for ${asset} (expected ${expected}, got ${actual})" >&2
+        exit 1
+      fi
+    fi
+  fi
+  mkdir -p "$HOME/.local/bin"
+  mv "$tmp_bin" "$HOME/.local/bin/scheherazade"
+  chmod +x "$HOME/.local/bin/scheherazade"
+  BIN="$HOME/.local/bin/scheherazade"
+  echo "  [bin]   installed -> $BIN"
+}
+
 if [ ! -x "$BIN" ]; then
   if [ -x "$ROOT/target/release/scheherazade" ]; then
     mkdir -p "$HOME/.local/bin"
@@ -12,8 +64,7 @@ if [ ! -x "$BIN" ]; then
     chmod +x "$HOME/.local/bin/scheherazade"
     BIN="$HOME/.local/bin/scheherazade"
   else
-    echo "scheherazade binary not found. Build first with: make install-local" >&2
-    exit 1
+    download_release_binary
   fi
 fi
 

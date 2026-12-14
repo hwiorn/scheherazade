@@ -209,10 +209,11 @@ SHA-256 mismatch ALWAYS signals an uncaught error and aborts install."
 
 ;;;###autoload
 (defun scheherazade-install-binary (&optional version)
-  "Download and install the Scheherazade binary into `scheherazade-install-dir'.
+  "Download the bare Scheherazade binary into `scheherazade-install-dir'.
 When VERSION is nil, empty, or \"latest\", fetches the latest GitHub Release.
-Verifies SHA-256 against SHA256SUMS.txt, extracts the binary, updates
-`scheherazade-binary', and adds `scheherazade-install-dir' to `exec-path'."
+Verifies SHA-256 against SHA256SUMS.txt, installs the binary directly
+without extracting an archive, updates `scheherazade-binary', and adds
+`scheherazade-install-dir' to `exec-path'."
   (interactive
    (list (let ((v (read-string "Scheherazade release tag (blank for latest): ")))
            (unless (string-empty-p (string-trim v)) (string-trim v)))))
@@ -221,42 +222,28 @@ Verifies SHA-256 against SHA256SUMS.txt, extracts the binary, updates
          (tag (if (or (null version) (string-empty-p version) (string= version "latest"))
                   (scheherazade--latest-release-tag)
                 version))
-         (pkg-name (format "scheherazade-%s-%s" tag target))
-         (archive-name (concat pkg-name (if is-win ".zip" ".tar.gz")))
+         (asset-name (format "scheherazade-%s%s" target (if is-win ".exe" "")))
          (bin-name (if is-win "scheherazade.exe" "scheherazade"))
          (base-url (format "https://github.com/%s/releases/download/%s"
                            scheherazade-github-repo tag))
-         (archive-url (format "%s/%s" base-url archive-name))
+         (asset-url (format "%s/%s" base-url asset-name))
          (sums-url (format "%s/SHA256SUMS.txt" base-url))
-         (tmp-dir (make-temp-file "scheherazade-dl-" t))
-         (archive-file (expand-file-name archive-name tmp-dir))
+         (tmp-file (make-temp-file "scheherazade-bin-"))
          (dest-bin (expand-file-name bin-name scheherazade-install-dir)))
     (unwind-protect
         (progn
-          (message "Scheherazade: downloading %s..." archive-url)
-          (url-copy-file archive-url archive-file t)
-          (scheherazade--verify-sha256 archive-file sums-url archive-name)
-          (let ((extract-exit
-                 (if is-win
-                     (call-process "powershell" nil nil nil "-NoProfile" "-Command"
-                                   (format "Expand-Archive -Path '%s' -DestinationPath '%s' -Force"
-                                           archive-file tmp-dir))
-                   (call-process "tar" nil nil nil "-xzf" archive-file "-C" tmp-dir))))
-            (unless (zerop extract-exit)
-              (error "Scheherazade: failed to extract %s" archive-file)))
-          (let ((extracted-bin (expand-file-name bin-name
-                                                 (expand-file-name pkg-name tmp-dir))))
-            (unless (file-exists-p extracted-bin)
-              (error "Scheherazade: binary not found in archive at %s" extracted-bin))
-            (make-directory scheherazade-install-dir t)
-            (copy-file extracted-bin dest-bin t)
-            (set-file-modes dest-bin #o755)
-            (setq scheherazade-binary dest-bin)
-            (add-to-list 'exec-path scheherazade-install-dir)
-            (message "Scheherazade %s installed to %s" tag dest-bin)
-            dest-bin))
-      (when (file-directory-p tmp-dir)
-        (delete-directory tmp-dir t)))))
+          (message "Scheherazade: downloading %s..." asset-url)
+          (url-copy-file asset-url tmp-file t)
+          (scheherazade--verify-sha256 tmp-file sums-url asset-name)
+          (make-directory scheherazade-install-dir t)
+          (copy-file tmp-file dest-bin t)
+          (set-file-modes dest-bin #o755)
+          (setq scheherazade-binary dest-bin)
+          (add-to-list 'exec-path scheherazade-install-dir)
+          (message "Scheherazade %s installed to %s" tag dest-bin)
+          dest-bin)
+      (when (file-exists-p tmp-file)
+        (delete-file tmp-file)))))
 
 ;;;###autoload
 (defun scheherazade-ensure-binary ()

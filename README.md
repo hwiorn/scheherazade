@@ -151,7 +151,7 @@ cargo test 2>&1 | scheherazade slim-log
 
 ## Development & Release CI
 
-GitHub Actions CI (`.github/workflows/release.yml`) is **strictly tag-triggered (`v*`)** and publishes installable release archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`) with `SHA256SUMS.txt`.
+GitHub Actions CI (`.github/workflows/release.yml`) is **strictly tag-triggered (`v*`)** and publishes **bare platform binaries only** (`scheherazade-aarch64-apple-darwin`, `scheherazade-x86_64-apple-darwin`, `scheherazade-x86_64-unknown-linux-gnu`, `scheherazade-x86_64-pc-windows-msvc.exe`) with `SHA256SUMS.txt`. AI skills (`skills/`) and Emacs integration (`elisp/`) are installed directly from this git repository.
 
 Run the complete CI suite locally at any time:
 ```bash

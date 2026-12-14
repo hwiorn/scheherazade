@@ -36,19 +36,15 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
-            archive: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             ext: ""
-            archive: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: ""
-            archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
-            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -58,32 +54,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin scheherazade
-      - name: Package release archive (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Stage bare binary (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          PKG="scheherazade-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/scheherazade" "dist/${PKG}/"
-          cp -r elisp skills scripts LICENSE-MIT LICENSE-APACHE README.md "dist/${PKG}/"
-          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
-      - name: Package release archive (Windows)
-        if: matrix.archive == 'zip'
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/scheherazade" "dist/scheherazade-${{ matrix.target }}"
+          chmod +x "dist/scheherazade-${{ matrix.target }}"
+      - name: Stage bare binary (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $TAG = $env:GITHUB_REF_NAME
-          $PKG = "scheherazade-$TAG-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/scheherazade.exe" "dist/$PKG/"
-          Copy-Item -Recurse elisp, skills, scripts, LICENSE-MIT, LICENSE-APACHE, README.md "dist/$PKG/"
-          Compress-Archive -Path "dist/$PKG" -DestinationPath "dist/$PKG.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/scheherazade.exe" "dist/scheherazade-${{ matrix.target }}.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          path: dist/scheherazade-*
 
   publish:
     needs: build-release
@@ -97,13 +84,12 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum scheherazade-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
+            artifacts/scheherazade-*
             artifacts/SHA256SUMS.txt
