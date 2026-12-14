@@ -652,9 +652,14 @@ async fn finish_dispatched_request(
 
     // P2-R4-01: collect in completion order via JoinSet so -32800 cancellation from ANY
     // backend is returned immediately (in both merge and non-merge modes), while normal
-    // results still respect backend priority order.
+    // results still respect backend priority order. Track (backend, local_id) so abort_all()
+    // never leaks pending map entries on unresponsive backends.
+    let mut cleanup_entries: Vec<(Arc<LiveBackend>, i64)> = Vec::with_capacity(started.len());
     let mut set = tokio::task::JoinSet::new();
     for (prio, (b, st)) in started.into_iter().enumerate() {
+        if let Ok((lid, _)) = &st {
+            cleanup_entries.push((Arc::clone(&b), *lid));
+        }
         let m = method.to_string();
         set.spawn(async move {
             let outcome = match st {
@@ -673,6 +678,9 @@ async fn finish_dispatched_request(
                 && err.get("code").and_then(Value::as_i64) == Some(-32800)
             {
                 set.abort_all();
+                for (b, lid) in &cleanup_entries {
+                    b.pending.lock().await.remove(lid);
+                }
                 return json!({ "jsonrpc": "2.0", "id": client_id, "error": err });
             }
             completed.push((prio, outcome));

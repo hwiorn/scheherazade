@@ -432,7 +432,18 @@ impl MasonManager {
             #[cfg(windows)]
             {
                 let owner_path = bin_owner_path(&self.bin_dir(), &bin_name);
-                let prev_owner = fs::read_to_string(&owner_path).ok();
+                let prev_owner = match fs::read_to_string(&owner_path) {
+                    Ok(s) => Some(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "failed to read existing mason owner marker '{}'",
+                                owner_path.display()
+                            )
+                        });
+                    }
+                };
                 let owner_tmp = self
                     .bin_dir()
                     .join(format!(".{bin_name}.owner.tmp-{}", std::process::id()));
@@ -442,10 +453,17 @@ impl MasonManager {
                 fs::rename(&owner_tmp, &owner_path)?;
                 if let Err(e) = fs::rename(&tmp_link, &link_path) {
                     let _ = fs::remove_file(&tmp_link);
-                    if let Some(old) = prev_owner {
-                        let _ = fs::write(&owner_path, old);
+                    let rollback_res = if let Some(old) = prev_owner {
+                        fs::write(&owner_path, old)
                     } else {
-                        let _ = fs::remove_file(&owner_path);
+                        fs::remove_file(&owner_path)
+                    };
+                    if let Err(rb_err) = rollback_res {
+                        bail!(
+                            "failed to replace mason binary '{}': {e}; additionally failed to roll back owner marker '{}': {rb_err}",
+                            link_path.display(),
+                            owner_path.display()
+                        );
                     }
                     return Err(e.into());
                 }
