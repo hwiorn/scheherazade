@@ -84,6 +84,27 @@ fn escape_like(input: &str) -> String {
     out
 }
 
+/// Computes the exclusive lexicographical upper bound for a UTF-8 prefix range query
+/// (`col >= prefix AND col < upper`). Returns `None` if `prefix` is empty or consists
+/// solely of `U+10FFFF`.
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut next = u32::from(last).saturating_add(1);
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(next_ch) = char::from_u32(next) {
+            chars.push(next_ch);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 fn is_busy_error(err: &rusqlite::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
@@ -155,8 +176,8 @@ impl Store {
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -32000;",
         )?;
-        // Only run write-lock pragmas on first-time initialization
-        if ver < 1 {
+        // Only run write-lock pragmas on first-time initialization or schema upgrade
+        if ver < 2 {
             retry_busy(|| {
                 self.conn.execute_batch(
                     "PRAGMA auto_vacuum = INCREMENTAL;
@@ -243,7 +264,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if ver >= 1 {
+        if ver >= 2 {
             return Ok(());
         }
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
@@ -322,22 +343,9 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS idx_doc_lines_file ON doc_lines(file_id, line_no);
 
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
-                    symbol_id UNINDEXED,
-                    name,
-                    fqname,
-                    signature,
-                    file_path
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_lines USING fts5(
-                    file_id UNINDEXED,
-                    file_path,
-                    line_no UNINDEXED,
-                    page_or_sheet UNINDEXED,
-                    section_path,
-                    text
-                );
+                DROP TABLE IF EXISTS fts_symbols;
+                DROP TABLE IF EXISTS fts_lines;
+                DROP INDEX IF EXISTS idx_symbols_fqname;
 
                 CREATE TABLE IF NOT EXISTS session_seen (
                     session_id TEXT NOT NULL,
@@ -367,7 +375,7 @@ impl Store {
                     saved_tokens INTEGER NOT NULL,
                     ts INTEGER NOT NULL
                 );
-                PRAGMA user_version = 1;",
+                PRAGMA user_version = 2;",
             )
         })
     }
@@ -427,11 +435,6 @@ impl Store {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (fid, _) in &missing {
-                tx.execute(
-                    "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
-                    params![fid],
-                )?;
-                tx.execute("DELETE FROM fts_lines WHERE file_id = ?1", params![fid])?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![fid])?;
             }
             tx.execute(
@@ -607,10 +610,6 @@ impl Store {
                 params![rel_path],
                 |r| r.get(0),
             )?;
-            tx.execute(
-                "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
-                params![file_id],
-            )?;
             tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
             tx.execute(
                 "DELETE FROM edge_hints WHERE file_id = ?1",
@@ -624,7 +623,7 @@ impl Store {
                     params![
                         file_id,
                         sym.name,
-                        sym.fqname,
+                        "",
                         sym.kind,
                         sym.signature,
                         sym.start_line as i64,
@@ -635,11 +634,6 @@ impl Store {
                         if sym.is_test { 1 } else { 0 },
                         sym.deprioritize_weight,
                     ],
-                )?;
-                let sym_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO fts_symbols (symbol_id, name, fqname, signature, file_path) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![sym_id, sym.name, sym.fqname, sym.signature, rel_path],
                 )?;
             }
             for (src, dst, kind) in edge_hints {
@@ -702,25 +696,12 @@ impl Store {
                 |r| r.get(0),
             )?;
             tx.execute("DELETE FROM doc_lines WHERE file_id = ?1", params![file_id])?;
-            tx.execute("DELETE FROM fts_lines WHERE file_id = ?1", params![file_id])?;
             for line in lines {
                 tx.execute(
                     "INSERT INTO doc_lines (file_id, line_no, page_or_sheet, section_path, text)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         file_id,
-                        line.line_no as i64,
-                        line.page_or_sheet,
-                        line.section_path,
-                        line.text
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO fts_lines (file_id, file_path, line_no, page_or_sheet, section_path, text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        file_id,
-                        rel_path,
                         line.line_no as i64,
                         line.page_or_sheet,
                         line.section_path,
@@ -801,17 +782,41 @@ impl Store {
     }
 
     pub fn get_symbols_by_exact_name(&self, name: &str, limit: usize) -> Result<Vec<SymbolRecord>> {
-        let mut stmt = self.conn.prepare(
+        if name.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some((path_part, sym_part)) = name.rsplit_once("::") {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                        s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                        s.is_test, s.deprioritize_weight
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE (f.path = ?1 AND s.name = ?2)
+                    OR s.name = ?3
+                    OR COALESCE(NULLIF(s.fqname, ''), f.path || '::' || s.name) = ?3
+                 ORDER BY s.deprioritize_weight DESC, f.path ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![path_part, sym_part, name, sql_limit],
+                Self::map_symbol,
+            )?;
+            return Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?);
+        }
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
                     s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
                     s.is_test, s.deprioritize_weight
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 OR s.fqname = ?1
+             WHERE s.name = ?1
+                OR COALESCE(NULLIF(s.fqname, ''), f.path || '::' || s.name) = ?1
              ORDER BY s.deprioritize_weight DESC, f.path ASC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![name, limit as i64], Self::map_symbol)?;
+        let rows = stmt.query_map(params![name, sql_limit], Self::map_symbol)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -938,10 +943,7 @@ impl Store {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM fts_symbols WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
-                params![file_id],
-            )?;
+            let _ = file_path;
             tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
 
             let mut ids = Vec::with_capacity(symbols.len());
@@ -952,7 +954,7 @@ impl Store {
                     params![
                         file_id,
                         sym.name,
-                        sym.fqname,
+                        "",
                         sym.kind,
                         sym.signature,
                         sym.start_line as i64,
@@ -965,10 +967,6 @@ impl Store {
                     ],
                 )?;
                 let sym_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO fts_symbols (symbol_id, name, fqname, signature, file_path) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![sym_id, sym.name, sym.fqname, sym.signature, file_path],
-                )?;
                 ids.push(sym_id);
             }
             tx.commit()?;
@@ -995,26 +993,44 @@ impl Store {
     }
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Result<Vec<SymbolRecord>> {
-        // Fast path: indexed exact + prefix lookup using idx_symbols_name B-tree (<2ms on 170k symbols)
-        let prefix_hi = format!("{query}\u{10FFFF}");
-        let mut fast_stmt = self.conn.prepare_cached(
-            "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
-                    s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
-                    s.is_test, s.deprioritize_weight
-             FROM symbols s
-             JOIN files f ON f.id = s.file_id
-             WHERE s.name >= ?1 AND s.name < ?2
-             ORDER BY (s.name = ?1) DESC, s.deprioritize_weight DESC, s.name ASC
-             LIMIT ?3",
-        )?;
-        let fast_rows = fast_stmt
-            .query_map(params![query, prefix_hi, limit as i64], Self::map_symbol)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if !fast_rows.is_empty() {
-            return Ok(fast_rows);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut results: Vec<SymbolRecord> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+        // Fast path: indexed exact + prefix lookup using idx_symbols_name B-tree
+        if !query.is_empty()
+            && !query.contains("::")
+            && let Some(prefix_hi) = next_prefix_bound(query)
+        {
+            let mut fast_stmt = self.conn.prepare_cached(
+                "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                        s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                        s.is_test, s.deprioritize_weight
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name >= ?1 AND s.name < ?2
+                 ORDER BY (s.name = ?1) DESC, s.deprioritize_weight DESC, s.name ASC
+                 LIMIT ?3",
+            )?;
+            let fast_rows = fast_stmt
+                .query_map(params![query, prefix_hi, sql_limit], Self::map_symbol)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for row in fast_rows {
+                if seen_ids.insert(row.id) {
+                    results.push(row);
+                }
+            }
         }
 
-        // Substring fallback when no exact/prefix hit exists
+        if results.len() >= limit {
+            results.truncate(limit);
+            return Ok(results);
+        }
+
+        // Supplement with case-insensitive substring + fqname search up to `limit`
         let escaped = escape_like(query);
         let like_pat = format!("%{escaped}%");
         let mut stmt = self.conn.prepare_cached(
@@ -1025,11 +1041,21 @@ impl Store {
              JOIN files f ON f.id = s.file_id
              WHERE s.name LIKE ?1 ESCAPE '\\'
                 OR s.signature LIKE ?1 ESCAPE '\\'
+                OR COALESCE(NULLIF(s.fqname, ''), f.path || '::' || s.name) LIKE ?1 ESCAPE '\\'
              ORDER BY (s.name = ?2) DESC, s.deprioritize_weight DESC, s.name ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![like_pat, query, limit as i64], Self::map_symbol)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let rows = stmt.query_map(params![like_pat, query, sql_limit], Self::map_symbol)?;
+        for row in rows {
+            let sym = row?;
+            if seen_ids.insert(sym.id) {
+                results.push(sym);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(results)
     }
 
     pub fn get_symbols_in_file(&self, rel_path: &str) -> Result<Vec<SymbolRecord>> {
@@ -1060,6 +1086,57 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn get_symbol_with_file_rev(&self, id: i64) -> Result<Option<(SymbolRecord, String)>> {
+        self.conn
+            .query_row(
+                "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                        s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                        s.is_test, s.deprioritize_weight, f.rev
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.id = ?1",
+                params![id],
+                |r| {
+                    let sym = Self::map_symbol(r)?;
+                    let rev: String = r.get(14)?;
+                    Ok((sym, rev))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn load_graph_snapshot(&self) -> Result<(Vec<SymbolRecord>, Vec<EdgeRecord>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let syms = {
+            let mut stmt = tx.prepare(
+                "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                        s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                        s.is_test, s.deprioritize_weight
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id",
+            )?;
+            let rows = stmt.query_map([], Self::map_symbol)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let edges = {
+            let mut stmt =
+                tx.prepare("SELECT src_id, dst_id, kind, provenance, confidence FROM edges")?;
+            let rows = stmt.query_map([], |r| {
+                Ok(EdgeRecord {
+                    src_id: r.get(0)?,
+                    dst_id: r.get(1)?,
+                    kind: EdgeKind::from_str_lossy(&r.get::<_, String>(2)?),
+                    provenance: EdgeProvenance::from_str_lossy(&r.get::<_, String>(3)?),
+                    confidence: r.get(4)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok((syms, edges))
     }
 
     pub fn all_symbols(&self) -> Result<Vec<SymbolRecord>> {
@@ -1391,5 +1468,131 @@ mod tests {
         // Verify prune_and_vacuum succeeds cleanly
         let maint = store.prune_and_vacuum(7, 1000, false).unwrap();
         assert!(maint.vacuumed);
+    }
+
+    #[test]
+    fn fqname_prefix_unicode_limit_and_snapshot_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("reg.db");
+        let mut store = Store::open(&db).unwrap();
+        let stat = FileStat {
+            size: 100,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 9,
+        };
+        let make_sym = |name: &str| SymbolRecord {
+            id: 0,
+            file_id: 0,
+            file_path: "src/lib.rs".into(),
+            name: name.into(),
+            fqname: format!("src/lib.rs::{name}"),
+            kind: "function".into(),
+            signature: format!("pub fn {name}()"),
+            start_line: 1,
+            end_line: 2,
+            byte_start: 0,
+            byte_end: 20,
+            parent_id: None,
+            is_test: false,
+            deprioritize_weight: 1.0,
+        };
+        store
+            .commit_file_batch(
+                &[CodeFileBatchItem {
+                    rel_path: "src/lib.rs".into(),
+                    lang: "rust".into(),
+                    stat,
+                    blake3: "h1".into(),
+                    rev: "rev42".into(),
+                    symbols: vec![
+                        make_sym("ab"),
+                        make_sym("abc"),
+                        make_sym("Abc"),
+                        make_sym("cab"),
+                        make_sym("한글"),
+                        make_sym("한자"),
+                        make_sym("ab\u{10FFFF}"),
+                    ],
+                    edge_hints: vec![],
+                }],
+                &[],
+            )
+            .unwrap();
+
+        // P1-04: exact & search fqname works even when stored fqname column is empty
+        let exact_fq = store
+            .get_symbols_by_exact_name("src/lib.rs::abc", 10)
+            .unwrap();
+        assert_eq!(exact_fq.len(), 1);
+        assert_eq!(exact_fq[0].fqname, "src/lib.rs::abc");
+        assert!(store.get_symbols_by_exact_name("", 10).unwrap().is_empty());
+
+        let search_fq = store.search_symbols("src/lib.rs::abc", 10).unwrap();
+        assert!(search_fq.iter().any(|s| s.fqname == "src/lib.rs::abc"));
+
+        // P2-01: prefix + case-insensitive + substring + U+10FFFF + dedup + LIMIT bounds
+        let ab_hits = store.search_symbols("ab", 10).unwrap();
+        let names: HashSet<String> = ab_hits.iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains("ab"));
+        assert!(names.contains("abc"));
+        assert!(names.contains("Abc"));
+        assert!(names.contains("cab"));
+        assert!(names.contains("ab\u{10FFFF}"));
+        assert_eq!(ab_hits.len(), names.len(), "no duplicate symbol IDs");
+
+        let ko_hits = store.search_symbols("한", 10).unwrap();
+        assert_eq!(ko_hits.len(), 2);
+
+        assert!(store.search_symbols("ab", 0).unwrap().is_empty());
+        assert_eq!(store.search_symbols("ab", 1).unwrap().len(), 1);
+        assert!(!store.search_symbols("ab", usize::MAX).unwrap().is_empty());
+
+        // P1-01: get_symbol_with_file_rev returns indexed file rev atomically
+        let (sym, rev) = store
+            .get_symbol_with_file_rev(exact_fq[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sym.name, "abc");
+        assert_eq!(rev, "rev42");
+
+        // P1-03: load_graph_snapshot returns symbols & edges in one transaction
+        let (snap_syms, snap_edges) = store.load_graph_snapshot().unwrap();
+        assert_eq!(snap_syms.len(), 7);
+        assert!(snap_edges.is_empty());
+    }
+
+    #[test]
+    fn upgrades_v1_db_and_drops_legacy_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy_v1.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sch_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, lang TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, inode INTEGER NOT NULL, blake3 TEXT NOT NULL, rev TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE symbols (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, name TEXT NOT NULL, fqname TEXT NOT NULL, kind TEXT NOT NULL, signature TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, byte_start INTEGER NOT NULL, byte_end INTEGER NOT NULL, parent_id INTEGER, is_test INTEGER NOT NULL DEFAULT 0, deprioritize_weight REAL NOT NULL DEFAULT 1.0);
+                 CREATE INDEX idx_symbols_fqname ON symbols(fqname);
+                 CREATE VIRTUAL TABLE fts_symbols USING fts5(symbol_id UNINDEXED, name, fqname, signature, file_path);
+                 CREATE VIRTUAL TABLE fts_lines USING fts5(file_id UNINDEXED, file_path, line_no UNINDEXED, page_or_sheet UNINDEXED, section_path, text);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+        let fts_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('fts_symbols', 'fts_lines', 'idx_symbols_fqname')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_count, 0);
     }
 }

@@ -429,49 +429,59 @@ async fn handle_index(State(st): State<HttpState>) -> Html<String> {
 }
 
 async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
-    if let Ok(store) = Store::open_readonly(&st.db_path) {
-        let index = store.get_stats().ok();
-        let savings = store.get_savings().ok();
-        let emacs = st.bridge.get_context().await;
-        Json(json!({ "index": index, "savings": savings, "emacs": emacs }))
-    } else {
-        Json(json!({ "error": "store unavailable" }))
+    match Store::open_readonly(&st.db_path) {
+        Ok(store) => match (store.get_stats(), store.get_savings()) {
+            (Ok(index), Ok(savings)) => {
+                let stale = store.get_meta("graph_dirty").ok().flatten().as_deref() == Some("1")
+                    || store.get_meta("sync_in_progress").ok().flatten().as_deref() == Some("1");
+                let emacs = st.bridge.get_context().await;
+                Json(json!({ "index": index, "savings": savings, "emacs": emacs, "stale": stale }))
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                Json(json!({ "error": format!("stats query failed: {err}") }))
+            }
+        },
+        Err(err) => Json(json!({ "error": format!("store unavailable: {err}") })),
     }
 }
 
 async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
-    if let Ok(store) = Store::open_readonly(&st.db_path) {
-        let syms = store.all_symbols().unwrap_or_default();
-        let edges = store.all_edges().unwrap_or_default();
-        let mut deg: HashMap<i64, usize> = HashMap::new();
-        for e in &edges {
-            *deg.entry(e.src_id).or_default() += 1;
-            *deg.entry(e.dst_id).or_default() += 1;
-        }
-        let nodes: Vec<RenderNode> = syms
-            .into_iter()
-            .take(300)
-            .map(|s| RenderNode {
-                id: s.id,
-                label: s.name,
-                file_path: s.file_path,
-                line: s.start_line,
-                degree: deg.get(&s.id).copied().unwrap_or(0),
-            })
-            .collect();
-        let redges: Vec<RenderEdge> = edges
-            .into_iter()
-            .take(600)
-            .map(|e| RenderEdge {
-                src: e.src_id,
-                dst: e.dst_id,
-                kind: e.kind.as_str().to_string(),
-                provenance: e.provenance.as_str().to_string(),
-            })
-            .collect();
-        Json(json!({ "nodes": nodes, "edges": redges }))
-    } else {
-        Json(json!({ "nodes": [], "edges": [] }))
+    match Store::open_readonly(&st.db_path) {
+        Ok(store) => match store.load_graph_snapshot() {
+            Ok((syms, edges)) => {
+                let stale = store.get_meta("graph_dirty").ok().flatten().as_deref() == Some("1")
+                    || store.get_meta("sync_in_progress").ok().flatten().as_deref() == Some("1");
+                let mut deg: HashMap<i64, usize> = HashMap::new();
+                for e in &edges {
+                    *deg.entry(e.src_id).or_default() += 1;
+                    *deg.entry(e.dst_id).or_default() += 1;
+                }
+                let nodes: Vec<RenderNode> = syms
+                    .into_iter()
+                    .take(300)
+                    .map(|s| RenderNode {
+                        id: s.id,
+                        label: s.name,
+                        file_path: s.file_path,
+                        line: s.start_line,
+                        degree: deg.get(&s.id).copied().unwrap_or(0),
+                    })
+                    .collect();
+                let redges: Vec<RenderEdge> = edges
+                    .into_iter()
+                    .take(600)
+                    .map(|e| RenderEdge {
+                        src: e.src_id,
+                        dst: e.dst_id,
+                        kind: e.kind.as_str().to_string(),
+                        provenance: e.provenance.as_str().to_string(),
+                    })
+                    .collect();
+                Json(json!({ "nodes": nodes, "edges": redges, "stale": stale }))
+            }
+            Err(err) => Json(json!({ "error": format!("graph snapshot failed: {err}") })),
+        },
+        Err(err) => Json(json!({ "error": format!("store unavailable: {err}") })),
     }
 }
 

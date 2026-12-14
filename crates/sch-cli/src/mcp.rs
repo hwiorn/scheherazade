@@ -549,12 +549,29 @@ impl McpServer {
                 }
                 let mut store = self.store.lock().await;
                 let _ = sync_index(&self.config, &mut store)?;
-                let sym = store
-                    .get_symbol_by_id(sym_id)?
+                let (sym, indexed_rev) = store
+                    .get_symbol_with_file_rev(sym_id)?
                     .ok_or_else(|| anyhow::anyhow!("symbol {sym_id} not found"))?;
+                if indexed_rev != rev {
+                    anyhow::bail!(
+                        "stale symbol index for {}: indexed rev '{}' != requested rev '{}' (re-index required before symbol edit)",
+                        sym.file_path,
+                        indexed_rev,
+                        rev
+                    );
+                }
                 let abs = safe_resolve_path(&self.config.project_root, &sym.file_path)?;
                 let (_, lang) = detect_language(&abs);
                 let src = std::fs::read_to_string(&abs)?;
+                let current_rev = sch_core::compute_rev(src.as_bytes());
+                if current_rev != rev {
+                    anyhow::bail!(
+                        "rev conflict on {}: disk rev '{}' != requested rev '{}'",
+                        sym.file_path,
+                        current_rev,
+                        rev
+                    );
+                }
                 let updated = match name {
                     "replace_symbol_body" => sch_ast::replace_symbol_body(
                         &lang,
@@ -580,8 +597,14 @@ impl McpServer {
                 };
                 let new_rev = apply_atomic_edit(&abs, rev, &updated)?;
                 // Immediately force re-index so subsequent symbol edits have fresh byte offsets
-                let _ = sync_index_force(&self.config, &mut store)?;
-                Ok(json!({ "ok": true, "file_path": sym.file_path, "new_rev": new_rev }))
+                let post_freshness = sync_index_force(&self.config, &mut store)?;
+                Ok(json!({
+                    "ok": true,
+                    "file_path": sym.file_path,
+                    "new_rev": new_rev,
+                    "reindex_deferred": post_freshness.stale,
+                    "freshness": post_freshness
+                }))
             }
             "rename_symbol" => {
                 let rel = args["file_path"].as_str().ok_or_else(|| {

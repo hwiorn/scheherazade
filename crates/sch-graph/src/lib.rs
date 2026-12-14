@@ -61,8 +61,7 @@ impl GraphEngine {
     }
 
     pub fn from_store(store: &Store) -> Result<Self> {
-        let all_syms = store.all_symbols()?;
-        let all_edges = store.all_edges()?;
+        let (all_syms, all_edges) = store.load_graph_snapshot()?;
         Ok(Self::from_parts(all_syms, all_edges))
     }
 

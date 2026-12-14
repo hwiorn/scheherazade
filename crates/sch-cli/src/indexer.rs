@@ -18,7 +18,9 @@ const MAX_BINARY_DOC_LINES: usize = 400;
 const MAX_TEXT_DOC_SUMMARY_LINES: usize = 80;
 const BATCH_COMMIT_SIZE: usize = 500;
 
-pub fn sync_ttl_secs() -> i64 {
+pub const EXTRACTION_POLICY_VERSION: &str = "2";
+
+fn sync_ttl_secs() -> i64 {
     std::env::var("SCHEHERAZADE_SYNC_TTL_SECS")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
@@ -28,6 +30,21 @@ pub fn sync_ttl_secs() -> i64 {
 pub fn is_index_fresh_within_ttl(store: &Store) -> bool {
     let ttl = sync_ttl_secs();
     if ttl <= 0 {
+        return false;
+    }
+    if store.get_meta("graph_dirty").ok().flatten().as_deref() == Some("1") {
+        return false;
+    }
+    if store.get_meta("sync_in_progress").ok().flatten().as_deref() == Some("1") {
+        return false;
+    }
+    if store
+        .get_meta("extraction_policy_version")
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(EXTRACTION_POLICY_VERSION)
+    {
         return false;
     }
     store
@@ -56,13 +73,21 @@ fn is_skipped_filename(name: &str) -> bool {
         || name.ends_with(".map")
 }
 
-/// Keep headings only for plain-text Markdown/Org files so huge docs/ folders stay tiny in SQLite
-/// (binary PDF/DOCX/PPTX/XLSX/HWPX/HWP keep full extracted text lines).
+/// Compact plain-text Markdown/Org files by keeping headings (with first-16-line fallback
+/// if no headings exist) so huge docs/ folders stay tiny in SQLite.
+/// Set `SCHEHERAZADE_DOC_FULL=1` to keep full body lines up to `MAX_BINARY_DOC_LINES`.
 fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
+    let full_mode = std::env::var("SCHEHERAZADE_DOC_FULL")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if full_mode {
+        return lines.into_iter().take(MAX_BINARY_DOC_LINES).collect();
+    }
     if lines.len() <= 16 {
         return lines;
     }
-    let mut out = Vec::new();
+    let mut headings = Vec::new();
+    let mut fallback = Vec::new();
     for l in lines {
         let trimmed = l.text.trim();
         if trimmed.is_empty() {
@@ -71,13 +96,18 @@ fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
         let is_heading = (lang == "markdown" && trimmed.starts_with('#'))
             || (lang == "org" && trimmed.starts_with('*') && trimmed.contains(' '));
         if is_heading {
-            out.push(l);
-            if out.len() >= MAX_TEXT_DOC_SUMMARY_LINES {
-                break;
+            if headings.len() < MAX_TEXT_DOC_SUMMARY_LINES {
+                headings.push(l);
             }
+        } else if fallback.len() < 16 {
+            fallback.push(l);
         }
     }
-    out
+    if headings.is_empty() {
+        fallback
+    } else {
+        headings
+    }
 }
 
 struct DirtyCandidate {
@@ -92,7 +122,7 @@ struct DirtyCandidate {
 enum ExtractedItem {
     Code(CodeFileBatchItem),
     Doc(DocFileBatchItem),
-    Failed,
+    Failed(String),
 }
 
 /// Incrementally synchronize the SQLite index with the working tree.
@@ -135,7 +165,9 @@ fn sync_index_with_mode(
 
     let mut live_paths = HashSet::new();
     let mut walk_had_errors = false;
-    let force_backfill = store.needs_edge_hints_backfill()?;
+    let policy_mismatch =
+        store.get_meta("extraction_policy_version")?.as_deref() != Some(EXTRACTION_POLICY_VERSION);
+    let force_backfill = store.needs_edge_hints_backfill()? || policy_mismatch;
     let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
     let mut dirty = Vec::new();
 
@@ -226,99 +258,113 @@ fn sync_index_with_mode(
         });
     }
 
-    // Parallel multi-core extraction (zero SQLite lock held during CPU parsing!)
-    let extracted: Vec<ExtractedItem> = dirty
-        .into_par_iter()
-        .map(|cand| {
-            let Ok(bytes) = std::fs::read(&cand.abs_path) else {
-                return ExtractedItem::Failed;
-            };
-            let hash = compute_blake3(&bytes);
-            let rev = compute_rev(&bytes);
-            match cand.kind {
-                FileKind::Code => {
-                    let Ok(src) = String::from_utf8(bytes) else {
-                        return ExtractedItem::Failed;
-                    };
-                    let Ok(ext) =
-                        sch_ast::extract_file(0, &cand.rel_str, &cand.lang, &src, cand.weight)
-                    else {
-                        return ExtractedItem::Failed;
-                    };
-                    let hints: Vec<_> = ext
-                        .edge_hints
-                        .into_iter()
-                        .map(|h| (h.src_name, h.dst_name, h.kind))
-                        .collect();
-                    ExtractedItem::Code(CodeFileBatchItem {
-                        rel_path: cand.rel_str,
-                        lang: cand.lang,
-                        stat: cand.stat,
-                        blake3: hash,
-                        rev,
-                        symbols: ext.symbols,
-                        edge_hints: hints,
-                    })
-                }
-                FileKind::Doc => {
-                    let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
-                        return ExtractedItem::Failed;
-                    };
-                    if matches!(cand.lang.as_str(), "markdown" | "org") {
-                        lines = compact_text_doc_lines(lines, &cand.lang);
-                    } else {
-                        lines.truncate(MAX_BINARY_DOC_LINES);
+    let mut stale_files = Vec::new();
+    let mut extraction_failures: Vec<String> = Vec::new();
+    let mut code_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
+    let mut doc_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
+
+    let needs_write = !dirty.is_empty() || code_changed;
+    if needs_write {
+        // Invalidate TTL and mark sync in progress before the first batch commit
+        // so concurrent read-only queries never report stale=false on a partial index.
+        let _ = store.set_meta("sync_in_progress", "1");
+        let _ = store.set_meta("last_sync_ts", "0");
+    }
+
+    // Bounded-memory chunked parallel extraction: at most BATCH_COMMIT_SIZE files in RAM at once
+    let mut dirty_iter = dirty.into_iter();
+    loop {
+        let chunk: Vec<DirtyCandidate> = dirty_iter.by_ref().take(BATCH_COMMIT_SIZE).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let extracted: Vec<ExtractedItem> = chunk
+            .into_par_iter()
+            .map(|cand| {
+                let Ok(bytes) = std::fs::read(&cand.abs_path) else {
+                    return ExtractedItem::Failed(cand.rel_str);
+                };
+                let hash = compute_blake3(&bytes);
+                let rev = compute_rev(&bytes);
+                match cand.kind {
+                    FileKind::Code => {
+                        let Ok(src) = String::from_utf8(bytes) else {
+                            return ExtractedItem::Failed(cand.rel_str);
+                        };
+                        let Ok(ext) =
+                            sch_ast::extract_file(0, &cand.rel_str, &cand.lang, &src, cand.weight)
+                        else {
+                            return ExtractedItem::Failed(cand.rel_str);
+                        };
+                        let hints: Vec<_> = ext
+                            .edge_hints
+                            .into_iter()
+                            .map(|h| (h.src_name, h.dst_name, h.kind))
+                            .collect();
+                        ExtractedItem::Code(CodeFileBatchItem {
+                            rel_path: cand.rel_str,
+                            lang: cand.lang,
+                            stat: cand.stat,
+                            blake3: hash,
+                            rev,
+                            symbols: ext.symbols,
+                            edge_hints: hints,
+                        })
                     }
-                    ExtractedItem::Doc(DocFileBatchItem {
+                    FileKind::Doc => {
+                        let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
+                            return ExtractedItem::Failed(cand.rel_str);
+                        };
+                        if matches!(cand.lang.as_str(), "markdown" | "org") {
+                            lines = compact_text_doc_lines(lines, &cand.lang);
+                        } else {
+                            lines.truncate(MAX_BINARY_DOC_LINES);
+                        }
+                        ExtractedItem::Doc(DocFileBatchItem {
+                            rel_path: cand.rel_str,
+                            kind: cand.kind,
+                            lang: cand.lang,
+                            stat: cand.stat,
+                            blake3: hash,
+                            rev,
+                            lines,
+                        })
+                    }
+                    FileKind::Config => ExtractedItem::Doc(DocFileBatchItem {
                         rel_path: cand.rel_str,
                         kind: cand.kind,
                         lang: cand.lang,
                         stat: cand.stat,
                         blake3: hash,
                         rev,
-                        lines,
-                    })
+                        lines: Vec::new(),
+                    }),
                 }
-                FileKind::Config => ExtractedItem::Doc(DocFileBatchItem {
-                    rel_path: cand.rel_str,
-                    kind: cand.kind,
-                    lang: cand.lang,
-                    stat: cand.stat,
-                    blake3: hash,
-                    rev,
-                    lines: Vec::new(),
-                }),
-            }
-        })
-        .collect();
+            })
+            .collect();
 
-    let mut stale_files = Vec::new();
-    let mut code_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
-    let mut doc_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
-
-    for item in extracted {
-        match item {
-            ExtractedItem::Code(c) => {
-                stale_files.push(c.rel_path.clone());
-                code_batch.push(c);
-                code_changed = true;
-            }
-            ExtractedItem::Doc(d) => {
-                stale_files.push(d.rel_path.clone());
-                doc_batch.push(d);
-            }
-            ExtractedItem::Failed => {
-                walk_had_errors = true;
+        for item in extracted {
+            match item {
+                ExtractedItem::Code(c) => {
+                    stale_files.push(c.rel_path.clone());
+                    code_batch.push(c);
+                    code_changed = true;
+                }
+                ExtractedItem::Doc(d) => {
+                    stale_files.push(d.rel_path.clone());
+                    doc_batch.push(d);
+                }
+                ExtractedItem::Failed(rel_path) => {
+                    extraction_failures.push(rel_path.clone());
+                    stale_files.push(format!("extract_failed:{rel_path}"));
+                }
             }
         }
-        if code_batch.len() + doc_batch.len() >= BATCH_COMMIT_SIZE {
+        if !code_batch.is_empty() || !doc_batch.is_empty() {
             store.commit_file_batch(&code_batch, &doc_batch)?;
             code_batch.clear();
             doc_batch.clear();
         }
-    }
-    if !code_batch.is_empty() || !doc_batch.is_empty() {
-        store.commit_file_batch(&code_batch, &doc_batch)?;
     }
 
     if !walk_had_errors {
@@ -380,9 +426,15 @@ fn sync_index_with_mode(
         store.commit_graph_rebuild(&resolved, &comms)?;
     }
 
-    let _ = store.set_meta("last_sync_ts", &Store::now_unix().to_string());
+    if needs_write {
+        let _ = store.set_meta("sync_in_progress", "0");
+    }
+    if !walk_had_errors && extraction_failures.is_empty() {
+        let _ = store.set_meta("extraction_policy_version", EXTRACTION_POLICY_VERSION);
+        let _ = store.set_meta("last_sync_ts", &Store::now_unix().to_string());
+    }
     Ok(FreshnessEnvelope {
-        stale: !stale_files.is_empty(),
+        stale: !stale_files.is_empty() || walk_had_errors || !extraction_failures.is_empty(),
         stale_files,
     })
 }
@@ -407,4 +459,82 @@ pub fn read_file_lines_range(
         out.push_str(&format!("{}: {}\n", s + idx + 1, line));
     }
     Ok((out, full_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extraction_failure_does_not_block_prune_and_invalidates_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_project(dir.path());
+        let mut store = Store::open(&cfg.db_path).unwrap();
+
+        std::fs::write(dir.path().join("keep.rs"), "pub fn keep_fn() {}\n").unwrap();
+        std::fs::write(dir.path().join("gone.rs"), "pub fn gone_fn() {}\n").unwrap();
+        let f1 = sync_index_force(&cfg, &mut store).unwrap();
+        assert!(f1.stale);
+        assert!(is_index_fresh_within_ttl(&store));
+        assert_eq!(
+            store
+                .get_symbols_by_exact_name("gone_fn", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Delete gone.rs AND create an invalid UTF-8 .rs file simultaneously
+        std::fs::remove_file(dir.path().join("gone.rs")).unwrap();
+        std::fs::write(dir.path().join("bad.rs"), [0xFF, 0xFE, 0x00, 0xFF]).unwrap();
+
+        let f2 = sync_index_force(&cfg, &mut store).unwrap();
+        assert!(f2.stale);
+        assert!(
+            f2.stale_files.iter().any(|p| p == "extract_failed:bad.rs"),
+            "failed path must be reported: {:?}",
+            f2.stale_files
+        );
+        // Deleted file MUST still be pruned despite bad.rs extraction failure
+        assert!(
+            store
+                .get_symbols_by_exact_name("gone_fn", 10)
+                .unwrap()
+                .is_empty()
+        );
+        // Incomplete sync MUST NOT be marked fresh within TTL
+        assert!(!is_index_fresh_within_ttl(&store));
+    }
+
+    #[test]
+    fn ttl_rejects_dirty_or_in_progress_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_project(dir.path());
+        let mut store = Store::open(&cfg.db_path).unwrap();
+        std::fs::write(dir.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+        let _ = sync_index_force(&cfg, &mut store).unwrap();
+        assert!(is_index_fresh_within_ttl(&store));
+
+        store.set_meta("graph_dirty", "1").unwrap();
+        assert!(!is_index_fresh_within_ttl(&store));
+        store.set_meta("graph_dirty", "0").unwrap();
+        assert!(is_index_fresh_within_ttl(&store));
+
+        store.set_meta("sync_in_progress", "1").unwrap();
+        assert!(!is_index_fresh_within_ttl(&store));
+    }
+
+    #[test]
+    fn headingless_long_markdown_keeps_fallback_lines() {
+        let lines: Vec<DocLine> = (1..=30)
+            .map(|i| DocLine {
+                line_no: i,
+                page_or_sheet: "1".into(),
+                section_path: "".into(),
+                text: format!("paragraph line {i}"),
+            })
+            .collect();
+        let compacted = compact_text_doc_lines(lines, "markdown");
+        assert_eq!(compacted.len(), 16);
+    }
 }
