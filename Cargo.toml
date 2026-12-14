@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 authors = ["Tim Lee <hwiorn@gmail.com>"]
 license = "MIT OR Apache-2.0"
@@ -54,6 +54,7 @@ tree-sitter-python = "0.23"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-go = "0.23"
+tree-sitter-ruby = "0.23"
 dirs = "6.0"
 mimalloc = "0.1"
 tempfile = "3.19"

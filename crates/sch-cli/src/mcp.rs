@@ -458,6 +458,7 @@ impl McpServer {
             "analyze_impact" => {
                 let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
                 let depth = args["depth"].as_u64().unwrap_or(3) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(50) as usize;
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
                 let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
@@ -473,7 +474,9 @@ impl McpServer {
                             .push("<indexing_in_progress>".to_string());
                     }
                 }
-                Ok(json!({ "freshness": freshness, "impact": eng.analyze_impact(sym_id, depth) }))
+                Ok(
+                    json!({ "freshness": freshness, "impact": eng.analyze_impact_capped(sym_id, depth, limit) }),
+                )
             }
             "locate_and_expand" => {
                 let action = args["action"].as_str().unwrap_or("locate");

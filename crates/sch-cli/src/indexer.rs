@@ -26,9 +26,9 @@ pub fn is_doc_full_mode() -> bool {
 
 fn current_extraction_policy_version() -> &'static str {
     if is_doc_full_mode() {
-        "5:full"
+        "6:full"
     } else {
-        "5:compact"
+        "6:compact"
     }
 }
 

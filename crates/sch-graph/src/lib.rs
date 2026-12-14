@@ -24,6 +24,9 @@ pub struct PathResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
     pub root: GraphNodeSummary,
+    pub total_affected_symbols: usize,
+    pub total_affected_files: usize,
+    pub truncated: bool,
     pub affected_symbols: Vec<GraphNodeSummary>,
     pub affected_files: Vec<String>,
     pub cycles: Vec<Vec<String>>,
@@ -347,18 +350,58 @@ impl GraphEngine {
     }
 
     pub fn analyze_impact(&self, root_id: i64, max_depth: usize) -> Option<ImpactReport> {
+        self.analyze_impact_capped(root_id, max_depth, 50)
+    }
+
+    pub fn analyze_impact_capped(
+        &self,
+        root_id: i64,
+        max_depth: usize,
+        limit: usize,
+    ) -> Option<ImpactReport> {
         let root = self.summarize(root_id)?;
-        let affected_symbols = self.callers(root_id, max_depth);
-        let mut files: Vec<String> = affected_symbols
+        let all_affected = self.callers(root_id, max_depth);
+        let total_affected_symbols = all_affected.len();
+
+        let mut relevant_fqnames: HashSet<String> =
+            HashSet::with_capacity(total_affected_symbols + 1);
+        relevant_fqnames.insert(root.fqname.clone());
+        let mut files: Vec<String> = all_affected
             .iter()
-            .map(|s| s.file_path.clone())
+            .map(|s| {
+                relevant_fqnames.insert(s.fqname.clone());
+                s.file_path.clone()
+            })
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
         files.sort();
-        let cycles = self.detect_cycles();
+        let total_affected_files = files.len();
+
+        let cap = limit.max(1);
+        let mut affected_symbols = all_affected;
+        affected_symbols.sort_by(|a, b| {
+            b.degree
+                .cmp(&a.degree)
+                .then_with(|| a.fqname.cmp(&b.fqname))
+        });
+        let truncated = total_affected_symbols > cap || total_affected_files > cap;
+        affected_symbols.truncate(cap);
+        files.truncate(cap);
+
+        // Only return cycles that actually intersect the impacted blast radius (capped at 10)
+        let cycles: Vec<Vec<String>> = self
+            .detect_cycles()
+            .into_iter()
+            .filter(|cyc| cyc.iter().any(|fq| relevant_fqnames.contains(fq)))
+            .take(10)
+            .collect();
+
         Some(ImpactReport {
             root,
+            total_affected_symbols,
+            total_affected_files,
+            truncated,
             affected_symbols,
             affected_files: files,
             cycles,
@@ -534,5 +577,59 @@ mod tests {
 
         let comms = eng.detect_communities();
         assert_eq!(comms.len(), 3);
+    }
+
+    #[test]
+    fn analyze_impact_caps_results_and_filters_unrelated_cycles() {
+        let make = |id: i64, name: &str| SymbolRecord {
+            id,
+            file_id: id,
+            file_path: format!("src/f{id}.rs"),
+            name: name.into(),
+            fqname: format!("src/f{id}.rs::{name}"),
+            kind: "function".into(),
+            signature: format!("fn {name}()"),
+            start_line: 1,
+            end_line: 2,
+            byte_start: 0,
+            byte_end: 10,
+            parent_id: None,
+            is_test: false,
+            deprioritize_weight: 1.0,
+        };
+        // Root (1) called by 2, 3, 4; unrelated cycle between 10 and 11
+        let syms = vec![
+            make(1, "root"),
+            make(2, "c1"),
+            make(3, "c2"),
+            make(4, "c3"),
+            make(10, "cyc_a"),
+            make(11, "cyc_b"),
+        ];
+        let edge = |src_id, dst_id| EdgeRecord {
+            src_id,
+            dst_id,
+            kind: EdgeKind::Calls,
+            provenance: EdgeProvenance::Extracted,
+            confidence: 1.0,
+        };
+        let edges = vec![
+            edge(2, 1),
+            edge(3, 1),
+            edge(4, 1),
+            edge(10, 11),
+            edge(11, 10),
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let rep = eng.analyze_impact_capped(1, 3, 2).unwrap();
+        assert_eq!(rep.total_affected_symbols, 3);
+        assert_eq!(rep.total_affected_files, 3);
+        assert!(rep.truncated);
+        assert_eq!(rep.affected_symbols.len(), 2);
+        assert_eq!(rep.affected_files.len(), 2);
+        assert!(
+            rep.cycles.is_empty(),
+            "unrelated cycle (10<->11) must not pollute root(1) impact report"
+        );
     }
 }

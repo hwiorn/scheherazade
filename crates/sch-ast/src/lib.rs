@@ -29,6 +29,7 @@ pub fn ts_language_for(lang: &str) -> Option<Language> {
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "javascript" | "jsx" => Some(tree_sitter_javascript::LANGUAGE.into()),
         "go" => Some(tree_sitter_go::LANGUAGE.into()),
+        "ruby" => Some(tree_sitter_ruby::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -201,6 +202,10 @@ fn classify_symbol_node(node: Node<'_>, src: &[u8], lang: &str) -> Option<(&'sta
         ("go", "function_declaration") => "function",
         ("go", "method_declaration") => "method",
         ("go", "type_spec") => "type",
+        ("ruby", "module") => "module",
+        ("ruby", "class") => "class",
+        ("ruby", "method") => "method",
+        ("ruby", "singleton_method") => "method",
         _ => return None,
     };
 
@@ -219,6 +224,25 @@ fn is_valid_ident(s: &str) -> bool {
 }
 
 fn extract_callee_name(node: Node<'_>, src: &[u8]) -> Option<String> {
+    // Ruby `call` nodes expose `method` (and optional `receiver`) instead of `function`
+    if let Some(method_node) = node.child_by_field_name("method") {
+        let ident = method_node.utf8_text(src).ok()?.trim();
+        let ident_clean = ident.trim_end_matches(['?', '!']);
+        if is_valid_ident(ident_clean) {
+            if let Some(recv) = node.child_by_field_name("receiver")
+                && let Ok(recv_raw) = recv.utf8_text(src)
+            {
+                let qual = recv_raw.rsplit([':', '.']).next().unwrap_or("").trim();
+                if is_valid_ident(qual)
+                    && qual.chars().next().is_some_and(|c| c.is_uppercase())
+                    && !matches!(qual, "Self")
+                {
+                    return Some(format!("{qual}::{ident}"));
+                }
+            }
+            return Some(ident.to_string());
+        }
+    }
     let func = node.child_by_field_name("function")?;
     let raw = func.utf8_text(src).ok()?.trim();
     // Preserve explicit `module::ident` qualifier so cross-module calls do not get misbound
@@ -423,5 +447,35 @@ pub fn runner() -> i32 {
         let err2 =
             insert_relative_to_symbol("elisp", elisp, sym.byte_end, "(defun bar () nil)", false);
         assert!(err2.is_err());
+    }
+
+    #[test]
+    fn extracts_ruby_modules_classes_methods_and_calls() {
+        let code = r#"
+module Omnia
+  class McpFilter
+    def self.filter_servers(list)
+      normalize_names(list)
+    end
+
+    def normalize_names(list)
+      list
+    end
+  end
+end
+"#;
+        let ext = extract_file(1, "lib/mcp_filter.rb", "ruby", code, 1.0).unwrap();
+        let names: Vec<&str> = ext.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Omnia"));
+        assert!(names.contains(&"McpFilter"));
+        assert!(names.contains(&"filter_servers"));
+        assert!(names.contains(&"normalize_names"));
+        assert!(
+            ext.edge_hints
+                .iter()
+                .any(|e| e.src_name == "filter_servers" && e.dst_name == "normalize_names"),
+            "expected filter_servers -> normalize_names, got: {:?}",
+            ext.edge_hints
+        );
     }
 }
