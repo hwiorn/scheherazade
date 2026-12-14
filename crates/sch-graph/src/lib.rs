@@ -39,6 +39,7 @@ pub struct GraphEngine {
     symbols: HashMap<i64, SymbolRecord>,
     outgoing: HashMap<i64, Vec<EdgeRecord>>,
     incoming: HashMap<i64, Vec<EdgeRecord>>,
+    file_revs: HashMap<i64, String>,
 }
 
 impl GraphEngine {
@@ -57,6 +58,7 @@ impl GraphEngine {
             symbols,
             outgoing,
             incoming,
+            file_revs: HashMap::new(),
         }
     }
 
@@ -68,7 +70,14 @@ impl GraphEngine {
     pub fn from_store_with_stale(store: &Store) -> Result<(Self, bool)> {
         let snap = store.load_graph_snapshot_with_meta()?;
         let stale = snap.is_stale();
-        Ok((Self::from_parts(snap.symbols, snap.edges), stale))
+        let mut eng = Self::from_parts(snap.symbols, snap.edges);
+        eng.file_revs = snap.file_revs;
+        Ok((eng, stale))
+    }
+
+    /// Returns the file revision captured in the same SQLite snapshot as the symbols.
+    pub fn file_rev(&self, file_id: i64) -> Option<&str> {
+        self.file_revs.get(&file_id).map(String::as_str)
     }
 
     /// Resolve all symbols belonging to `rel_path` from the already-loaded snapshot.

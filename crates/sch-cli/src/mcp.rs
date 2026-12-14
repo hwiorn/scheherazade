@@ -317,10 +317,7 @@ impl McpServer {
                 let mut items = Vec::new();
                 let mut total_bytes = 0usize;
                 for s in syms {
-                    let rev = store
-                        .get_file(&s.file_path)?
-                        .map(|f| f.rev)
-                        .unwrap_or_default();
+                    let rev = eng.file_rev(s.file_id).unwrap_or_default().to_string();
                     let callers: Vec<String> = eng
                         .callers(s.id, 1)
                         .into_iter()
@@ -354,25 +351,36 @@ impl McpServer {
                     } else {
                         let abs = self.config.project_root.join(&s.file_path);
                         let raw = std::fs::read_to_string(&abs).unwrap_or_default();
-                        let slice = raw
-                            .get(s.byte_start..s.byte_end.min(raw.len()))
-                            .unwrap_or("")
-                            .to_string();
-                        total_bytes += slice.len();
-                        let _ = store.mark_seen(
-                            &self.session_id,
-                            s.file_id,
-                            &rev,
-                            s.byte_start,
-                            s.byte_end,
-                        );
-                        let _ = store.record_savings(
-                            &self.session_id,
-                            name,
-                            estimate_tokens(&raw),
-                            estimate_tokens(&slice),
-                        );
-                        Some(slice)
+                        if !rev.is_empty() && sch_core::compute_rev(raw.as_bytes()) != rev {
+                            freshness.stale = true;
+                            if !freshness.stale_files.iter().any(|p| p == &s.file_path) {
+                                freshness.stale_files.push(s.file_path.clone());
+                            }
+                            Some(
+                                "<--stale: file changed on disk since index snapshot-->"
+                                    .to_string(),
+                            )
+                        } else {
+                            let slice = raw
+                                .get(s.byte_start..s.byte_end.min(raw.len()))
+                                .unwrap_or("")
+                                .to_string();
+                            total_bytes += slice.len();
+                            let _ = store.mark_seen(
+                                &self.session_id,
+                                s.file_id,
+                                &rev,
+                                s.byte_start,
+                                s.byte_end,
+                            );
+                            let _ = store.record_savings(
+                                &self.session_id,
+                                name,
+                                estimate_tokens(&raw),
+                                estimate_tokens(&slice),
+                            );
+                            Some(slice)
+                        }
                     };
 
                     items.push(json!({

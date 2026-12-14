@@ -74,6 +74,7 @@ pub struct DocFileBatchItem {
 pub struct GraphSnapshot {
     pub symbols: Vec<SymbolRecord>,
     pub edges: Vec<EdgeRecord>,
+    pub file_revs: std::collections::HashMap<i64, String>,
     pub graph_dirty: bool,
     pub sync_in_progress: bool,
     pub last_sync_ts: Option<i64>,
@@ -1013,6 +1014,12 @@ impl Store {
             return Ok(Vec::new());
         }
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        // Pin prefix + fallback queries to ONE SQLite read snapshot (unless already inside one).
+        let owned_tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
         let mut results: Vec<SymbolRecord> = Vec::new();
         let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
@@ -1041,36 +1048,37 @@ impl Store {
             }
         }
 
-        if results.len() >= limit {
-            results.truncate(limit);
-            return Ok(results);
-        }
-
-        // Supplement with case-insensitive substring + fqname search up to `limit`
-        let escaped = escape_like(query);
-        let like_pat = format!("%{escaped}%");
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
-                    s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
-                    s.is_test, s.deprioritize_weight
-             FROM symbols s
-             JOIN files f ON f.id = s.file_id
-             WHERE s.name LIKE ?1 ESCAPE '\\'
-                OR s.signature LIKE ?1 ESCAPE '\\'
-                OR COALESCE(NULLIF(s.fqname, ''), f.path || '::' || s.name) LIKE ?1 ESCAPE '\\'
-             ORDER BY (s.name = ?2) DESC, s.deprioritize_weight DESC, s.name ASC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![like_pat, query, sql_limit], Self::map_symbol)?;
-        for row in rows {
-            let sym = row?;
-            if seen_ids.insert(sym.id) {
-                results.push(sym);
-                if results.len() >= limit {
-                    break;
+        if results.len() < limit {
+            // Supplement with case-insensitive substring + fqname search inside the SAME snapshot
+            let escaped = escape_like(query);
+            let like_pat = format!("%{escaped}%");
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                        s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                        s.is_test, s.deprioritize_weight
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name LIKE ?1 ESCAPE '\\'
+                    OR s.signature LIKE ?1 ESCAPE '\\'
+                    OR COALESCE(NULLIF(s.fqname, ''), f.path || '::' || s.name) LIKE ?1 ESCAPE '\\'
+                 ORDER BY (s.name = ?2) DESC, s.deprioritize_weight DESC, s.name ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![like_pat, query, sql_limit], Self::map_symbol)?;
+            for row in rows {
+                let sym = row?;
+                if seen_ids.insert(sym.id) {
+                    results.push(sym);
+                    if results.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
+        if let Some(tx) = owned_tx {
+            tx.commit()?;
+        }
+        results.truncate(limit);
         Ok(results)
     }
 
@@ -1135,6 +1143,30 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Executes a read-only query closure and checks `graph_dirty` / `sync_in_progress`
+    /// inside a single SQLite read snapshot transaction, returning `(value, is_stale)`.
+    pub fn with_read_snapshot<T, F>(&self, f: F) -> Result<(T, bool)>
+    where
+        F: FnOnce(&Self) -> Result<T>,
+    {
+        let tx = self.conn.unchecked_transaction()?;
+        let val = f(self)?;
+        let mut stale = false;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT value FROM sch_meta WHERE key IN ('graph_dirty', 'sync_in_progress')",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                if row? == "1" {
+                    stale = true;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((val, stale))
+    }
+
     pub fn load_graph_snapshot_with_meta(&self) -> Result<GraphSnapshot> {
         let tx = self.conn.unchecked_transaction()?;
         let syms = {
@@ -1162,6 +1194,15 @@ impl Store {
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
+        let mut file_revs = std::collections::HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, rev FROM files")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (fid, rev) = row?;
+                file_revs.insert(fid, rev);
+            }
+        }
         let mut graph_dirty = false;
         let mut sync_in_progress = false;
         let mut last_sync_ts = None;
@@ -1188,6 +1229,7 @@ impl Store {
         Ok(GraphSnapshot {
             symbols: syms,
             edges,
+            file_revs,
             graph_dirty,
             sync_in_progress,
             last_sync_ts,

@@ -179,18 +179,45 @@ async fn main() -> Result<()> {
             };
             let out = match kind {
                 QueryKind::Status => {
-                    json!({ "freshness": freshness, "stats": store.get_stats()?, "savings": store.get_savings()? })
+                    let ((stats, savings), snap_stale) =
+                        store.with_read_snapshot(|s| Ok((s.get_stats()?, s.get_savings()?)))?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
+                    json!({ "freshness": f, "stats": stats, "savings": savings })
                 }
                 QueryKind::Symbol { query, exact } => {
-                    let symbols = if exact {
-                        store.get_symbols_by_exact_name(&query, 20)?
-                    } else {
-                        store.search_symbols(&query, 20)?
-                    };
-                    json!({ "freshness": freshness, "symbols": symbols })
+                    let (symbols, snap_stale) = store.with_read_snapshot(|s| {
+                        if exact {
+                            s.get_symbols_by_exact_name(&query, 20)
+                        } else {
+                            s.search_symbols(&query, 20)
+                        }
+                    })?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
+                    json!({ "freshness": f, "symbols": symbols })
                 }
                 QueryKind::Docs { query } => {
-                    json!({ "freshness": freshness, "hits": store.search_doc_lines(&query, 20)? })
+                    let (hits, snap_stale) =
+                        store.with_read_snapshot(|s| s.search_doc_lines(&query, 20))?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
+                    json!({ "freshness": f, "hits": hits })
                 }
                 QueryKind::GodNodes { limit } => {
                     let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
