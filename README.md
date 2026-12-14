@@ -1,5 +1,6 @@
-<p align="center">
-  <img src="assets/scheherazade-logo.png" alt="Scheherazade Logo" width="540" />
+<p align="center" style="text-align:center;">
+  <img src="assets/scheherazade-logo.svg#gh-light-mode-only" alt="Scheherazade Logo" width="520" />
+  <img src="assets/scheherazade-logo-dark-mode.svg#gh-dark-mode-only" alt="Scheherazade Logo (Dark Mode)" width="520" />
 </p>
 
 <h3 align="center">
