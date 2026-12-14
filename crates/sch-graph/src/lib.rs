@@ -42,9 +42,7 @@ pub struct GraphEngine {
 }
 
 impl GraphEngine {
-    pub fn from_store(store: &Store) -> Result<Self> {
-        let all_syms = store.all_symbols()?;
-        let all_edges = store.all_edges()?;
+    pub fn from_parts(all_syms: Vec<SymbolRecord>, all_edges: Vec<EdgeRecord>) -> Self {
         let mut symbols = HashMap::with_capacity(all_syms.len());
         for s in all_syms {
             symbols.insert(s.id, s);
@@ -55,11 +53,17 @@ impl GraphEngine {
             outgoing.entry(e.src_id).or_default().push(e.clone());
             incoming.entry(e.dst_id).or_default().push(e);
         }
-        Ok(Self {
+        Self {
             symbols,
             outgoing,
             incoming,
-        })
+        }
+    }
+
+    pub fn from_store(store: &Store) -> Result<Self> {
+        let all_syms = store.all_symbols()?;
+        let all_edges = store.all_edges()?;
+        Ok(Self::from_parts(all_syms, all_edges))
     }
 
     fn degree(&self, id: i64) -> usize {

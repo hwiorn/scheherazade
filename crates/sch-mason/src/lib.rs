@@ -340,19 +340,42 @@ impl MasonManager {
         let _lock = acquire_named_lock("mason", &self.root)?;
         fs::create_dir_all(self.packages_dir())?;
         let pkg_dir = self.packages_dir().join(&entry.name);
-        if pkg_dir.exists() {
-            fs::remove_dir_all(&pkg_dir)?;
+        let backup_dir =
+            self.staging_dir()
+                .join(format!("{}.bak-{}", entry.name, std::process::id()));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
         }
-        fs::rename(&stage_dir, &pkg_dir)?;
+        let had_existing = pkg_dir.exists();
+        if had_existing {
+            fs::rename(&pkg_dir, &backup_dir)?;
+        }
+        if let Err(e) = fs::rename(&stage_dir, &pkg_dir) {
+            if had_existing {
+                let _ = fs::rename(&backup_dir, &pkg_dir);
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e.into());
+        }
 
         let info = InstalledPackageInfo {
             name: entry.name.clone(),
             version,
             purl: entry.source.id.clone(),
             bins: entry.bin.clone(),
-            install_dir: pkg_dir,
+            install_dir: pkg_dir.clone(),
         };
-        self.finalize_dual_metadata(&info)?;
+        // Call unlocked helper while holding `_lock` (prevents self-deadlock on same flock)
+        if let Err(e) = self.finalize_dual_metadata_unlocked(&info) {
+            let _ = fs::remove_dir_all(&pkg_dir);
+            if had_existing {
+                let _ = fs::rename(&backup_dir, &pkg_dir);
+            }
+            return Err(e);
+        }
+        if had_existing {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
         Ok(info)
     }
 
@@ -360,6 +383,10 @@ impl MasonManager {
     /// `mason.nvim` (`mason-receipt.json`) and `mason.el` (`packages/index`) under shared Mason lock.
     pub fn finalize_dual_metadata(&self, info: &InstalledPackageInfo) -> Result<()> {
         let _lock = acquire_named_lock("mason", &self.root)?;
+        self.finalize_dual_metadata_unlocked(info)
+    }
+
+    fn finalize_dual_metadata_unlocked(&self, info: &InstalledPackageInfo) -> Result<()> {
         fs::create_dir_all(self.bin_dir())?;
         fs::create_dir_all(&info.install_dir)?;
 

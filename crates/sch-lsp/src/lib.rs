@@ -196,23 +196,22 @@ impl ActiveLsp {
         let text = std::fs::read_to_string(abs_file)
             .with_context(|| format!("failed to read {} for LSP sync", abs_file.display()))?;
         let hash = sch_core::compute_blake3(text.as_bytes());
-        if let Some((ver, old_hash)) = self.opened_docs.get_mut(&uri) {
+        if let Some(&(ver, ref old_hash)) = self.opened_docs.get(&uri) {
             if *old_hash == hash {
                 return Ok(uri);
             }
-            *ver += 1;
-            *old_hash = hash;
-            let version = *ver;
+            let next_ver = ver + 1;
             self.notify(
                 "textDocument/didChange",
                 json!({
-                    "textDocument": { "uri": uri, "version": version },
+                    "textDocument": { "uri": uri, "version": next_ver },
                     "contentChanges": [{ "text": text }]
                 }),
             )
             .await?;
+            // Update cache only AFTER notify succeeds
+            self.opened_docs.insert(uri.clone(), (next_ver, hash));
         } else {
-            self.opened_docs.insert(uri.clone(), (1, hash));
             self.notify(
                 "textDocument/didOpen",
                 json!({
@@ -225,6 +224,7 @@ impl ActiveLsp {
                 }),
             )
             .await?;
+            self.opened_docs.insert(uri.clone(), (1, hash));
         }
         Ok(uri)
     }
@@ -249,12 +249,13 @@ pub fn encode_lsp_frame(body: &Value) -> Vec<u8> {
     out
 }
 
-/// On-demand lazy LSP pool with per-language locking and configurable idle-timeout graceful shutdown.
+/// On-demand lazy LSP pool with per-language single-flight init and idle-timeout graceful shutdown.
 pub struct LspPool {
     workspace_root: PathBuf,
     mason: MasonManager,
     idle_timeout: Duration,
     servers: Arc<Mutex<HashMap<String, Arc<Mutex<ActiveLsp>>>>>,
+    init_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl LspPool {
@@ -264,6 +265,7 @@ impl LspPool {
             mason: MasonManager::new(mason_root),
             idle_timeout: Duration::from_secs(idle_timeout_secs),
             servers: Arc::new(Mutex::new(HashMap::new())),
+            init_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -333,6 +335,16 @@ impl LspPool {
     }
 
     async fn get_or_spawn(&self, lang: &str) -> Result<Arc<Mutex<ActiveLsp>>> {
+        let init_lock = {
+            let mut locks = self.init_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(lang.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _single_flight = init_lock.lock().await;
+
         let existing = self.servers.lock().await.get(lang).cloned();
         if let Some(handle) = existing {
             if handle.lock().await.is_alive() {
@@ -343,12 +355,10 @@ impl LspPool {
         let binary = self.mason.resolve_or_install_for_lang(lang).await?;
         let srv = ActiveLsp::spawn(binary, &self.workspace_root).await?;
         let handle = Arc::new(Mutex::new(srv));
-        let mut guard = self.servers.lock().await;
-        // Double-check after spawn so concurrent callers share one instance (single-flight)
-        if let Some(already) = guard.get(lang) {
-            return Ok(Arc::clone(already));
-        }
-        guard.insert(lang.to_string(), Arc::clone(&handle));
+        self.servers
+            .lock()
+            .await
+            .insert(lang.to_string(), Arc::clone(&handle));
         Ok(handle)
     }
 
@@ -360,7 +370,7 @@ impl LspPool {
         character: u32,
     ) -> Result<Value> {
         let handle = self.get_or_spawn(lang).await?;
-        let res = {
+        let res = async {
             let mut srv = handle.lock().await;
             let uri = srv.ensure_doc_open(lang, abs_file).await?;
             srv.request(
@@ -372,7 +382,8 @@ impl LspPool {
                 }),
             )
             .await
-        };
+        }
+        .await;
         if res.is_err() {
             self.evict_lang(lang).await;
         }
@@ -388,7 +399,7 @@ impl LspPool {
         new_name: &str,
     ) -> Result<Value> {
         let handle = self.get_or_spawn(lang).await?;
-        let res = {
+        let res = async {
             let mut srv = handle.lock().await;
             let uri = srv.ensure_doc_open(lang, abs_file).await?;
             srv.request(
@@ -400,7 +411,8 @@ impl LspPool {
                 }),
             )
             .await
-        };
+        }
+        .await;
         if res.is_err() {
             self.evict_lang(lang).await;
         }

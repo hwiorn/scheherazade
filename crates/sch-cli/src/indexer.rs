@@ -137,9 +137,9 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         let syms = store.all_symbols()?;
         let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
         let mut by_file_and_name: HashMap<(String, String), i64> = HashMap::new();
-        for s in syms {
+        for s in &syms {
             by_name.entry(s.name.clone()).or_default().push(s.id);
-            by_file_and_name.insert((s.file_path, s.name), s.id);
+            by_file_and_name.insert((s.file_path.clone(), s.name.clone()), s.id);
         }
 
         let hints = store.all_edge_hints()?;
@@ -163,9 +163,8 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
                 }
             }
         }
-        // Commit extracted edges, communities, and clear graph_dirty in ONE atomic IMMEDIATE transaction
-        store.replace_extracted_edges(&resolved)?;
-        let eng = GraphEngine::from_store(store)?;
+        // Compute communities in-memory and commit edges + communities + graph_dirty=0 in ONE atomic IMMEDIATE transaction
+        let eng = GraphEngine::from_parts(syms, resolved.clone());
         let comms = eng.detect_communities();
         store.commit_graph_rebuild(&resolved, &comms)?;
     }
