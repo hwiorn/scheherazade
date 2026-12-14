@@ -117,8 +117,9 @@ make install-local
 (add-to-list 'load-path "/path/to/scheherazade/elisp")
 (require 'scheherazade)
 (scheherazade-setup-mason-path) ;; shares ~/.local/share/nvim/mason/bin with lsp-mode/eglot
+(scheherazade-ensure-binary)    ;; auto-downloads latest GitHub Release binary if missing
 ```
-Connect to an active project session via `M-x scheherazade-connect` or launch the interactive graph UI via `M-x scheherazade-dashboard`.
+Install or upgrade the binary anytime from Emacs with `M-x scheherazade-install-binary`, connect to an active project session via `M-x scheherazade-connect`, or launch the interactive graph UI via `M-x scheherazade-dashboard`.
 
 ---
 
