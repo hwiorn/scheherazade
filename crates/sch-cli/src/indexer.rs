@@ -18,7 +18,19 @@ const MAX_BINARY_DOC_LINES: usize = 400;
 const MAX_TEXT_DOC_SUMMARY_LINES: usize = 80;
 const BATCH_COMMIT_SIZE: usize = 500;
 
-pub const EXTRACTION_POLICY_VERSION: &str = "2";
+pub fn is_doc_full_mode() -> bool {
+    std::env::var("SCHEHERAZADE_DOC_FULL")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn current_extraction_policy_version() -> &'static str {
+    if is_doc_full_mode() {
+        "3:full"
+    } else {
+        "3:compact"
+    }
+}
 
 fn sync_ttl_secs() -> i64 {
     std::env::var("SCHEHERAZADE_SYNC_TTL_SECS")
@@ -43,7 +55,7 @@ pub fn is_index_fresh_within_ttl(store: &Store) -> bool {
         .ok()
         .flatten()
         .as_deref()
-        != Some(EXTRACTION_POLICY_VERSION)
+        != Some(current_extraction_policy_version())
     {
         return false;
     }
@@ -77,10 +89,7 @@ fn is_skipped_filename(name: &str) -> bool {
 /// if no headings exist) so huge docs/ folders stay tiny in SQLite.
 /// Set `SCHEHERAZADE_DOC_FULL=1` to keep full body lines up to `MAX_BINARY_DOC_LINES`.
 fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
-    let full_mode = std::env::var("SCHEHERAZADE_DOC_FULL")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if full_mode {
+    if is_doc_full_mode() {
         return lines.into_iter().take(MAX_BINARY_DOC_LINES).collect();
     }
     if lines.len() <= 16 {
@@ -165,8 +174,10 @@ fn sync_index_with_mode(
 
     let mut live_paths = HashSet::new();
     let mut walk_had_errors = false;
+    let was_in_progress = store.get_meta("sync_in_progress")?.as_deref() == Some("1");
+    let expected_policy = current_extraction_policy_version();
     let policy_mismatch =
-        store.get_meta("extraction_policy_version")?.as_deref() != Some(EXTRACTION_POLICY_VERSION);
+        store.get_meta("extraction_policy_version")?.as_deref() != Some(expected_policy);
     let force_backfill = store.needs_edge_hints_backfill()? || policy_mismatch;
     let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
     let mut dirty = Vec::new();
@@ -267,8 +278,8 @@ fn sync_index_with_mode(
     if needs_write {
         // Invalidate TTL and mark sync in progress before the first batch commit
         // so concurrent read-only queries never report stale=false on a partial index.
-        let _ = store.set_meta("sync_in_progress", "1");
-        let _ = store.set_meta("last_sync_ts", "0");
+        store.set_meta("sync_in_progress", "1")?;
+        store.set_meta("last_sync_ts", "0")?;
     }
 
     // Bounded-memory chunked parallel extraction: at most BATCH_COMMIT_SIZE files in RAM at once
@@ -330,15 +341,21 @@ fn sync_index_with_mode(
                             lines,
                         })
                     }
-                    FileKind::Config => ExtractedItem::Doc(DocFileBatchItem {
-                        rel_path: cand.rel_str,
-                        kind: cand.kind,
-                        lang: cand.lang,
-                        stat: cand.stat,
-                        blake3: hash,
-                        rev,
-                        lines: Vec::new(),
-                    }),
+                    FileKind::Config => {
+                        let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
+                            return ExtractedItem::Failed(cand.rel_str);
+                        };
+                        lines.truncate(MAX_BINARY_DOC_LINES);
+                        ExtractedItem::Doc(DocFileBatchItem {
+                            rel_path: cand.rel_str,
+                            kind: cand.kind,
+                            lang: cand.lang,
+                            stat: cand.stat,
+                            blake3: hash,
+                            rev,
+                            lines,
+                        })
+                    }
                 }
             })
             .collect();
@@ -426,12 +443,12 @@ fn sync_index_with_mode(
         store.commit_graph_rebuild(&resolved, &comms)?;
     }
 
-    if needs_write {
-        let _ = store.set_meta("sync_in_progress", "0");
+    if needs_write || was_in_progress {
+        store.set_meta("sync_in_progress", "0")?;
     }
     if !walk_had_errors && extraction_failures.is_empty() {
-        let _ = store.set_meta("extraction_policy_version", EXTRACTION_POLICY_VERSION);
-        let _ = store.set_meta("last_sync_ts", &Store::now_unix().to_string());
+        store.set_meta("extraction_policy_version", expected_policy)?;
+        store.set_meta("last_sync_ts", &Store::now_unix().to_string())?;
     }
     Ok(FreshnessEnvelope {
         stale: !stale_files.is_empty() || walk_had_errors || !extraction_failures.is_empty(),

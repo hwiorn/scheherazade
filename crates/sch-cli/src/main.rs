@@ -193,15 +193,36 @@ async fn main() -> Result<()> {
                     json!({ "freshness": freshness, "hits": store.search_doc_lines(&query, 20)? })
                 }
                 QueryKind::GodNodes { limit } => {
-                    let eng = GraphEngine::from_store(&store)?;
-                    json!({ "freshness": freshness, "god_nodes": eng.god_nodes(limit) })
+                    let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
+                    json!({ "freshness": f, "god_nodes": eng.god_nodes(limit) })
                 }
                 QueryKind::Cycles => {
-                    let eng = GraphEngine::from_store(&store)?;
-                    json!({ "freshness": freshness, "cycles": eng.detect_cycles() })
+                    let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
+                    json!({ "freshness": f, "cycles": eng.detect_cycles() })
                 }
                 QueryKind::Impact { target, depth } => {
-                    let eng = GraphEngine::from_store(&store)?;
+                    let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
                     // Prefer exact file-path lookup when target is a file so large files aren't truncated to 20 partial hits
                     let file_syms = store.get_symbols_in_file(&target)?;
                     let syms = if !file_syms.is_empty() {
@@ -213,7 +234,7 @@ async fn main() -> Result<()> {
                         .iter()
                         .filter_map(|s| eng.analyze_impact(s.id, depth))
                         .collect();
-                    json!({ "freshness": freshness, "target": target, "reports": reports })
+                    json!({ "freshness": f, "target": target, "reports": reports })
                 }
                 QueryKind::SocketPath => {
                     let sock = default_socket_path(&config.project_root);

@@ -61,8 +61,14 @@ impl GraphEngine {
     }
 
     pub fn from_store(store: &Store) -> Result<Self> {
-        let (all_syms, all_edges) = store.load_graph_snapshot()?;
-        Ok(Self::from_parts(all_syms, all_edges))
+        let (eng, _) = Self::from_store_with_stale(store)?;
+        Ok(eng)
+    }
+
+    pub fn from_store_with_stale(store: &Store) -> Result<(Self, bool)> {
+        let snap = store.load_graph_snapshot_with_meta()?;
+        let stale = snap.is_stale();
+        Ok((Self::from_parts(snap.symbols, snap.edges), stale))
     }
 
     fn degree(&self, id: i64) -> usize {

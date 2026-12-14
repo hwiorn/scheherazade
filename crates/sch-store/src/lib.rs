@@ -70,6 +70,22 @@ pub struct DocFileBatchItem {
     pub lines: Vec<DocLine>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GraphSnapshot {
+    pub symbols: Vec<SymbolRecord>,
+    pub edges: Vec<EdgeRecord>,
+    pub graph_dirty: bool,
+    pub sync_in_progress: bool,
+    pub last_sync_ts: Option<i64>,
+    pub extraction_policy_version: Option<String>,
+}
+
+impl GraphSnapshot {
+    pub fn is_stale(&self) -> bool {
+        self.graph_dirty || self.sync_in_progress
+    }
+}
+
 fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
@@ -1108,7 +1124,18 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn load_graph_snapshot(&self) -> Result<(Vec<SymbolRecord>, Vec<EdgeRecord>)> {
+    pub fn get_file_rev(&self, rel_path: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT rev FROM files WHERE path = ?1",
+                params![rel_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn load_graph_snapshot_with_meta(&self) -> Result<GraphSnapshot> {
         let tx = self.conn.unchecked_transaction()?;
         let syms = {
             let mut stmt = tx.prepare(
@@ -1135,8 +1162,42 @@ impl Store {
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
+        let mut graph_dirty = false;
+        let mut sync_in_progress = false;
+        let mut last_sync_ts = None;
+        let mut extraction_policy_version = None;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT key, value FROM sch_meta
+                 WHERE key IN ('graph_dirty', 'sync_in_progress', 'last_sync_ts', 'extraction_policy_version')",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (k, v) = row?;
+                match k.as_str() {
+                    "graph_dirty" => graph_dirty = v == "1",
+                    "sync_in_progress" => sync_in_progress = v == "1",
+                    "last_sync_ts" => last_sync_ts = v.parse::<i64>().ok(),
+                    "extraction_policy_version" => extraction_policy_version = Some(v),
+                    _ => {}
+                }
+            }
+        }
         tx.commit()?;
-        Ok((syms, edges))
+        Ok(GraphSnapshot {
+            symbols: syms,
+            edges,
+            graph_dirty,
+            sync_in_progress,
+            last_sync_ts,
+            extraction_policy_version,
+        })
+    }
+
+    pub fn load_graph_snapshot(&self) -> Result<(Vec<SymbolRecord>, Vec<EdgeRecord>)> {
+        let snap = self.load_graph_snapshot_with_meta()?;
+        Ok((snap.symbols, snap.edges))
     }
 
     pub fn all_symbols(&self) -> Result<Vec<SymbolRecord>> {

@@ -447,16 +447,16 @@ async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
 
 async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
     match Store::open_readonly(&st.db_path) {
-        Ok(store) => match store.load_graph_snapshot() {
-            Ok((syms, edges)) => {
-                let stale = store.get_meta("graph_dirty").ok().flatten().as_deref() == Some("1")
-                    || store.get_meta("sync_in_progress").ok().flatten().as_deref() == Some("1");
+        Ok(store) => match store.load_graph_snapshot_with_meta() {
+            Ok(snap) => {
+                let stale = snap.is_stale();
                 let mut deg: HashMap<i64, usize> = HashMap::new();
-                for e in &edges {
+                for e in &snap.edges {
                     *deg.entry(e.src_id).or_default() += 1;
                     *deg.entry(e.dst_id).or_default() += 1;
                 }
-                let nodes: Vec<RenderNode> = syms
+                let nodes: Vec<RenderNode> = snap
+                    .symbols
                     .into_iter()
                     .take(300)
                     .map(|s| RenderNode {
@@ -467,7 +467,8 @@ async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
                         degree: deg.get(&s.id).copied().unwrap_or(0),
                     })
                     .collect();
-                let redges: Vec<RenderEdge> = edges
+                let redges: Vec<RenderEdge> = snap
+                    .edges
                     .into_iter()
                     .take(600)
                     .map(|e| RenderEdge {

@@ -400,8 +400,20 @@ impl McpServer {
                 let limit = args["limit"].as_u64().unwrap_or(15) as usize;
 
                 let mut store = self.store.lock().await;
-                let freshness = sync_index(&self.config, &mut store)?;
-                let eng = GraphEngine::from_store(&store)?;
+                let mut freshness = sync_index(&self.config, &mut store)?;
+                let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                if snap_stale {
+                    freshness.stale = true;
+                    if !freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>")
+                    {
+                        freshness
+                            .stale_files
+                            .push("<indexing_in_progress>".to_string());
+                    }
+                }
                 let payload = match mode {
                     "callers" => json!(eng.callers(sym_id, depth)),
                     "callees" => json!(eng.callees(sym_id, depth)),
@@ -415,8 +427,20 @@ impl McpServer {
                 let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
                 let depth = args["depth"].as_u64().unwrap_or(3) as usize;
                 let mut store = self.store.lock().await;
-                let freshness = sync_index(&self.config, &mut store)?;
-                let eng = GraphEngine::from_store(&store)?;
+                let mut freshness = sync_index(&self.config, &mut store)?;
+                let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                if snap_stale {
+                    freshness.stale = true;
+                    if !freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>")
+                    {
+                        freshness
+                            .stale_files
+                            .push("<indexing_in_progress>".to_string());
+                    }
+                }
                 Ok(json!({ "freshness": freshness, "impact": eng.analyze_impact(sym_id, depth) }))
             }
             "locate_and_expand" => {
@@ -598,11 +622,17 @@ impl McpServer {
                 let new_rev = apply_atomic_edit(&abs, rev, &updated)?;
                 // Immediately force re-index so subsequent symbol edits have fresh byte offsets
                 let post_freshness = sync_index_force(&self.config, &mut store)?;
+                let indexed_after = store.get_file_rev(&sym.file_path)?;
+                let reindex_deferred = indexed_after.as_deref() != Some(new_rev.as_str())
+                    || post_freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>" || s.starts_with("extract_failed:"));
                 Ok(json!({
                     "ok": true,
                     "file_path": sym.file_path,
                     "new_rev": new_rev,
-                    "reindex_deferred": post_freshness.stale,
+                    "reindex_deferred": reindex_deferred,
                     "freshness": post_freshness
                 }))
             }
