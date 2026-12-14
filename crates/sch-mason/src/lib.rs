@@ -433,6 +433,11 @@ impl MasonManager {
             {
                 fs::copy(&target_abs, &tmp_link)?;
                 fs::rename(&tmp_link, &link_path)?;
+                let owner_tmp = self
+                    .bin_dir()
+                    .join(format!(".{bin_name}.owner.tmp-{}", std::process::id()));
+                fs::write(&owner_tmp, &info.name)?;
+                fs::rename(&owner_tmp, bin_owner_path(&self.bin_dir(), &bin_name))?;
             }
         }
 
@@ -498,23 +503,22 @@ impl MasonManager {
             );
         }
         let canon_pkg = fs::canonicalize(&pkg_dir)?;
-        for (bin_name, rel_target) in &info.bins {
+        for bin_name in info.bins.keys() {
             validate_single_normal_name("binary", bin_name)?;
             let link_path = self.bin_dir().join(bin_name);
             let Ok(meta) = link_path.symlink_metadata() else {
                 continue;
             };
-            // Only remove bin entry actually owned by THIS package (symlink on Unix, or verified copy on Windows)
+            // Only remove bin entry actually owned by THIS package (symlink on Unix, or owner marker on Windows)
             let owned = if meta.file_type().is_symlink() {
                 is_symlink_owned_by_pkg(&link_path, &canon_pkg)
             } else {
                 #[cfg(windows)]
                 {
-                    is_copied_bin_owned_by_pkg(&link_path, &pkg_dir, rel_target)
+                    is_copied_bin_owned_by_pkg(&self.bin_dir(), bin_name, pkg_name)
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = rel_target;
                     false
                 }
             };
@@ -522,6 +526,10 @@ impl MasonManager {
                 fs::remove_file(&link_path).with_context(|| {
                     format!("failed to remove mason bin entry '{}'", link_path.display())
                 })?;
+                let owner_file = bin_owner_path(&self.bin_dir(), bin_name);
+                if owner_file.exists() {
+                    let _ = fs::remove_file(&owner_file);
+                }
             }
         }
         fs::remove_dir_all(&pkg_dir)?;
@@ -535,7 +543,7 @@ impl MasonManager {
             return None;
         }
         let canon_pkg = fs::canonicalize(&info.install_dir).ok()?;
-        for (bin_name, rel_target) in &info.bins {
+        for bin_name in info.bins.keys() {
             if validate_single_normal_name("binary", bin_name).is_err() {
                 return None;
             }
@@ -546,11 +554,10 @@ impl MasonManager {
             } else {
                 #[cfg(windows)]
                 {
-                    is_copied_bin_owned_by_pkg(&link_path, &info.install_dir, rel_target)
+                    is_copied_bin_owned_by_pkg(&self.bin_dir(), bin_name, pkg_name)
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = rel_target;
                     false
                 }
             };
@@ -685,13 +692,16 @@ fn is_symlink_owned_by_pkg(link_path: &Path, canon_pkg: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn bin_owner_path(bin_dir: &Path, bin_name: &str) -> PathBuf {
+    bin_dir.join(format!(".{bin_name}.owner"))
+}
+
 #[cfg(windows)]
-fn is_copied_bin_owned_by_pkg(bin_path: &Path, pkg_dir: &Path, rel_target: &str) -> bool {
-    let candidate = pkg_dir.join(rel_target);
-    let (Ok(a), Ok(b)) = (fs::read(bin_path), fs::read(&candidate)) else {
-        return false;
-    };
-    !a.is_empty() && a == b
+fn is_copied_bin_owned_by_pkg(bin_dir: &Path, bin_name: &str, pkg_name: &str) -> bool {
+    let owner_path = bin_owner_path(bin_dir, bin_name);
+    fs::read_to_string(&owner_path)
+        .map(|s| s.trim() == pkg_name)
+        .unwrap_or(false)
 }
 
 fn resolve_bin_target_path(raw: &str) -> String {

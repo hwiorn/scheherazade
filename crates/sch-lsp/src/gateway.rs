@@ -588,48 +588,28 @@ where
                 }
             }
             _ => {
-                // P2-R2-01 & P2-R2-02: synchronously allocate IDs, register in_flight, and enqueue
-                // request frames onto backend FIFO queues BEFORE returning to the main reader loop!
+                // P2-R2-01/02 + P2-R3-01: synchronously allocate IDs, register in_flight, and enqueue
+                // request frames onto ALL target backends' FIFO queues BEFORE returning to the main loop!
                 let cur_backends = active_backends.lock().await.clone();
                 let targets = select_backends(&cur_backends, &config.method_routes, &method);
                 let merge_mode = should_merge_method(&method, targets.len());
 
-                let mut started_targets = Vec::new();
-                if merge_mode {
-                    for b in &targets {
-                        let st = b
-                            .start_request(&method, params.clone(), Some(&ck), Some(&in_flight))
-                            .await;
-                        started_targets.push((Arc::clone(b), st));
-                    }
-                } else if let Some(first) = targets.first() {
-                    let st = first
+                let mut started_targets = Vec::with_capacity(targets.len());
+                for b in &targets {
+                    let st = b
                         .start_request(&method, params.clone(), Some(&ck), Some(&in_flight))
                         .await;
-                    started_targets.push((Arc::clone(first), st));
+                    started_targets.push((Arc::clone(b), st));
                 }
 
-                let fallback_targets: Vec<Arc<LiveBackend>> = if !merge_mode && targets.len() > 1 {
-                    targets[1..].to_vec()
-                } else {
-                    Vec::new()
-                };
                 let client_tx_req = client_tx.clone();
                 let in_flight_req = Arc::clone(&in_flight);
 
                 request_tasks.retain(|h| !h.is_finished());
                 request_tasks.push(tokio::spawn(async move {
-                    let response = finish_dispatched_request(
-                        started_targets,
-                        fallback_targets,
-                        merge_mode,
-                        &method,
-                        params,
-                        &client_id,
-                        &ck,
-                        &in_flight_req,
-                    )
-                    .await;
+                    let response =
+                        finish_dispatched_request(started_targets, merge_mode, &method, &client_id)
+                            .await;
                     in_flight_req.lock().await.remove(&ck);
                     let _ = send_client_msg(&client_tx_req, response).await;
                 }));
@@ -656,16 +636,11 @@ where
 
 type StartedRequest = (Arc<LiveBackend>, Result<(i64, oneshot::Receiver<Value>)>);
 
-#[allow(clippy::too_many_arguments)]
 async fn finish_dispatched_request(
     started: Vec<StartedRequest>,
-    fallbacks: Vec<Arc<LiveBackend>>,
     merge_mode: bool,
     method: &str,
-    params: Value,
     client_id: &Value,
-    ck: &str,
-    in_flight: &InFlightMap,
 ) -> Value {
     if started.is_empty() {
         return json!({
@@ -675,17 +650,18 @@ async fn finish_dispatched_request(
         });
     }
 
+    let mut futs = Vec::with_capacity(started.len());
+    for (b, st) in started {
+        let m = method.to_string();
+        futs.push(tokio::spawn(async move {
+            match st {
+                Ok((lid, rx)) => b.await_response(&m, lid, rx).await,
+                Err(e) => Err(e),
+            }
+        }));
+    }
+
     if merge_mode {
-        let mut futs = Vec::with_capacity(started.len());
-        for (b, st) in started {
-            let m = method.to_string();
-            futs.push(tokio::spawn(async move {
-                match st {
-                    Ok((lid, rx)) => b.await_response(&m, lid, rx).await,
-                    Err(e) => Err(e),
-                }
-            }));
-        }
         let mut partials = Vec::new();
         let mut any_ok = false;
         let mut last_err: Option<Value> = None;
@@ -717,49 +693,27 @@ async fn finish_dispatched_request(
         return json!({ "jsonrpc": "2.0", "id": client_id, "result": merged });
     }
 
+    // Priority-ordered fallback over already-enqueued backends; honour -32800 cancellation immediately
     let mut last_err: Option<Value> = None;
-    for (b, st) in started {
-        let outcome = match st {
-            Ok((lid, rx)) => b.await_response(method, lid, rx).await,
-            Err(e) => Err(e),
-        };
-        match outcome {
-            Ok(resp) => {
-                if let Some(res) = resp.get("result")
-                    && !res.is_null()
-                {
-                    return json!({ "jsonrpc": "2.0", "id": client_id, "result": res });
+    for f in futs {
+        if let Ok(outcome) = f.await {
+            match outcome {
+                Ok(resp) => {
+                    if let Some(res) = resp.get("result")
+                        && !res.is_null()
+                    {
+                        return json!({ "jsonrpc": "2.0", "id": client_id, "result": res });
+                    }
+                    if let Some(err) = resp.get("error") {
+                        if err.get("code").and_then(Value::as_i64) == Some(-32800) {
+                            return json!({ "jsonrpc": "2.0", "id": client_id, "error": err });
+                        }
+                        last_err = Some(err.clone());
+                    }
                 }
-                if let Some(err) = resp.get("error") {
-                    last_err = Some(err.clone());
+                Err(e) => {
+                    last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
                 }
-            }
-            Err(e) => {
-                last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
-            }
-        }
-    }
-    for b in fallbacks {
-        let outcome = match b
-            .start_request(method, params.clone(), Some(ck), Some(in_flight))
-            .await
-        {
-            Ok((lid, rx)) => b.await_response(method, lid, rx).await,
-            Err(e) => Err(e),
-        };
-        match outcome {
-            Ok(resp) => {
-                if let Some(res) = resp.get("result")
-                    && !res.is_null()
-                {
-                    return json!({ "jsonrpc": "2.0", "id": client_id, "result": res });
-                }
-                if let Some(err) = resp.get("error") {
-                    last_err = Some(err.clone());
-                }
-            }
-            Err(e) => {
-                last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
             }
         }
     }

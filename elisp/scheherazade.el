@@ -254,32 +254,41 @@ without extracting an archive, updates `scheherazade-binary', and adds
 (defconst scheherazade-required-version "0.2.0"
   "Minimum `scheherazade' CLI version required by this Elisp package.")
 
-(defvar scheherazade--version-checked nil
-  "Non-nil once `scheherazade-ensure-binary' has verified CLI version.")
+(defvar scheherazade--verified-bin-stamp nil
+  "Cons (TRUENAME . MTIME) of the last verified `scheherazade' binary.")
 
 (defun scheherazade--binary-version-ok-p (bin)
-  "Return non-nil if BIN reports version >= `scheherazade-required-version'."
+  "Return non-nil if BIN reports semver >= `scheherazade-required-version'.
+Rejects prerelease versions (e.g. `0.2.0-rc.1') before the required release."
   (let* ((out (ignore-errors
                 (with-temp-buffer
                   (when (zerop (call-process bin nil t nil "--version"))
-                    (string-trim (buffer-string))))))
-         (ver (and out
-                   (string-match "\\([0-9]+\\.[0-9]+\\.[0-9]+\\)" out)
-                   (match-string 1 out))))
-    (and ver (version<= scheherazade-required-version ver))))
+                    (string-trim (buffer-string)))))))
+    (when (and out
+               (string-match
+                "\\([0-9]+\\.[0-9]+\\.[0-9]+\\)\\(-[0-9A-Za-z.-]+\\)?"
+                out))
+      (let ((base (match-string 1 out))
+            (pre (match-string 2 out)))
+        (if pre
+            ;; Prerelease of X.Y.Z is strictly less than stable X.Y.Z
+            (version< scheherazade-required-version base)
+          (version<= scheherazade-required-version base))))))
 
 (defun scheherazade-ensure-binary ()
   "Ensure `scheherazade' binary exists and meets `scheherazade-required-version'."
   (interactive)
-  (let ((bin (or (executable-find scheherazade-binary)
-                 (let ((local-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
-                   (when (file-executable-p local-bin)
-                     (setq scheherazade-binary local-bin)
-                     local-bin))
-                 (scheherazade-install-binary))))
-    (unless scheherazade--version-checked
+  (let* ((bin (or (executable-find scheherazade-binary)
+                  (let ((local-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
+                    (when (file-executable-p local-bin)
+                      (setq scheherazade-binary local-bin)
+                      local-bin))
+                  (scheherazade-install-binary)))
+         (stamp (cons (file-truename bin)
+                      (file-attribute-modification-time (file-attributes bin)))))
+    (unless (equal stamp scheherazade--verified-bin-stamp)
       (if (scheherazade--binary-version-ok-p bin)
-          (setq scheherazade--version-checked t)
+          (setq scheherazade--verified-bin-stamp stamp)
         (user-error
          "Scheherazade binary %s is older than %s; run M-x scheherazade-install-binary to upgrade"
          bin scheherazade-required-version)))
