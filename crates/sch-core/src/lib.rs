@@ -1,0 +1,459 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SchError {
+    #[error("revision conflict on {path}: expected {expected}, found {actual}")]
+    RevConflict {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("syntax validation failed ({lang}): {message}")]
+    SyntaxInvalid { lang: String, message: String },
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("other error: {0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, SchError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    Code,
+    Doc,
+    Config,
+}
+
+impl FileKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Doc => "doc",
+            Self::Config => "config",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "doc" => Self::Doc,
+            "config" => Self::Config,
+            _ => Self::Code,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Calls,
+    Imports,
+    Implements,
+    References,
+    Route,
+    Ipc,
+    DocRef,
+}
+
+impl EdgeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Calls => "calls",
+            Self::Imports => "imports",
+            Self::Implements => "implements",
+            Self::References => "references",
+            Self::Route => "route",
+            Self::Ipc => "ipc",
+            Self::DocRef => "doc_ref",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "imports" => Self::Imports,
+            "implements" => Self::Implements,
+            "references" => Self::References,
+            "route" => Self::Route,
+            "ipc" => Self::Ipc,
+            "doc_ref" => Self::DocRef,
+            _ => Self::Calls,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EdgeProvenance {
+    Extracted,
+    LspResolved,
+    Inferred,
+}
+
+impl EdgeProvenance {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Extracted => "EXTRACTED",
+            Self::LspResolved => "LSP_RESOLVED",
+            Self::Inferred => "INFERRED",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "LSP_RESOLVED" => Self::LspResolved,
+            "INFERRED" => Self::Inferred,
+            _ => Self::Extracted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStat {
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub id: i64,
+    pub path: String,
+    pub kind: FileKind,
+    pub lang: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub inode: u64,
+    pub blake3: String,
+    pub rev: String,
+    pub indexed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolRecord {
+    pub id: i64,
+    pub file_id: i64,
+    pub file_path: String,
+    pub name: String,
+    pub fqname: String,
+    pub kind: String,
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub parent_id: Option<i64>,
+    pub is_test: bool,
+    pub deprioritize_weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRecord {
+    pub src_id: i64,
+    pub dst_id: i64,
+    pub kind: EdgeKind,
+    pub provenance: EdgeProvenance,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocLine {
+    pub line_no: u32,
+    pub page_or_sheet: String,
+    pub section_path: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreshnessEnvelope {
+    pub stale: bool,
+    pub stale_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdiffReview {
+    pub review_id: String,
+    pub file_path: String,
+    pub base_rev: String,
+    pub proposed_content: String,
+    pub final_content: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavingsSummary {
+    pub total_calls: i64,
+    pub full_file_tokens: i64,
+    pub returned_tokens: i64,
+    pub saved_tokens: i64,
+    pub savings_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub project_root: PathBuf,
+    pub db_path: PathBuf,
+    pub mason_root: PathBuf,
+    pub lsp_idle_timeout_secs: u64,
+    pub max_response_bytes: usize,
+    pub enable_basic_tools: bool,
+    pub deprioritize_patterns: Vec<String>,
+}
+
+impl Config {
+    pub fn for_project(project_root: impl AsRef<Path>) -> Self {
+        let root = project_root.as_ref().to_path_buf();
+        let db_path = root.join(".scheherazade").join("index.db");
+        let mason_root = default_mason_root();
+        Self {
+            project_root: root,
+            db_path,
+            mason_root,
+            lsp_idle_timeout_secs: 900,    // 15 minutes default
+            max_response_bytes: 32 * 1024, // 32 KiB adaptive fallback threshold
+            enable_basic_tools: false,
+            deprioritize_patterns: vec![
+                "tests/".to_string(),
+                "test_".to_string(),
+                "_test.".to_string(),
+                ".spec.".to_string(),
+                ".d.ts".to_string(),
+                "fixtures/".to_string(),
+            ],
+        }
+    }
+
+    pub fn deprioritize_weight_for(&self, rel_path: &str, is_test: bool) -> f64 {
+        if is_test {
+            return 0.35;
+        }
+        for pat in &self.deprioritize_patterns {
+            if rel_path.contains(pat) {
+                return 0.4;
+            }
+        }
+        1.0
+    }
+}
+
+pub fn default_mason_root() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("SCHEHERAZADE_MASON_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return PathBuf::from(env_dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("nvim").join("mason");
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".local").join("share").join("nvim").join("mason");
+    }
+    PathBuf::from(".local/share/nvim/mason")
+}
+
+pub fn compute_blake3(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+pub fn compute_rev(bytes: &[u8]) -> String {
+    let full = compute_blake3(bytes);
+    full[..16].to_string()
+}
+
+pub fn estimate_tokens(text: &str) -> i64 {
+    ((text.len() as f64) / 4.0).ceil() as i64
+}
+
+pub fn stat_file(path: &Path) -> Result<FileStat> {
+    let meta = fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileStat {
+            size: meta.size(),
+            mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+            ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+            inode: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        Ok(FileStat {
+            size: meta.len(),
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            inode: 0,
+        })
+    }
+}
+
+pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> Result<String> {
+    let current = fs::read(path)?;
+    let actual_rev = compute_rev(&current);
+    if actual_rev != expected_rev {
+        return Err(SchError::RevConflict {
+            path: path.display().to_string(),
+            expected: expected_rev.to_string(),
+            actual: actual_rev,
+        });
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".sch-tmp-{}-{}",
+        uuid::Uuid::new_v4(),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("edit")
+    );
+    let tmp_path = parent.join(tmp_name);
+    fs::write(&tmp_path, new_content.as_bytes())?;
+    fs::rename(&tmp_path, path)?;
+    Ok(compute_rev(new_content.as_bytes()))
+}
+
+pub fn detect_language(path: &Path) -> (FileKind, String) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => (FileKind::Code, "rust".into()),
+        "py" | "pyi" => (FileKind::Code, "python".into()),
+        "ts" => (FileKind::Code, "typescript".into()),
+        "tsx" => (FileKind::Code, "tsx".into()),
+        "js" | "mjs" | "cjs" => (FileKind::Code, "javascript".into()),
+        "jsx" => (FileKind::Code, "jsx".into()),
+        "go" => (FileKind::Code, "go".into()),
+        "el" => (FileKind::Code, "elisp".into()),
+        "c" | "h" => (FileKind::Code, "c".into()),
+        "cc" | "cpp" | "cxx" | "hpp" => (FileKind::Code, "cpp".into()),
+        "rb" => (FileKind::Code, "ruby".into()),
+        "java" => (FileKind::Code, "java".into()),
+        "sh" | "bash" | "zsh" => (FileKind::Code, "shell".into()),
+        "md" | "markdown" => (FileKind::Doc, "markdown".into()),
+        "org" => (FileKind::Doc, "org".into()),
+        "pdf" => (FileKind::Doc, "pdf".into()),
+        "docx" => (FileKind::Doc, "docx".into()),
+        "pptx" => (FileKind::Doc, "pptx".into()),
+        "xlsx" => (FileKind::Doc, "xlsx".into()),
+        "hwpx" => (FileKind::Doc, "hwpx".into()),
+        "hwp" => (FileKind::Doc, "hwp".into()),
+        "toml" | "yaml" | "yml" | "json" | "ini" => (FileKind::Config, ext),
+        _ => (FileKind::Code, "text".into()),
+    }
+}
+
+/// Compact repetitive build/test logs and pin the first project-owned `file:line` fault frame to Line 1.
+pub fn slim_log(raw: &str, max_lines: usize) -> String {
+    let fault_re = Regex::new(
+        r"(?i)(error(\[E\d+\])?:|FAILED|panicked at|Traceback|Exception|-->\s*[^\s]+:\d+|\b[\w./-]+\.(rs|py|ts|tsx|js|go|el|c|cpp):\d+)",
+    )
+    .expect("valid fault regex");
+    let noise_re = Regex::new(
+        r"(?i)^\s*(Compiling |Downloading |Checking |Finished |Running |test .+ \.\.\. ok|PASS |\s*\.\.\.\s*$)",
+    )
+    .expect("valid noise regex");
+
+    let mut primary_fault: Option<String> = None;
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    let mut folded_count = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if primary_fault.is_none() && fault_re.is_match(line) {
+            primary_fault = Some(line.to_string());
+        }
+        if noise_re.is_match(line) {
+            folded_count += 1;
+            continue;
+        }
+        if !seen.insert(trimmed.to_string()) {
+            folded_count += 1;
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+
+    let mut out = Vec::new();
+    if let Some(ref fault) = primary_fault {
+        out.push(format!("[PRIMARY FAULT] {fault}"));
+    }
+    for line in kept.into_iter().take(max_lines.saturating_sub(2)) {
+        if primary_fault.as_deref() == Some(line.as_str()) {
+            continue;
+        }
+        out.push(line);
+    }
+    if folded_count > 0 {
+        out.push(format!(
+            "[slim_log: folded {folded_count} repetitive/progress lines]"
+        ));
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rev_is_deterministic_and_atomic_edit_enforces_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+
+        let rev1 = compute_rev(b"fn main() {}\n");
+        let err = apply_atomic_edit(
+            &file,
+            "deadbeef00000000",
+            "fn main() { println!(\"hi\"); }\n",
+        );
+        assert!(matches!(err, Err(SchError::RevConflict { .. })));
+
+        let rev2 = apply_atomic_edit(&file, &rev1, "fn main() { println!(\"hi\"); }\n").unwrap();
+        assert_ne!(rev1, rev2);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn main() { println!(\"hi\"); }\n"
+        );
+    }
+
+    #[test]
+    fn slim_log_pins_fault_to_line_one_and_folds_noise() {
+        let raw = "\
+   Compiling a v0.1.0
+   Compiling b v0.1.0
+   Compiling c v0.1.0
+test foo ... ok
+test bar ... ok
+error[E0425]: cannot find value `x` in this scope
+  --> src/lib.rs:42:5
+  --> src/lib.rs:42:5
+";
+        let slim = slim_log(raw, 20);
+        let first = slim.lines().next().unwrap();
+        assert!(first.starts_with("[PRIMARY FAULT] error[E0425]"));
+        assert!(slim.contains("folded 6 repetitive/progress lines"));
+    }
+}

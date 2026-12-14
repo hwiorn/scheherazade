@@ -1,0 +1,34 @@
+[package]
+name = "sch-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scheherazade"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ignore.workspace = true
+regex.workspace = true
+sch-ast = { path = "../sch-ast" }
+sch-core = { path = "../sch-core" }
+sch-docs = { path = "../sch-docs" }
+sch-emacs = { path = "../sch-emacs" }
+sch-graph = { path = "../sch-graph" }
+sch-lsp = { path = "../sch-lsp" }
+sch-mason = { path = "../sch-mason" }
+sch-render = { path = "../sch-render" }
+sch-store = { path = "../sch-store" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

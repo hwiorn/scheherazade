@@ -1,0 +1,413 @@
+use anyhow::{Context, Result};
+use axum::extract::State;
+use axum::response::Html;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::Stream;
+use sch_render::{RenderEdge, RenderNode, render_dashboard_html};
+use sch_store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+use tracing::info;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmacsContextSnapshot {
+    pub connected: bool,
+    pub current_file: Option<String>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub selected_region: Option<String>,
+    pub open_buffers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdiffDecision {
+    pub review_id: String,
+    pub status: String, // approved | modified | rejected
+    pub final_content: Option<String>,
+}
+
+pub struct EmacsBridge {
+    pub socket_path: PathBuf,
+    context: Arc<Mutex<EmacsContextSnapshot>>,
+    outbound_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    pending_reviews: Arc<Mutex<HashMap<String, oneshot::Sender<EdiffDecision>>>>,
+    events_tx: broadcast::Sender<String>,
+}
+
+impl EmacsBridge {
+    pub fn new(socket_path: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            socket_path,
+            context: Arc::new(Mutex::new(EmacsContextSnapshot::default())),
+            outbound_tx: Arc::new(Mutex::new(None)),
+            pending_reviews: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
+        }
+    }
+
+    pub fn emit_event(&self, line: impl Into<String>) {
+        let _ = self.events_tx.send(line.into());
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<String> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn get_context(&self) -> EmacsContextSnapshot {
+        self.context.lock().await.clone()
+    }
+
+    /// Start the bidirectional Unix Domain Socket JSON-RPC 2.0 (NDJSON) server for `scheherazade.el`.
+    pub async fn start_ipc_listener(self: Arc<Self>) -> Result<()> {
+        if let Some(parent) = self.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+        let listener = UnixListener::bind(&self.socket_path).with_context(|| {
+            format!(
+                "failed to bind emacs IPC socket {}",
+                self.socket_path.display()
+            )
+        })?;
+        info!(socket = %self.socket_path.display(), "Emacs bidirectional IPC listening");
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let bridge = Arc::clone(&self);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                    *bridge.outbound_tx.lock().await = Some(tx);
+                    bridge.context.lock().await.connected = true;
+                    bridge.emit_event("emacs: connected via Unix Domain Socket");
+
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(msg) = rx.recv().await {
+                            if writer.write_all(msg.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if writer.write_all(b"\n").await.is_err() {
+                                break;
+                            }
+                            let _ = writer.flush().await;
+                        }
+                    });
+
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                            bridge.handle_incoming_rpc(val).await;
+                        }
+                    }
+
+                    writer_task.abort();
+                    bridge.context.lock().await.connected = false;
+                    *bridge.outbound_tx.lock().await = None;
+                    bridge.emit_event("emacs: disconnected");
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn handle_incoming_rpc(&self, msg: Value) {
+        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        match method {
+            "context/update" => {
+                if let Ok(mut snap) = serde_json::from_value::<EmacsContextSnapshot>(params) {
+                    snap.connected = true;
+                    *self.context.lock().await = snap;
+                }
+            }
+            "ediff/decision" => {
+                if let Ok(decision) = serde_json::from_value::<EdiffDecision>(params) {
+                    self.emit_event(format!(
+                        "ediff: review {} -> {}",
+                        decision.review_id, decision.status
+                    ));
+                    if let Some(tx) = self
+                        .pending_reviews
+                        .lock()
+                        .await
+                        .remove(&decision.review_id)
+                    {
+                        let _ = tx.send(decision);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn send_rpc(&self, method: &str, params: Value) -> Result<bool> {
+        let guard = self.outbound_tx.lock().await;
+        if let Some(ref tx) = *guard {
+            let payload = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params
+            }))?;
+            tx.send(payload)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub async fn open_in_emacs(&self, file_path: &str, line: u32) -> Result<String> {
+        if self
+            .send_rpc(
+                "emacs/open",
+                json!({ "file_path": file_path, "line": line }),
+            )
+            .await?
+        {
+            self.emit_event(format!("emacs/open -> {file_path}:{line}"));
+            return Ok("sent via Unix Socket IPC".into());
+        }
+        // Fallback to emacsclient --eval
+        let escaped = file_path.replace('\\', "\\\\").replace('"', "\\\"");
+        let expr = format!(
+            "(progn (find-file \"{escaped}\") (goto-char (point-min)) (forward-line {}))",
+            line.saturating_sub(1)
+        );
+        let status = tokio::process::Command::new("emacsclient")
+            .args(["--no-wait", "--eval", &expr])
+            .status()
+            .await;
+        match status {
+            Ok(s) if s.success() => Ok("opened via emacsclient fallback".into()),
+            _ => Ok(
+                "emacs not connected (start scheherazade-mode in Emacs or emacs --daemon)".into(),
+            ),
+        }
+    }
+
+    pub async fn request_ediff_review(
+        &self,
+        review_id: String,
+        file_path: &str,
+        proposed_file_path: &str,
+    ) -> Result<oneshot::Receiver<EdiffDecision>> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_reviews
+            .lock()
+            .await
+            .insert(review_id.clone(), tx);
+
+        let sent = self
+            .send_rpc(
+                "emacs/ediff",
+                json!({
+                    "review_id": review_id,
+                    "file_path": file_path,
+                    "proposed_file_path": proposed_file_path
+                }),
+            )
+            .await?;
+        if !sent {
+            let a = file_path.replace('"', "\\\"");
+            let b = proposed_file_path.replace('"', "\\\"");
+            let _ = tokio::process::Command::new("emacsclient")
+                .args([
+                    "--no-wait",
+                    "--eval",
+                    &format!("(ediff-files \"{a}\" \"{b}\")"),
+                ])
+                .status()
+                .await;
+        }
+        Ok(rx)
+    }
+}
+
+#[derive(Clone)]
+struct HttpState {
+    project_name: String,
+    db_path: PathBuf,
+    bridge: Arc<EmacsBridge>,
+}
+
+#[derive(Deserialize)]
+struct OpenReq {
+    file_path: String,
+    line: u32,
+}
+
+/// Start the on-demand local HTTP + SSE interactive HTML/JS dashboard on `127.0.0.1:0`.
+pub async fn start_ondemand_http_dashboard(
+    project_name: String,
+    db_path: PathBuf,
+    bridge: Arc<EmacsBridge>,
+) -> Result<SocketAddr> {
+    let state = HttpState {
+        project_name,
+        db_path,
+        bridge,
+    };
+    let app = Router::new()
+        .route("/", get(handle_index))
+        .route("/api/stats", get(handle_stats))
+        .route("/api/graph", get(handle_graph))
+        .route("/api/emacs/open", post(handle_emacs_open))
+        .route("/api/events", get(handle_events))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    info!(url = %format!("http://{addr}"), "Scheherazade interactive HTML/JS dashboard ready");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(addr)
+}
+
+async fn handle_index(State(st): State<HttpState>) -> Html<String> {
+    Html(render_dashboard_html(&st.project_name))
+}
+
+async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
+    if let Ok(store) = Store::open(&st.db_path) {
+        let index = store.get_stats().ok();
+        let savings = store.get_savings().ok();
+        let emacs = st.bridge.get_context().await;
+        Json(json!({ "index": index, "savings": savings, "emacs": emacs }))
+    } else {
+        Json(json!({ "error": "store unavailable" }))
+    }
+}
+
+async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
+    if let Ok(store) = Store::open(&st.db_path) {
+        let syms = store.all_symbols().unwrap_or_default();
+        let edges = store.all_edges().unwrap_or_default();
+        let mut deg: HashMap<i64, usize> = HashMap::new();
+        for e in &edges {
+            *deg.entry(e.src_id).or_default() += 1;
+            *deg.entry(e.dst_id).or_default() += 1;
+        }
+        let nodes: Vec<RenderNode> = syms
+            .into_iter()
+            .take(300)
+            .map(|s| RenderNode {
+                id: s.id,
+                label: s.name,
+                file_path: s.file_path,
+                line: s.start_line,
+                degree: deg.get(&s.id).copied().unwrap_or(0),
+            })
+            .collect();
+        let redges: Vec<RenderEdge> = edges
+            .into_iter()
+            .take(600)
+            .map(|e| RenderEdge {
+                src: e.src_id,
+                dst: e.dst_id,
+                kind: e.kind.as_str().to_string(),
+                provenance: e.provenance.as_str().to_string(),
+            })
+            .collect();
+        Json(json!({ "nodes": nodes, "edges": redges }))
+    } else {
+        Json(json!({ "nodes": [], "edges": [] }))
+    }
+}
+
+async fn handle_emacs_open(State(st): State<HttpState>, Json(req): Json<OpenReq>) -> Json<Value> {
+    let msg = st
+        .bridge
+        .open_in_emacs(&req.file_path, req.line)
+        .await
+        .unwrap_or_else(|e| e.to_string());
+    Json(json!({ "ok": true, "message": msg }))
+}
+
+async fn handle_events(
+    State(st): State<HttpState>,
+) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
+    let rx = st.bridge.subscribe_events();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(line) => Some(Ok(Event::default().data(line))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+pub fn default_socket_path(project_root: &Path) -> PathBuf {
+    let hash = sch_core::compute_rev(project_root.to_string_lossy().as_bytes());
+    std::env::temp_dir().join(format!("scheherazade-{hash}.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn bidirectional_unix_socket_receives_context_and_ediff_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let bridge = Arc::new(EmacsBridge::new(sock.clone()));
+        bridge.clone().start_ipc_listener().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let ctx_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "context/update",
+            "params": {
+                "connected": true,
+                "current_file": "src/main.rs",
+                "line": 42,
+                "column": 4,
+                "selected_region": "fn main()",
+                "open_buffers": ["src/main.rs"]
+            }
+        });
+        client
+            .write_all(format!("{ctx_msg}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let snap = bridge.get_context().await;
+        assert!(snap.connected);
+        assert_eq!(snap.current_file.as_deref(), Some("src/main.rs"));
+        assert_eq!(snap.line, Some(42));
+
+        let rx = bridge
+            .request_ediff_review("rev-1".into(), "a.rs", "b.rs")
+            .await
+            .unwrap();
+        let dec_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "ediff/decision",
+            "params": {
+                "review_id": "rev-1",
+                "status": "approved",
+                "final_content": "fn main() {}"
+            }
+        });
+        client
+            .write_all(format!("{dec_msg}\n").as_bytes())
+            .await
+            .unwrap();
+        let decision = rx.await.unwrap();
+        assert_eq!(decision.status, "approved");
+    }
+}

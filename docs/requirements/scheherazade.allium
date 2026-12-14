@@ -1,0 +1,25 @@
+// Scheherazade Behavioral Contract (Allium)
+// Clean-room Rust + SQLite + mason-lsp + Emacs MCP Server
+
+system Scheherazade {
+  invariant NoProjectMemoryStore:
+    "SQLite (.scheherazade/index.db) stores only code/document indices, context graphs, FTS5, and ephemeral session/ediff state; no competing project memory notes."
+
+  invariant OptimisticEditSafety:
+    "Every symbol or file mutation requires a matching file rev, passes pre-commit tree-sitter syntax validation (for supported AST languages), and commits atomically."
+
+  invariant MasonDualCompatibility:
+    "Pure Rust mason-registry installations under the shared mason root (~/.local/share/nvim/mason) write both mason.nvim mason-receipt.json and mason.el packages/index metadata and symlink executables into bin/."
+
+  invariant LazyLspLifecycle:
+    "LSP servers spawn on demand only when semantic LSP tools are called and shut down gracefully after the configured idle timeout (default 15 minutes)."
+
+  invariant TokenEfficiencyGuards:
+    "Queries honor include_seen session deduplication, byte/token budget caps with automatic range degradation, and return freshness metadata (stale, stale_files)."
+
+  invariant BidirectionalEmacsIpc:
+    "Emacs connects over a local Unix Domain Socket (JSON-RPC 2.0 NDJSON) to supply live buffer/cursor/region context and return interactive ediff approval/modification/rejection results."
+
+  invariant OnDemandInteractiveDashboard:
+    "The local HTTP/SSE HTML+JS dashboard is off by default and binds to 127.0.0.1:0 only when explicitly invoked, serving embedded assets directly from the Rust binary with zero Node.js dependency."
+}

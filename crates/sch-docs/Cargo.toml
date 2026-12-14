@@ -1,0 +1,20 @@
+[package]
+name = "sch-docs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cfb.workspace = true
+flate2.workspace = true
+lopdf.workspace = true
+quick-xml.workspace = true
+sch-core = { path = "../sch-core" }
+serde.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,189 @@
+mod indexer;
+mod mcp;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use sch_core::{Config, slim_log};
+use sch_emacs::{EmacsBridge, default_socket_path, start_ondemand_http_dashboard};
+use sch_graph::GraphEngine;
+use sch_mason::MasonManager;
+use sch_store::Store;
+use serde_json::json;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "scheherazade",
+    version,
+    about = "Scheherazade: Rust + SQLite + mason-lsp + Emacs MCP server"
+)]
+struct Cli {
+    /// Project root directory (defaults to current working directory)
+    #[arg(long, global = true)]
+    project: Option<PathBuf>,
+
+    /// Output JSON (for CLI-JSON parity with MCP tools)
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run the MCP stdio server
+    Mcp {
+        /// Enable host-overlapping basic tools (read_file)
+        #[arg(long)]
+        enable_basic_tools: bool,
+    },
+    /// Build or incrementally synchronize the SQLite code & document index
+    Index,
+    /// Query indexed symbols, documents, or graph analytics
+    Query {
+        #[command(subcommand)]
+        kind: QueryKind,
+    },
+    /// Manage shared ~/.local/share/nvim/mason LSP installations
+    Mason {
+        #[command(subcommand)]
+        action: MasonAction,
+    },
+    /// Start the on-demand interactive HTML/JS dashboard on 127.0.0.1:0
+    Dashboard,
+    /// Compact stdin build/test log and pin the primary fault to Line 1
+    SlimLog {
+        #[arg(long, default_value_t = 40)]
+        max_lines: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueryKind {
+    Status,
+    Symbol {
+        query: String,
+    },
+    Docs {
+        query: String,
+    },
+    GodNodes {
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    Cycles,
+}
+
+#[derive(Subcommand)]
+enum MasonAction {
+    Status,
+    Sync,
+    Ensure { package: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let project_root = cli
+        .project
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut config = Config::for_project(&project_root);
+
+    match cli.command {
+        Commands::Mcp { enable_basic_tools } => {
+            config.enable_basic_tools = enable_basic_tools;
+            let srv = mcp::McpServer::new(config).await?;
+            srv.serve_stdio().await?;
+        }
+        Commands::Index => {
+            let mut store = Store::open(&config.db_path)?;
+            let freshness = indexer::sync_index(&config, &mut store)?;
+            let stats = store.get_stats()?;
+            store.wal_heal()?;
+            let out = json!({ "freshness": freshness, "stats": stats });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::Query { kind } => {
+            let mut store = Store::open(&config.db_path)?;
+            let freshness = indexer::sync_index(&config, &mut store)?;
+            let out = match kind {
+                QueryKind::Status => {
+                    json!({ "freshness": freshness, "stats": store.get_stats()?, "savings": store.get_savings()? })
+                }
+                QueryKind::Symbol { query } => {
+                    json!({ "freshness": freshness, "symbols": store.search_symbols(&query, 20)? })
+                }
+                QueryKind::Docs { query } => {
+                    json!({ "freshness": freshness, "hits": store.search_doc_lines(&query, 20)? })
+                }
+                QueryKind::GodNodes { limit } => {
+                    let eng = GraphEngine::from_store(&store)?;
+                    json!({ "freshness": freshness, "god_nodes": eng.god_nodes(limit) })
+                }
+                QueryKind::Cycles => {
+                    let eng = GraphEngine::from_store(&store)?;
+                    json!({ "freshness": freshness, "cycles": eng.detect_cycles() })
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::Mason { action } => {
+            let mgr = MasonManager::new(config.mason_root.clone());
+            let out = match action {
+                MasonAction::Status => json!(mgr.status()),
+                MasonAction::Sync => {
+                    let entries = mgr.sync_registry().await?;
+                    json!({ "synced_packages": entries.len(), "cache": mgr.registry_cache_path() })
+                }
+                MasonAction::Ensure { package } => {
+                    let info = mgr.install_package(&package).await?;
+                    json!({ "installed": info })
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::Dashboard => {
+            let mut store = Store::open(&config.db_path)?;
+            let _ = indexer::sync_index(&config, &mut store)?;
+            drop(store);
+            let sock = default_socket_path(&config.project_root);
+            let bridge = Arc::new(EmacsBridge::new(sock));
+            let _ = bridge.clone().start_ipc_listener().await;
+            let proj_name = config
+                .project_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("scheherazade")
+                .to_string();
+            let addr = start_ondemand_http_dashboard(proj_name, config.db_path, bridge).await?;
+            println!("Scheherazade interactive dashboard: http://{addr}");
+            println!("Press Ctrl+C to stop.");
+            tokio::signal::ctrl_c().await?;
+        }
+        Commands::SlimLog { max_lines } => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            let res = slim_log(&buf, max_lines);
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "slim_log": res }))?
+                );
+            } else {
+                println!("{res}");
+            }
+        }
+    }
+    Ok(())
+}
