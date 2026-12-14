@@ -195,7 +195,7 @@ impl Store {
              PRAGMA cache_size = -32000;",
         )?;
         // Only run write-lock pragmas on first-time initialization or schema upgrade
-        if ver < 2 {
+        if ver < 3 {
             retry_busy(|| {
                 self.conn.execute_batch(
                     "PRAGMA auto_vacuum = INCREMENTAL;
@@ -282,7 +282,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if ver >= 2 {
+        if ver >= 3 {
             return Ok(());
         }
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
@@ -325,6 +325,7 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
                 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+                CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_id);
 
                 CREATE TABLE IF NOT EXISTS edge_hints (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -393,7 +394,7 @@ impl Store {
                     saved_tokens INTEGER NOT NULL,
                     ts INTEGER NOT NULL
                 );
-                PRAGMA user_version = 2;",
+                PRAGMA user_version = 3;",
             )
         })
     }
@@ -1713,7 +1714,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
         let fts_count: i64 = store
             .conn
             .query_row(
