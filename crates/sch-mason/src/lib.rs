@@ -544,7 +544,7 @@ impl MasonManager {
             } else {
                 #[cfg(windows)]
                 {
-                    is_copied_bin_owned_by_pkg(&self.bin_dir(), bin_name, pkg_name)
+                    is_copied_bin_owned_by_pkg(&self.bin_dir(), bin_name, pkg_name)?
                 }
                 #[cfg(not(windows))]
                 {
@@ -583,7 +583,7 @@ impl MasonManager {
             } else {
                 #[cfg(windows)]
                 {
-                    is_copied_bin_owned_by_pkg(&self.bin_dir(), bin_name, pkg_name)
+                    is_copied_bin_owned_by_pkg(&self.bin_dir(), bin_name, pkg_name).ok()?
                 }
                 #[cfg(not(windows))]
                 {
@@ -726,11 +726,18 @@ fn bin_owner_path(bin_dir: &Path, bin_name: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn is_copied_bin_owned_by_pkg(bin_dir: &Path, bin_name: &str, pkg_name: &str) -> bool {
+fn is_copied_bin_owned_by_pkg(bin_dir: &Path, bin_name: &str, pkg_name: &str) -> Result<bool> {
     let owner_path = bin_owner_path(bin_dir, bin_name);
-    fs::read_to_string(&owner_path)
-        .map(|s| s.trim() == pkg_name)
-        .unwrap_or(false)
+    match fs::read_to_string(&owner_path) {
+        Ok(s) => Ok(s.trim() == pkg_name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to read mason owner marker '{}'",
+                owner_path.display()
+            )
+        }),
+    }
 }
 
 fn resolve_bin_target_path(raw: &str) -> String {
