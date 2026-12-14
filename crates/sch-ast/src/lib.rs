@@ -214,15 +214,30 @@ fn classify_symbol_node(node: Node<'_>, src: &[u8], lang: &str) -> Option<(&'sta
     Some((sym_kind, name))
 }
 
+fn is_valid_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn extract_callee_name(node: Node<'_>, src: &[u8]) -> Option<String> {
     let func = node.child_by_field_name("function")?;
     let raw = func.utf8_text(src).ok()?.trim();
-    // Take trailing identifier after `.` or `::`
+    // Preserve explicit `module::ident` qualifier so cross-module calls do not get misbound
+    // to a same-named local function in the caller's file.
+    if let Some((prefix, ident)) = raw.rsplit_once("::") {
+        let ident = ident.trim();
+        if is_valid_ident(ident) {
+            let qual = prefix.rsplit([':', '.']).next().unwrap_or("").trim();
+            if is_valid_ident(qual) && !matches!(qual, "self" | "Self" | "crate" | "super") {
+                return Some(format!("{qual}::{ident}"));
+            }
+            return Some(ident.to_string());
+        }
+    }
     let ident = raw
         .rsplit(['.', ':'])
         .next()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'))?;
+        .filter(|s| is_valid_ident(s))?;
     Some(ident.to_string())
 }
 

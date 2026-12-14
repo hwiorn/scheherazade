@@ -26,9 +26,22 @@ pub fn is_doc_full_mode() -> bool {
 
 fn current_extraction_policy_version() -> &'static str {
     if is_doc_full_mode() {
-        "4:full"
+        "5:full"
     } else {
-        "4:compact"
+        "5:compact"
+    }
+}
+
+fn module_name_for_path(rel_path: &str) -> Option<String> {
+    let p = Path::new(rel_path);
+    let stem = p.file_stem()?.to_str()?;
+    if matches!(stem, "mod" | "lib" | "index" | "__init__") {
+        p.parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+    } else {
+        Some(stem.to_string())
     }
 }
 
@@ -432,9 +445,16 @@ fn sync_index_with_mode(
         let syms = store.all_symbols()?;
         let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
         let mut by_file_and_name: HashMap<(String, String), i64> = HashMap::new();
+        let mut by_module_and_name: HashMap<(String, String), Vec<i64>> = HashMap::new();
         for s in &syms {
             by_name.entry(s.name.clone()).or_default().push(s.id);
             by_file_and_name.insert((s.file_path.clone(), s.name.clone()), s.id);
+            if let Some(mod_name) = module_name_for_path(&s.file_path) {
+                by_module_and_name
+                    .entry((mod_name, s.name.clone()))
+                    .or_default()
+                    .push(s.id);
+            }
         }
 
         let hints = store.all_edge_hints()?;
@@ -443,7 +463,45 @@ fn sync_index_with_mode(
             let Some(&src_id) = by_file_and_name.get(&(h.file_path.clone(), h.src_name)) else {
                 continue;
             };
-            // 1. Prefer same-file target first (highest precision)
+            // 0. Explicitly module-qualified call (`other::format`) resolves to the target module first
+            if let Some((qual, sym_name)) = h.dst_name.rsplit_once("::") {
+                if let Some(mod_targets) =
+                    by_module_and_name.get(&(qual.to_string(), sym_name.to_string()))
+                {
+                    let conf = if mod_targets.len() == 1 { 0.96 } else { 0.85 };
+                    for &dst_id in mod_targets.iter().take(4) {
+                        if dst_id != src_id {
+                            resolved.push(EdgeRecord {
+                                src_id,
+                                dst_id,
+                                kind: h.kind,
+                                provenance: EdgeProvenance::Extracted,
+                                confidence: conf,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if let Some(targets) = by_name.get(sym_name)
+                    && targets.len() <= 6
+                {
+                    let local_id = by_file_and_name.get(&(h.file_path, sym_name.to_string()));
+                    let conf = if targets.len() == 1 { 0.88 } else { 0.65 };
+                    for &dst_id in targets.iter().take(4) {
+                        if dst_id != src_id && Some(&dst_id) != local_id {
+                            resolved.push(EdgeRecord {
+                                src_id,
+                                dst_id,
+                                kind: h.kind,
+                                provenance: EdgeProvenance::Extracted,
+                                confidence: conf,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            // 1. Prefer same-file target first for unqualified calls (highest precision)
             if let Some(&local_dst) = by_file_and_name.get(&(h.file_path, h.dst_name.clone())) {
                 if local_dst != src_id {
                     resolved.push(EdgeRecord {
@@ -608,5 +666,36 @@ mod tests {
             .collect();
         let compacted = compact_text_doc_lines(lines, "markdown");
         assert_eq!(compacted.len(), 16);
+    }
+
+    #[test]
+    fn qualified_module_call_resolves_to_external_module_not_local_shadow() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_project(dir.path());
+        let mut store = Store::open(&cfg.db_path).unwrap();
+
+        std::fs::write(
+            dir.path().join("main.rs"),
+            "mod other;\nfn format() {}\nfn run() { other::format(); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("other.rs"), "pub fn format() {}\n").unwrap();
+
+        let _ = sync_index_force(&cfg, &mut store).unwrap();
+        let eng = GraphEngine::from_store(&store).unwrap();
+        let run_sym = store.get_symbols_by_exact_name("run", 5).unwrap()[0].clone();
+        let callees = eng.callees(run_sym.id, 1);
+        assert!(
+            callees
+                .iter()
+                .any(|c| c.file_path == "other.rs" && c.name == "format"),
+            "expected run -> other.rs::format, got: {callees:?}"
+        );
+        assert!(
+            !callees
+                .iter()
+                .any(|c| c.file_path == "main.rs" && c.name == "format"),
+            "must not misbind other::format() to local main.rs::format"
+        );
     }
 }
