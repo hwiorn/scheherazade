@@ -18,6 +18,26 @@ const MAX_BINARY_DOC_LINES: usize = 400;
 const MAX_TEXT_DOC_SUMMARY_LINES: usize = 80;
 const BATCH_COMMIT_SIZE: usize = 500;
 
+pub fn sync_ttl_secs() -> i64 {
+    std::env::var("SCHEHERAZADE_SYNC_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(5)
+}
+
+pub fn is_index_fresh_within_ttl(store: &Store) -> bool {
+    let ttl = sync_ttl_secs();
+    if ttl <= 0 {
+        return false;
+    }
+    store
+        .get_meta("last_sync_ts")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|ts| Store::now_unix().saturating_sub(ts) < ttl)
+}
+
 fn is_skipped_filename(name: &str) -> bool {
     matches!(
         name,
@@ -81,6 +101,26 @@ enum ExtractedItem {
 /// - 500-file batched IMMEDIATE SQLite commits.
 /// - Same-file-first, low-ambiguity edge resolution committed in ONE atomic transaction.
 pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
+    sync_index_with_mode(config, store, false)
+}
+
+pub fn sync_index_force(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
+    sync_index_with_mode(config, store, true)
+}
+
+fn sync_index_with_mode(
+    config: &Config,
+    store: &mut Store,
+    force: bool,
+) -> Result<FreshnessEnvelope> {
+    // Fast lock-free TTL skip for read queries within `SCHEHERAZADE_SYNC_TTL_SECS` (default 5s)
+    if !force && is_index_fresh_within_ttl(store) {
+        return Ok(FreshnessEnvelope {
+            stale: false,
+            stale_files: Vec::new(),
+        });
+    }
+
     let Some(_sync_lock) = try_acquire_named_lock("sync", &config.db_path)? else {
         return Ok(FreshnessEnvelope {
             stale: true,
@@ -102,6 +142,7 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
     let walker = WalkBuilder::new(&config.project_root)
         .hidden(true)
         .git_ignore(true)
+        .add_custom_ignore_filename(".scheherazadeignore")
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             !matches!(
@@ -339,6 +380,7 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         store.commit_graph_rebuild(&resolved, &comms)?;
     }
 
+    let _ = store.set_meta("last_sync_ts", &Store::now_unix().to_string());
     Ok(FreshnessEnvelope {
         stale: !stale_files.is_empty(),
         stale_files,

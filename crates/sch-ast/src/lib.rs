@@ -121,6 +121,35 @@ fn is_generic_stdlib_callee(name: &str) -> bool {
                 | "send"
                 | "recv"
                 | "spawn"
+                | "tempdir"
+                | "from_millis"
+                | "from_secs"
+                | "read_to_string"
+                | "chars"
+                | "parent"
+                | "exists"
+                | "display"
+                | "to_path_buf"
+                | "to_string_lossy"
+                | "as_deref"
+                | "as_slice"
+                | "copied"
+                | "cloned"
+                | "take"
+                | "skip"
+                | "next"
+                | "last"
+                | "first"
+                | "lines"
+                | "bytes"
+                | "chars_count"
+                | "clear"
+                | "truncate"
+                | "with_capacity"
+                | "create_dir_all"
+                | "remove_file"
+                | "metadata"
+                | "canonicalize"
         )
 }
 
@@ -345,8 +374,8 @@ fn extract_callee_name(node: Node<'_>, src: &[u8]) -> Option<String> {
 fn first_line_signature(slice: &[u8]) -> String {
     let text = String::from_utf8_lossy(slice);
     let first = text.lines().next().unwrap_or("").trim();
-    if first.chars().count() > 160 {
-        let prefix: String = first.chars().take(160).collect();
+    if first.chars().count() > 96 {
+        let prefix: String = first.chars().take(96).collect();
         format!("{prefix}...")
     } else {
         first.to_string()

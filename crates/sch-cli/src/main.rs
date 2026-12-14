@@ -129,9 +129,9 @@ async fn main() -> Result<()> {
         }
         Commands::Index => {
             let mut store = Store::open(&config.db_path)?;
-            let freshness = indexer::sync_index(&config, &mut store)?;
+            let freshness = indexer::sync_index_force(&config, &mut store)?;
             let stats = store.get_stats()?;
-            store.wal_heal()?;
+            let _ = store.wal_heal()?;
             let out = json!({ "freshness": freshness, "stats": stats });
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
@@ -146,18 +146,32 @@ async fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            // If another process is actively indexing and the DB already exists, open READ-ONLY
-            // directly with zero write locks so concurrent queries return in milliseconds.
-            let (store, freshness) = if config.db_path.exists()
-                && sch_core::try_acquire_named_lock("sync", &config.db_path)?.is_none()
-            {
-                (
-                    Store::open_readonly(&config.db_path)?,
-                    sch_core::FreshnessEnvelope {
-                        stale: true,
-                        stale_files: vec!["<indexing_in_progress>".to_string()],
-                    },
-                )
+            // Lock-free fast path: if DB exists and is fresh within TTL (or another process is indexing),
+            // serve directly from a read-only WAL snapshot with ZERO write locks and ZERO filesystem walk.
+            let (store, freshness) = if config.db_path.exists() {
+                if let Ok(ro) = Store::open_readonly(&config.db_path)
+                    && indexer::is_index_fresh_within_ttl(&ro)
+                {
+                    (
+                        ro,
+                        sch_core::FreshnessEnvelope {
+                            stale: false,
+                            stale_files: Vec::new(),
+                        },
+                    )
+                } else if sch_core::try_acquire_named_lock("sync", &config.db_path)?.is_none() {
+                    (
+                        Store::open_readonly(&config.db_path)?,
+                        sch_core::FreshnessEnvelope {
+                            stale: true,
+                            stale_files: vec!["<indexing_in_progress>".to_string()],
+                        },
+                    )
+                } else {
+                    let mut s = Store::open(&config.db_path)?;
+                    let f = indexer::sync_index(&config, &mut s)?;
+                    (s, f)
+                }
             } else {
                 let mut s = Store::open(&config.db_path)?;
                 let f = indexer::sync_index(&config, &mut s)?;

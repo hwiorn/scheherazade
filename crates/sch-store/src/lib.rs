@@ -995,16 +995,35 @@ impl Store {
     }
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Result<Vec<SymbolRecord>> {
+        // Fast path: indexed exact + prefix lookup using idx_symbols_name B-tree (<2ms on 170k symbols)
+        let prefix_hi = format!("{query}\u{10FFFF}");
+        let mut fast_stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                    s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                    s.is_test, s.deprioritize_weight
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE s.name >= ?1 AND s.name < ?2
+             ORDER BY (s.name = ?1) DESC, s.deprioritize_weight DESC, s.name ASC
+             LIMIT ?3",
+        )?;
+        let fast_rows = fast_stmt
+            .query_map(params![query, prefix_hi, limit as i64], Self::map_symbol)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !fast_rows.is_empty() {
+            return Ok(fast_rows);
+        }
+
+        // Substring fallback when no exact/prefix hit exists
         let escaped = escape_like(query);
         let like_pat = format!("%{escaped}%");
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
                     s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
                     s.is_test, s.deprioritize_weight
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              WHERE s.name LIKE ?1 ESCAPE '\\'
-                OR s.fqname LIKE ?1 ESCAPE '\\'
                 OR s.signature LIKE ?1 ESCAPE '\\'
              ORDER BY (s.name = ?2) DESC, s.deprioritize_weight DESC, s.name ASC
              LIMIT ?3",

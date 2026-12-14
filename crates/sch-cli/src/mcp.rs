@@ -1,4 +1,4 @@
-use crate::indexer::{read_file_lines_range, sync_index};
+use crate::indexer::{read_file_lines_range, sync_index, sync_index_force};
 use anyhow::Result;
 use sch_core::{
     Config, EdiffReview, apply_atomic_edit, compute_rev, detect_language, estimate_tokens,
@@ -579,8 +579,8 @@ impl McpServer {
                     )?,
                 };
                 let new_rev = apply_atomic_edit(&abs, rev, &updated)?;
-                // Immediately re-index so subsequent symbol edits have fresh byte offsets
-                let _ = sync_index(&self.config, &mut store)?;
+                // Immediately force re-index so subsequent symbol edits have fresh byte offsets
+                let _ = sync_index_force(&self.config, &mut store)?;
                 Ok(json!({ "ok": true, "file_path": sym.file_path, "new_rev": new_rev }))
             }
             "rename_symbol" => {
