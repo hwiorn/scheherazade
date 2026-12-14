@@ -650,39 +650,56 @@ async fn finish_dispatched_request(
         });
     }
 
-    let mut futs = Vec::with_capacity(started.len());
-    for (b, st) in started {
+    // P2-R4-01: collect in completion order via JoinSet so -32800 cancellation from ANY
+    // backend is returned immediately (in both merge and non-merge modes), while normal
+    // results still respect backend priority order.
+    let mut set = tokio::task::JoinSet::new();
+    for (prio, (b, st)) in started.into_iter().enumerate() {
         let m = method.to_string();
-        futs.push(tokio::spawn(async move {
-            match st {
+        set.spawn(async move {
+            let outcome = match st {
                 Ok((lid, rx)) => b.await_response(&m, lid, rx).await,
                 Err(e) => Err(e),
-            }
-        }));
+            };
+            (prio, outcome)
+        });
     }
+
+    let mut completed: Vec<(usize, Result<Value>)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((prio, outcome)) = joined {
+            if let Ok(ref resp) = outcome
+                && let Some(err) = resp.get("error")
+                && err.get("code").and_then(Value::as_i64) == Some(-32800)
+            {
+                set.abort_all();
+                return json!({ "jsonrpc": "2.0", "id": client_id, "error": err });
+            }
+            completed.push((prio, outcome));
+        }
+    }
+    completed.sort_by_key(|(prio, _)| *prio);
 
     if merge_mode {
         let mut partials = Vec::new();
         let mut any_ok = false;
         let mut last_err: Option<Value> = None;
-        for f in futs {
-            if let Ok(outcome) = f.await {
-                match outcome {
-                    Ok(resp) => {
-                        if let Some(err) = resp.get("error") {
-                            last_err = Some(err.clone());
-                        } else {
-                            any_ok = true;
-                            if let Some(res) = resp.get("result")
-                                && !res.is_null()
-                            {
-                                partials.push(res.clone());
-                            }
+        for (_, outcome) in completed {
+            match outcome {
+                Ok(resp) => {
+                    if let Some(err) = resp.get("error") {
+                        last_err = Some(err.clone());
+                    } else {
+                        any_ok = true;
+                        if let Some(res) = resp.get("result")
+                            && !res.is_null()
+                        {
+                            partials.push(res.clone());
                         }
                     }
-                    Err(e) => {
-                        last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
-                    }
+                }
+                Err(e) => {
+                    last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
                 }
             }
         }
@@ -693,27 +710,21 @@ async fn finish_dispatched_request(
         return json!({ "jsonrpc": "2.0", "id": client_id, "result": merged });
     }
 
-    // Priority-ordered fallback over already-enqueued backends; honour -32800 cancellation immediately
     let mut last_err: Option<Value> = None;
-    for f in futs {
-        if let Ok(outcome) = f.await {
-            match outcome {
-                Ok(resp) => {
-                    if let Some(res) = resp.get("result")
-                        && !res.is_null()
-                    {
-                        return json!({ "jsonrpc": "2.0", "id": client_id, "result": res });
-                    }
-                    if let Some(err) = resp.get("error") {
-                        if err.get("code").and_then(Value::as_i64) == Some(-32800) {
-                            return json!({ "jsonrpc": "2.0", "id": client_id, "error": err });
-                        }
-                        last_err = Some(err.clone());
-                    }
+    for (_, outcome) in completed {
+        match outcome {
+            Ok(resp) => {
+                if let Some(res) = resp.get("result")
+                    && !res.is_null()
+                {
+                    return json!({ "jsonrpc": "2.0", "id": client_id, "result": res });
                 }
-                Err(e) => {
-                    last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
+                if let Some(err) = resp.get("error") {
+                    last_err = Some(err.clone());
                 }
+            }
+            Err(e) => {
+                last_err = Some(json!({ "code": -32603, "message": e.to_string() }));
             }
         }
     }

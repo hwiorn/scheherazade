@@ -431,13 +431,24 @@ impl MasonManager {
             }
             #[cfg(windows)]
             {
-                fs::copy(&target_abs, &tmp_link)?;
-                fs::rename(&tmp_link, &link_path)?;
+                let owner_path = bin_owner_path(&self.bin_dir(), &bin_name);
+                let prev_owner = fs::read_to_string(&owner_path).ok();
                 let owner_tmp = self
                     .bin_dir()
                     .join(format!(".{bin_name}.owner.tmp-{}", std::process::id()));
+                fs::copy(&target_abs, &tmp_link)?;
                 fs::write(&owner_tmp, &info.name)?;
-                fs::rename(&owner_tmp, bin_owner_path(&self.bin_dir(), &bin_name))?;
+                // Commit owner marker first, then replace binary; roll back owner marker if binary rename fails
+                fs::rename(&owner_tmp, &owner_path)?;
+                if let Err(e) = fs::rename(&tmp_link, &link_path) {
+                    let _ = fs::remove_file(&tmp_link);
+                    if let Some(old) = prev_owner {
+                        let _ = fs::write(&owner_path, old);
+                    } else {
+                        let _ = fs::remove_file(&owner_path);
+                    }
+                    return Err(e.into());
+                }
             }
         }
 

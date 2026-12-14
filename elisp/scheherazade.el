@@ -284,8 +284,9 @@ Rejects prerelease versions (e.g. `0.2.0-rc.1') before the required release."
                       (setq scheherazade-binary local-bin)
                       local-bin))
                   (scheherazade-install-binary)))
-         (stamp (cons (file-truename bin)
-                      (file-attribute-modification-time (file-attributes bin)))))
+         (real-bin (file-truename bin))
+         (stamp (cons real-bin
+                      (file-attribute-modification-time (file-attributes real-bin)))))
     (unless (equal stamp scheherazade--verified-bin-stamp)
       (if (scheherazade--binary-version-ok-p bin)
           (setq scheherazade--verified-bin-stamp stamp)
