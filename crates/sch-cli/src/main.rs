@@ -79,6 +79,9 @@ enum Commands {
         /// Explicit backend spec: `name=program [arg1 arg2...]` (repeatable)
         #[arg(long = "backend")]
         backends: Vec<String>,
+        /// Lossless JSON backend spec: `["name","program","arg1",...]` (repeatable)
+        #[arg(long = "backend-json")]
+        backends_json: Vec<String>,
         /// Method routing rule: `method=backend1,backend2` (repeatable)
         #[arg(long = "route")]
         routes: Vec<String>,
@@ -374,12 +377,33 @@ async fn main() -> Result<()> {
         Commands::LspGateway {
             lang,
             backends,
+            backends_json,
             routes,
             port,
             no_index_on_save,
         } => {
             let mgr = MasonManager::new(config.mason_root.clone());
             let mut specs: Vec<sch_lsp::gateway::BackendSpec> = Vec::new();
+            for raw_json in &backends_json {
+                let arr: Vec<String> = serde_json::from_str(raw_json).map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid --backend-json '{raw_json}': expected JSON string array [name, program, args...]: {e}"
+                    )
+                })?;
+                if arr.len() < 2 {
+                    anyhow::bail!(
+                        "invalid --backend-json '{raw_json}': need at least [name, program]"
+                    );
+                }
+                let program = mgr
+                    .find_existing_binary(&arr[1])
+                    .unwrap_or_else(|| PathBuf::from(&arr[1]));
+                specs.push(sch_lsp::gateway::BackendSpec {
+                    name: arr[0].clone(),
+                    program,
+                    args: arr[2..].to_vec(),
+                });
+            }
             for raw in &backends {
                 let (name, cmd_str) = raw.split_once('=').ok_or_else(|| {
                     anyhow::anyhow!("invalid --backend '{raw}': expected `name=program [args...]`")
@@ -413,7 +437,9 @@ async fn main() -> Result<()> {
                 });
             }
             if specs.is_empty() {
-                anyhow::bail!("lsp-gateway requires --lang <lang> or at least one --backend");
+                anyhow::bail!(
+                    "lsp-gateway requires --lang <lang> or at least one --backend / --backend-json"
+                );
             }
 
             let mut method_routes: std::collections::HashMap<String, Vec<String>> =
@@ -430,14 +456,35 @@ async fn main() -> Result<()> {
                 method_routes.insert(method.trim().to_string(), list);
             }
 
+            // Coalesced single-worker on-save sync (P2-09: never spawns unbounded threads on rapid saves)
             let on_save: Option<sch_lsp::gateway::OnSaveCallback> = if no_index_on_save {
                 None
             } else {
+                let notify = Arc::new(tokio::sync::Notify::new());
+                let notify_worker = Arc::clone(&notify);
                 let cfg_clone = config.clone();
-                Some(Arc::new(move |_saved_path| {
-                    if let Ok(mut store) = Store::open(&cfg_clone.db_path) {
-                        let _ = indexer::sync_index_force(&cfg_clone, &mut store);
+                tokio::spawn(async move {
+                    loop {
+                        notify_worker.notified().await;
+                        let cfg_run = cfg_clone.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut store = Store::open(&cfg_run.db_path)?;
+                            indexer::sync_index_force(&cfg_run, &mut store)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(error = %err, "lsp-gateway on-save index sync failed");
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "lsp-gateway on-save worker join error");
+                            }
+                        }
                     }
+                });
+                Some(Arc::new(move |_saved_path| {
+                    notify.notify_one();
                 }))
             };
 

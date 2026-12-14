@@ -251,15 +251,38 @@ without extracting an archive, updates `scheherazade-binary', and adds
         (delete-file tmp-file)))))
 
 ;;;###autoload
+(defconst scheherazade-required-version "0.2.0"
+  "Minimum `scheherazade' CLI version required by this Elisp package.")
+
+(defvar scheherazade--version-checked nil
+  "Non-nil once `scheherazade-ensure-binary' has verified CLI version.")
+
+(defun scheherazade--binary-version-ok-p (bin)
+  "Return non-nil if BIN reports version >= `scheherazade-required-version'."
+  (let* ((out (ignore-errors
+                (with-temp-buffer
+                  (when (zerop (call-process bin nil t nil "--version"))
+                    (string-trim (buffer-string))))))
+         (ver (and out
+                   (string-match "\\([0-9]+\\.[0-9]+\\.[0-9]+\\)" out)
+                   (match-string 1 out))))
+    (and ver (version<= scheherazade-required-version ver))))
+
 (defun scheherazade-ensure-binary ()
-  "Ensure the `scheherazade' binary exists, downloading the latest release."
+  "Ensure `scheherazade' binary exists and meets `scheherazade-required-version'."
   (interactive)
-  (or (executable-find scheherazade-binary)
-      (let ((local-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
-        (when (file-executable-p local-bin)
-          (setq scheherazade-binary local-bin)
-          local-bin))
-      (scheherazade-install-binary)))
+  (let ((bin (or (executable-find scheherazade-binary)
+                 (let ((local-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
+                   (when (file-executable-p local-bin)
+                     (setq scheherazade-binary local-bin)
+                     local-bin))
+                 (scheherazade-install-binary))))
+    (unless scheherazade--version-checked
+      (setq scheherazade--version-checked t)
+      (unless (scheherazade--binary-version-ok-p bin)
+        (message "Scheherazade: %s is older than %s; run M-x scheherazade-install-binary to upgrade."
+                 bin scheherazade-required-version)))
+    bin))
 
 ;;; ============================================================================
 ;;; 2. Project & CLI-JSON Helpers
@@ -803,14 +826,13 @@ Drop-in replacement for `mason.el' auto-install hooks."
   "Build an Eglot stdio contact command using `scheherazade lsp-gateway'.
 BACKENDS is a list of (NAME PROGRAM ARG...) specs (same shape as `lsp-mux').
 METHOD-ROUTES is an optional alist of (METHOD . (BACKEND-NAMES...)).
+Passes each backend via `--backend-json' to preserve args with spaces.
 Automatically syncs the SQLite code index on `textDocument/didSave'."
   (let* ((bin (scheherazade-ensure-binary))
          (root (or project-root (scheherazade--project-root)))
          (args (list bin "--project" root "lsp-gateway")))
     (dolist (b backends)
-      (let* ((name (car b))
-             (cmd (mapconcat #'identity (cdr b) " ")))
-        (setq args (append args (list "--backend" (format "%s=%s" name cmd))))))
+      (setq args (append args (list "--backend-json" (json-serialize (vconcat b))))))
     (dolist (r method-routes)
       (let ((method (car r))
             (targets (mapconcat #'identity (cdr r) ",")))

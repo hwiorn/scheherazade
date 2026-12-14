@@ -5,9 +5,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::info;
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MASON_REGISTRY_ZIP_URL: &str =
     "https://github.com/mason-org/mason-registry/releases/latest/download/registry.json.zip";
@@ -264,9 +267,10 @@ impl MasonManager {
         }
 
         fs::create_dir_all(self.staging_dir())?;
-        let stage_dir = self
-            .staging_dir()
-            .join(format!("{}-{}", entry.name, std::process::id()));
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir =
+            self.staging_dir()
+                .join(format!("{}-{}-{seq}", entry.name, std::process::id()));
         if stage_dir.exists() {
             let _ = fs::remove_dir_all(&stage_dir);
         }
@@ -348,7 +352,7 @@ impl MasonManager {
         let pkg_dir = self.packages_dir().join(&entry.name);
         let backup_dir =
             self.staging_dir()
-                .join(format!("{}.bak-{}", entry.name, std::process::id()));
+                .join(format!("{}.bak-{}-{seq}", entry.name, std::process::id()));
         if backup_dir.exists() {
             let _ = fs::remove_dir_all(&backup_dir);
         }
@@ -456,44 +460,58 @@ impl MasonManager {
         Ok(())
     }
 
-    /// Returns existing package metadata immediately if already installed with live bins,
-    /// otherwise installs the package from the Mason registry.
+    /// Returns existing package metadata immediately if already installed with valid
+    /// owned executable bins, otherwise installs the package from the Mason registry.
     pub async fn ensure_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
-        validate_package_name(pkg_name)?;
-        if let Some(existing) = self.read_installed_package(pkg_name) {
-            let all_bins_present = existing
-                .bins
-                .keys()
-                .all(|bin| self.bin_dir().join(bin).exists());
-            if all_bins_present && !existing.bins.is_empty() {
-                return Ok(existing);
-            }
+        validate_single_normal_name("package", pkg_name)?;
+        if let Some(existing) = self.verified_installed_package(pkg_name) {
+            return Ok(existing);
         }
         self.install_package(pkg_name).await
     }
 
     /// Refreshes the Mason registry cache and reinstalls `pkg_name` to its latest version.
     pub async fn upgrade_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
-        validate_package_name(pkg_name)?;
+        validate_single_normal_name("package", pkg_name)?;
         self.sync_registry().await?;
         self.install_package(pkg_name).await
     }
 
-    /// Uninstalls `pkg_name`, removes its symlinks in `bin/`, and atomically rebuilds `packages/index`.
-    /// Returns `Ok(true)` if the package existed and was removed, `Ok(false)` if not installed.
+    /// Uninstalls `pkg_name`, removes ONLY bin symlinks owned by `pkg_name`, and atomically
+    /// rebuilds `packages/index`. Rejects invalid names or directories without a matching receipt.
     pub fn uninstall_package(&self, pkg_name: &str) -> Result<bool> {
-        validate_package_name(pkg_name)?;
+        validate_single_normal_name("package", pkg_name)?;
         let _lock = acquire_named_lock("mason", &self.root)?;
         let pkg_dir = self.packages_dir().join(pkg_name);
         if !pkg_dir.exists() {
             return Ok(false);
         }
-        if let Some(info) = self.read_installed_package(pkg_name) {
-            for bin_name in info.bins.keys() {
-                let link_path = self.bin_dir().join(bin_name);
-                if link_path.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&link_path);
-                }
+        let info = self.read_installed_package(pkg_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to uninstall '{pkg_name}': missing or unreadable mason-receipt.json"
+            )
+        })?;
+        if info.name != pkg_name {
+            bail!(
+                "refusing to uninstall '{pkg_name}': receipt name '{}' does not match",
+                info.name
+            );
+        }
+        let canon_pkg = fs::canonicalize(&pkg_dir)?;
+        for bin_name in info.bins.keys() {
+            validate_single_normal_name("binary", bin_name)?;
+            let link_path = self.bin_dir().join(bin_name);
+            let Ok(meta) = link_path.symlink_metadata() else {
+                continue;
+            };
+            // Only remove symlink that actually resolves inside THIS package's directory
+            if meta.file_type().is_symlink() && is_owned_by_pkg(&link_path, &canon_pkg) {
+                fs::remove_file(&link_path).with_context(|| {
+                    format!(
+                        "failed to remove mason bin symlink '{}'",
+                        link_path.display()
+                    )
+                })?;
             }
         }
         fs::remove_dir_all(&pkg_dir)?;
@@ -501,8 +519,37 @@ impl MasonManager {
         Ok(true)
     }
 
+    fn verified_installed_package(&self, pkg_name: &str) -> Option<InstalledPackageInfo> {
+        let info = self.read_installed_package(pkg_name)?;
+        if info.name != pkg_name || info.bins.is_empty() {
+            return None;
+        }
+        let canon_pkg = fs::canonicalize(&info.install_dir).ok()?;
+        for bin_name in info.bins.keys() {
+            if validate_single_normal_name("binary", bin_name).is_err() {
+                return None;
+            }
+            let link_path = self.bin_dir().join(bin_name);
+            if !is_owned_by_pkg(&link_path, &canon_pkg) {
+                return None;
+            }
+            let target_meta = fs::metadata(&link_path).ok()?;
+            if !target_meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if target_meta.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+        }
+        Some(info)
+    }
+
     pub fn read_installed_package(&self, pkg_name: &str) -> Option<InstalledPackageInfo> {
-        if validate_package_name(pkg_name).is_err() {
+        if validate_single_normal_name("package", pkg_name).is_err() {
             return None;
         }
         let install_dir = self.packages_dir().join(pkg_name);
@@ -586,15 +633,32 @@ impl MasonManager {
     }
 }
 
-fn validate_package_name(pkg_name: &str) -> Result<()> {
-    if pkg_name.is_empty()
-        || pkg_name.contains('/')
-        || pkg_name.contains('\\')
-        || pkg_name.contains("..")
-    {
-        anyhow::bail!("invalid mason package name: '{pkg_name}'");
+fn validate_single_normal_name(kind: &str, name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('.') {
+        bail!("invalid mason {kind} name: '{name}'");
     }
-    Ok(())
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("invalid mason {kind} name: '{name}'"),
+    }
+}
+
+fn is_owned_by_pkg(link_path: &Path, canon_pkg: &Path) -> bool {
+    let Ok(target) = fs::read_link(link_path) else {
+        return false;
+    };
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        link_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(target)
+    };
+    fs::canonicalize(&resolved)
+        .map(|c| c.starts_with(canon_pkg))
+        .unwrap_or(false)
 }
 
 fn resolve_bin_target_path(raw: &str) -> String {
@@ -693,6 +757,11 @@ mod tests {
         let bin_target = pkg_dir.join("bin/ruff");
         fs::create_dir_all(bin_target.parent().unwrap()).unwrap();
         fs::write(&bin_target, "#!/bin/sh\necho ruff\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_target, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let mut bins = BTreeMap::new();
         bins.insert("ruff".into(), "cargo:ruff".into());
@@ -705,7 +774,7 @@ mod tests {
         };
         mgr.finalize_dual_metadata(&info).unwrap();
 
-        // ensure_package hits local cache without network
+        // ensure_package hits local cache without network when executable is owned & valid
         let ensured = mgr.ensure_package("ruff").await.unwrap();
         assert_eq!(ensured.name, "ruff");
         assert_eq!(ensured.version, "0.8.0");
@@ -719,8 +788,51 @@ mod tests {
         let el_index = fs::read_to_string(mgr.mason_el_index_path()).unwrap();
         assert!(!el_index.contains("\"ruff\""));
 
-        // Rejects path traversal package names
+        // P1-01: Rejects reserved `.`, `..`, path traversal, and receipt-less directories
+        assert!(mgr.uninstall_package(".").is_err());
+        assert!(mgr.uninstall_package("..").is_err());
         assert!(mgr.uninstall_package("../escape").is_err());
         assert!(mgr.ensure_package("a/b").await.is_err());
+
+        let orphan_dir = mgr.packages_dir().join("orphan");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("keep.txt"), "keep").unwrap();
+        assert!(mgr.uninstall_package("orphan").is_err());
+        assert!(orphan_dir.join("keep.txt").exists());
+
+        // P1-02: Uninstalling pkg_a must NOT delete a bin symlink owned by pkg_b
+        let pkg_b_dir = mgr.packages_dir().join("pkg-b");
+        let bin_b = pkg_b_dir.join("bin/shared-tool");
+        fs::create_dir_all(bin_b.parent().unwrap()).unwrap();
+        fs::write(&bin_b, "#!/bin/sh\necho b\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut bins_b = BTreeMap::new();
+        bins_b.insert("shared-tool".into(), "cargo:shared-tool".into());
+        mgr.finalize_dual_metadata(&InstalledPackageInfo {
+            name: "pkg-b".into(),
+            version: "1.0.0".into(),
+            purl: "pkg:cargo/pkg-b@1.0.0".into(),
+            bins: bins_b,
+            install_dir: pkg_b_dir.clone(),
+        })
+        .unwrap();
+
+        // pkg_a claims the same bin name in its receipt, but bin/shared-tool points to pkg-b
+        let pkg_a_dir = mgr.packages_dir().join("pkg-a");
+        fs::create_dir_all(&pkg_a_dir).unwrap();
+        fs::write(
+            pkg_a_dir.join("mason-receipt.json"),
+            r#"{"name":"pkg-a","primary_source":{"id":"pkg:cargo/pkg-a@1.0.0","version":"1.0.0"},"links":{"bin":{"shared-tool":"bin/shared-tool"}}}"#,
+        )
+        .unwrap();
+        assert!(mgr.uninstall_package("pkg-a").unwrap());
+        assert!(
+            mgr.bin_dir().join("shared-tool").exists(),
+            "uninstalling pkg-a must preserve symlink owned by pkg-b"
+        );
     }
 }
