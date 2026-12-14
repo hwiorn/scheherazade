@@ -12,6 +12,7 @@ detect_target() {
   case "$os:$arch" in
     Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
     Darwin:x86_64)               echo "x86_64-apple-darwin" ;;
+    Linux:aarch64|Linux:arm64)   echo "aarch64-unknown-linux-gnu" ;;
     Linux:x86_64)                echo "x86_64-unknown-linux-gnu" ;;
     *)
       echo "Unsupported platform for prebuilt binary: ${os}/${arch}" >&2

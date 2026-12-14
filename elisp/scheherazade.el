@@ -152,8 +152,13 @@
       "aarch64-apple-darwin")
      ((and (eq system-type 'darwin) (string= arch "x86_64"))
       "x86_64-apple-darwin")
+     ((and (eq system-type 'gnu/linux) (member arch '("aarch64" "arm64")))
+      "aarch64-unknown-linux-gnu")
      ((and (eq system-type 'gnu/linux) (string= arch "x86_64"))
       "x86_64-unknown-linux-gnu")
+     ((and (memq system-type '(windows-nt ms-dos cygwin))
+           (member arch '("aarch64" "arm64")))
+      "aarch64-pc-windows-msvc")
      ((memq system-type '(windows-nt ms-dos cygwin))
       "x86_64-pc-windows-msvc")
      (t
