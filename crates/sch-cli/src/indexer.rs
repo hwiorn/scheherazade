@@ -446,9 +446,11 @@ fn sync_index_with_mode(
         let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
         let mut by_file_and_name: HashMap<(String, String), i64> = HashMap::new();
         let mut by_module_and_name: HashMap<(String, String), Vec<i64>> = HashMap::new();
+        let mut id_to_file: HashMap<i64, String> = HashMap::with_capacity(syms.len());
         for s in &syms {
             by_name.entry(s.name.clone()).or_default().push(s.id);
             by_file_and_name.insert((s.file_path.clone(), s.name.clone()), s.id);
+            id_to_file.insert(s.id, s.file_path.clone());
             if let Some(mod_name) = module_name_for_path(&s.file_path) {
                 by_module_and_name
                     .entry((mod_name, s.name.clone()))
@@ -485,18 +487,23 @@ fn sync_index_with_mode(
                 if let Some(targets) = by_name.get(sym_name)
                     && targets.len() <= 6
                 {
-                    let local_id = by_file_and_name.get(&(h.file_path, sym_name.to_string()));
                     let conf = if targets.len() == 1 { 0.88 } else { 0.65 };
-                    for &dst_id in targets.iter().take(4) {
-                        if dst_id != src_id && Some(&dst_id) != local_id {
-                            resolved.push(EdgeRecord {
-                                src_id,
-                                dst_id,
-                                kind: h.kind,
-                                provenance: EdgeProvenance::Extracted,
-                                confidence: conf,
-                            });
-                        }
+                    for &dst_id in targets
+                        .iter()
+                        .filter(|&&dst_id| {
+                            dst_id != src_id
+                                && id_to_file.get(&dst_id).map(String::as_str)
+                                    != Some(h.file_path.as_str())
+                        })
+                        .take(4)
+                    {
+                        resolved.push(EdgeRecord {
+                            src_id,
+                            dst_id,
+                            kind: h.kind,
+                            provenance: EdgeProvenance::Extracted,
+                            confidence: conf,
+                        });
                     }
                 }
                 continue;
