@@ -340,7 +340,7 @@ pub fn stat_file(path: &Path) -> Result<FileStat> {
     }
 }
 
-/// Acquire a persistent advisory exclusive lock for serializing project-wide operations (sync, mason).
+/// Acquire a persistent advisory exclusive lock for serializing project-wide operations (mason, edit).
 pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<fs::File> {
     let canon = key_path
         .canonicalize()
@@ -354,6 +354,26 @@ pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<fs::File> 
         .open(&lock_path)?;
     lock_file.lock()?;
     Ok(lock_file)
+}
+
+/// Non-blocking advisory lock (`try_lock`): returns `Ok(None)` immediately if another process
+/// holds the lock so concurrent MCP/Emacs queries NEVER block waiting on an active indexer.
+pub fn try_acquire_named_lock(namespace: &str, key_path: &Path) -> Result<Option<fs::File>> {
+    let canon = key_path
+        .canonicalize()
+        .unwrap_or_else(|_| key_path.to_path_buf());
+    let key_hash = compute_rev(canon.to_string_lossy().as_bytes());
+    let lock_path = std::env::temp_dir().join(format!("sch-{namespace}-{key_hash}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(Some(lock_file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> Result<String> {

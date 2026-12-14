@@ -1,7 +1,7 @@
 ;;; scheherazade.el --- Bidirectional Emacs bridge for Scheherazade MCP -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.1.1
+;; Version: 0.1.5
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, lsp, mcp, ediff, magit, xref
 

@@ -146,8 +146,23 @@ async fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            let mut store = Store::open(&config.db_path)?;
-            let freshness = indexer::sync_index(&config, &mut store)?;
+            // If another process is actively indexing and the DB already exists, open READ-ONLY
+            // directly with zero write locks so concurrent queries return in milliseconds.
+            let (store, freshness) = if config.db_path.exists()
+                && sch_core::try_acquire_named_lock("sync", &config.db_path)?.is_none()
+            {
+                (
+                    Store::open_readonly(&config.db_path)?,
+                    sch_core::FreshnessEnvelope {
+                        stale: true,
+                        stale_files: vec!["<indexing_in_progress>".to_string()],
+                    },
+                )
+            } else {
+                let mut s = Store::open(&config.db_path)?;
+                let f = indexer::sync_index(&config, &mut s)?;
+                (s, f)
+            };
             let out = match kind {
                 QueryKind::Status => {
                     json!({ "freshness": freshness, "stats": store.get_stats()?, "savings": store.get_savings()? })

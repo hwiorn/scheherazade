@@ -1,7 +1,128 @@
 use anyhow::Result;
 use sch_core::{EdgeKind, SchError, SymbolRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use tree_sitter::{Language, Node, Parser};
+
+fn is_generic_stdlib_callee(name: &str) -> bool {
+    name.len() <= 2
+        || matches!(
+            name,
+            "new"
+                | "default"
+                | "clone"
+                | "copy"
+                | "to_string"
+                | "to_owned"
+                | "to_vec"
+                | "into"
+                | "from"
+                | "try_into"
+                | "try_from"
+                | "as_str"
+                | "as_ref"
+                | "as_bytes"
+                | "unwrap"
+                | "unwrap_or"
+                | "unwrap_or_else"
+                | "unwrap_or_default"
+                | "expect"
+                | "ok"
+                | "err"
+                | "is_ok"
+                | "is_err"
+                | "is_some"
+                | "is_none"
+                | "push"
+                | "pop"
+                | "len"
+                | "is_empty"
+                | "iter"
+                | "into_iter"
+                | "map"
+                | "filter"
+                | "filter_map"
+                | "flat_map"
+                | "collect"
+                | "for_each"
+                | "any"
+                | "all"
+                | "find"
+                | "get"
+                | "get_mut"
+                | "insert"
+                | "remove"
+                | "contains"
+                | "contains_key"
+                | "entry"
+                | "or_insert"
+                | "or_default"
+                | "format"
+                | "println"
+                | "eprintln"
+                | "print"
+                | "write"
+                | "writeln"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug"
+                | "info"
+                | "warn"
+                | "error"
+                | "log"
+                | "append"
+                | "extend"
+                | "join"
+                | "split"
+                | "trim"
+                | "replace"
+                | "starts_with"
+                | "ends_with"
+                | "slice"
+                | "keys"
+                | "values"
+                | "items"
+                | "str"
+                | "int"
+                | "float"
+                | "bool"
+                | "list"
+                | "dict"
+                | "set"
+                | "tuple"
+                | "range"
+                | "enumerate"
+                | "isinstance"
+                | "getattr"
+                | "setattr"
+                | "hasattr"
+                | "super"
+                | "self"
+                | "this"
+                | "require"
+                | "console"
+                | "parse"
+                | "stringify"
+                | "then"
+                | "catch"
+                | "finally"
+                | "sort"
+                | "reverse"
+                | "min"
+                | "max"
+                | "sum"
+                | "open"
+                | "read"
+                | "close"
+                | "flush"
+                | "lock"
+                | "unlock"
+                | "send"
+                | "recv"
+                | "spawn"
+        )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedEdgeHint {
@@ -68,6 +189,7 @@ pub fn extract_file(
         if let Some(tree) = parser.parse(source, None) {
             let mut symbols = Vec::new();
             let mut edge_hints = Vec::new();
+            let mut seen_edges = HashSet::new();
             walk_node(
                 tree.root_node(),
                 source.as_bytes(),
@@ -78,6 +200,7 @@ pub fn extract_file(
                 None,
                 &mut symbols,
                 &mut edge_hints,
+                &mut seen_edges,
             );
             return Ok(FileExtraction {
                 symbols,
@@ -105,6 +228,7 @@ fn walk_node(
     enclosing_fn: Option<&str>,
     symbols: &mut Vec<SymbolRecord>,
     edge_hints: &mut Vec<ExtractedEdgeHint>,
+    seen_edges: &mut HashSet<(String, String)>,
 ) {
     let kind = node.kind();
     let mut current_enclosing = enclosing_fn.map(|s| s.to_string());
@@ -143,11 +267,13 @@ fn walk_node(
         current_enclosing = Some(name);
     }
 
-    // Extract call edges inside an enclosing symbol
+    // Extract deduplicated, non-stdlib call edges inside an enclosing symbol
     if let Some(ref caller) = current_enclosing
         && matches!(kind, "call_expression" | "call")
         && let Some(callee) = extract_callee_name(node, src)
         && callee != *caller
+        && !is_generic_stdlib_callee(&callee)
+        && seen_edges.insert((caller.clone(), callee.clone()))
     {
         edge_hints.push(ExtractedEdgeHint {
             src_name: caller.clone(),
@@ -168,6 +294,7 @@ fn walk_node(
             current_enclosing.as_deref(),
             symbols,
             edge_hints,
+            seen_edges,
         );
     }
 }

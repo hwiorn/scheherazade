@@ -1,22 +1,94 @@
 use anyhow::{Result, bail};
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use sch_core::{
-    Config, EdgeProvenance, EdgeRecord, FileKind, FreshnessEnvelope, acquire_named_lock,
+    Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileStat, FreshnessEnvelope,
     compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
+    try_acquire_named_lock,
 };
 use sch_graph::GraphEngine;
-use sch_store::Store;
+use sch_store::{CodeFileBatchItem, DocFileBatchItem, Store};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per file cap
+const MAX_CODE_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB per code file
+const MAX_DOC_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per document file
+const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024; // 64 KiB per config file
+const MAX_BINARY_DOC_LINES: usize = 400;
+const MAX_TEXT_DOC_SUMMARY_LINES: usize = 80;
+const BATCH_COMMIT_SIZE: usize = 500;
 
-/// Incrementally synchronize the SQLite index with the working tree using daemonless stat checks.
-/// Prunes deleted/ignored files, extracts before committing atomically, and resolves edges from
-/// persistent `edge_hints` so unchanged callers never lose edges when callees are re-indexed.
+fn is_skipped_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "Gemfile.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "flake.lock"
+            | "composer.lock"
+    ) || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".map")
+}
+
+/// Compact plain-text Markdown/Org lines to headings + first 2 non-empty summary lines per section
+/// so huge docs/ folders stay ultra-fast and compact in SQLite without losing searchability.
+fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
+    let mut out = Vec::new();
+    let mut body_under_heading = 0usize;
+    for l in lines {
+        let trimmed = l.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_heading = (lang == "markdown" && trimmed.starts_with('#'))
+            || (lang == "org" && trimmed.starts_with('*') && trimmed.contains(' '));
+        if is_heading {
+            body_under_heading = 0;
+            out.push(l);
+        } else if body_under_heading < 2 {
+            body_under_heading += 1;
+            out.push(l);
+        }
+        if out.len() >= MAX_TEXT_DOC_SUMMARY_LINES {
+            break;
+        }
+    }
+    out
+}
+
+struct DirtyCandidate {
+    rel_str: String,
+    abs_path: PathBuf,
+    kind: FileKind,
+    lang: String,
+    stat: FileStat,
+    weight: f64,
+}
+
+enum ExtractedItem {
+    Code(CodeFileBatchItem),
+    Doc(DocFileBatchItem),
+    Failed,
+}
+
+/// Incrementally synchronize the SQLite index with the working tree.
+/// - Non-blocking `try_lock`: never blocks concurrent readers.
+/// - `rayon` multi-core parallel AST & document extraction.
+/// - 500-file batched IMMEDIATE SQLite commits.
+/// - Same-file-first, low-ambiguity edge resolution committed in ONE atomic transaction.
 pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
-    // Serialize cross-process sync_index (MCP + Emacs CLI) so graph rebuilds never race
-    let _sync_lock = acquire_named_lock("sync", &config.db_path)?;
+    let Some(_sync_lock) = try_acquire_named_lock("sync", &config.db_path)? else {
+        return Ok(FreshnessEnvelope {
+            stale: true,
+            stale_files: vec!["<indexing_in_progress>".to_string()],
+        });
+    };
 
     let mut existing: HashMap<String, (i64, i64, u64, i64, u64)> = HashMap::new();
     for f in store.list_files()? {
@@ -25,18 +97,34 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
 
     let mut live_paths = HashSet::new();
     let mut walk_had_errors = false;
-    let mut stale_files = Vec::new();
     let force_backfill = store.needs_edge_hints_backfill()?;
     let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
+    let mut dirty = Vec::new();
 
     let walker = WalkBuilder::new(&config.project_root)
-        .hidden(false)
+        .hidden(true)
         .git_ignore(true)
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | ".scheherazade" | "target" | "node_modules" | ".venv"
+                ".git"
+                    | ".scheherazade"
+                    | ".omnia"
+                    | ".worktrees"
+                    | "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "vendor"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | "refs"
+                    | "handoff"
+                    | "tmp"
             )
         })
         .build();
@@ -49,16 +137,27 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let abs_path = entry.path();
+        let fname = entry.file_name().to_string_lossy();
+        if is_skipped_filename(&fname) {
+            continue;
+        }
+        let abs_path = entry.path().to_path_buf();
         let Ok(rel) = abs_path.strip_prefix(&config.project_root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let Ok(st) = stat_file(abs_path) else {
+        let Ok(st) = stat_file(&abs_path) else {
             walk_had_errors = true;
             continue;
         };
-        if st.size > MAX_INDEX_FILE_BYTES {
+
+        let (kind, lang) = detect_language(&abs_path);
+        let max_bytes = match kind {
+            FileKind::Code => MAX_CODE_FILE_BYTES,
+            FileKind::Doc => MAX_DOC_FILE_BYTES,
+            FileKind::Config => MAX_CONFIG_FILE_BYTES,
+        };
+        if st.size > max_bytes {
             continue;
         }
         live_paths.insert(rel_str.clone());
@@ -73,57 +172,112 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
             continue;
         }
 
-        let (kind, lang) = detect_language(abs_path);
-        let Ok(bytes) = std::fs::read(abs_path) else {
-            walk_had_errors = true;
-            continue;
-        };
-        let hash = compute_blake3(&bytes);
-        let rev = compute_rev(&bytes);
-
-        // Extract FIRST, then commit file + symbols/doc_lines atomically so failed parses never advance rev.
-        match kind {
-            FileKind::Code => {
-                if let Ok(src) = String::from_utf8(bytes) {
-                    let weight = config.deprioritize_weight_for(&rel_str, false);
-                    if let Ok(ext) = sch_ast::extract_file(0, &rel_str, &lang, &src, weight) {
-                        let hints: Vec<_> = ext
-                            .edge_hints
-                            .into_iter()
-                            .map(|h| (h.src_name, h.dst_name, h.kind))
-                            .collect();
-                        store.commit_code_file(
-                            &rel_str,
-                            &lang,
-                            &st,
-                            &hash,
-                            &rev,
-                            &ext.symbols,
-                            &hints,
-                        )?;
-                        stale_files.push(rel_str);
-                        code_changed = true;
-                    }
-                }
-            }
-            FileKind::Doc => {
-                if let Ok(lines) = sch_docs::extract_document(abs_path) {
-                    store.commit_doc_file(&rel_str, kind, &lang, &st, &hash, &rev, &lines)?;
-                    stale_files.push(rel_str);
-                }
-            }
-            FileKind::Config => {
-                if let Ok(src) = String::from_utf8(bytes)
-                    && let Ok(lines) = sch_docs::extract_plain(&src)
-                {
-                    store.commit_doc_file(&rel_str, kind, &lang, &st, &hash, &rev, &lines)?;
-                    stale_files.push(rel_str);
-                }
-            }
-        }
+        let weight = config.deprioritize_weight_for(&rel_str, false);
+        dirty.push(DirtyCandidate {
+            rel_str,
+            abs_path,
+            kind,
+            lang,
+            stat: st,
+            weight,
+        });
     }
 
-    // Prune deleted / newly ignored files when walk completed cleanly
+    // Parallel multi-core extraction (zero SQLite lock held during CPU parsing!)
+    let extracted: Vec<ExtractedItem> = dirty
+        .into_par_iter()
+        .map(|cand| {
+            let Ok(bytes) = std::fs::read(&cand.abs_path) else {
+                return ExtractedItem::Failed;
+            };
+            let hash = compute_blake3(&bytes);
+            let rev = compute_rev(&bytes);
+            match cand.kind {
+                FileKind::Code => {
+                    let Ok(src) = String::from_utf8(bytes) else {
+                        return ExtractedItem::Failed;
+                    };
+                    let Ok(ext) =
+                        sch_ast::extract_file(0, &cand.rel_str, &cand.lang, &src, cand.weight)
+                    else {
+                        return ExtractedItem::Failed;
+                    };
+                    let hints: Vec<_> = ext
+                        .edge_hints
+                        .into_iter()
+                        .map(|h| (h.src_name, h.dst_name, h.kind))
+                        .collect();
+                    ExtractedItem::Code(CodeFileBatchItem {
+                        rel_path: cand.rel_str,
+                        lang: cand.lang,
+                        stat: cand.stat,
+                        blake3: hash,
+                        rev,
+                        symbols: ext.symbols,
+                        edge_hints: hints,
+                    })
+                }
+                FileKind::Doc => {
+                    let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
+                        return ExtractedItem::Failed;
+                    };
+                    if matches!(cand.lang.as_str(), "markdown" | "org") {
+                        lines = compact_text_doc_lines(lines, &cand.lang);
+                    } else {
+                        lines.truncate(MAX_BINARY_DOC_LINES);
+                    }
+                    ExtractedItem::Doc(DocFileBatchItem {
+                        rel_path: cand.rel_str,
+                        kind: cand.kind,
+                        lang: cand.lang,
+                        stat: cand.stat,
+                        blake3: hash,
+                        rev,
+                        lines,
+                    })
+                }
+                FileKind::Config => ExtractedItem::Doc(DocFileBatchItem {
+                    rel_path: cand.rel_str,
+                    kind: cand.kind,
+                    lang: cand.lang,
+                    stat: cand.stat,
+                    blake3: hash,
+                    rev,
+                    lines: Vec::new(),
+                }),
+            }
+        })
+        .collect();
+
+    let mut stale_files = Vec::new();
+    let mut code_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
+    let mut doc_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
+
+    for item in extracted {
+        match item {
+            ExtractedItem::Code(c) => {
+                stale_files.push(c.rel_path.clone());
+                code_batch.push(c);
+                code_changed = true;
+            }
+            ExtractedItem::Doc(d) => {
+                stale_files.push(d.rel_path.clone());
+                doc_batch.push(d);
+            }
+            ExtractedItem::Failed => {
+                walk_had_errors = true;
+            }
+        }
+        if code_batch.len() + doc_batch.len() >= BATCH_COMMIT_SIZE {
+            store.commit_file_batch(&code_batch, &doc_batch)?;
+            code_batch.clear();
+            doc_batch.clear();
+        }
+    }
+    if !code_batch.is_empty() || !doc_batch.is_empty() {
+        store.commit_file_batch(&code_batch, &doc_batch)?;
+    }
+
     if !walk_had_errors {
         let pruned = store.prune_missing_files(&live_paths)?;
         if !pruned.is_empty() {
@@ -132,7 +286,6 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         }
     }
 
-    // Re-resolve ALL cross-file extracted edges from persistent edge_hints so unchanged callers keep edges
     if code_changed {
         let syms = store.all_symbols()?;
         let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
@@ -145,11 +298,27 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         let hints = store.all_edge_hints()?;
         let mut resolved = Vec::new();
         for h in hints {
-            let Some(&src_id) = by_file_and_name.get(&(h.file_path, h.src_name)) else {
+            let Some(&src_id) = by_file_and_name.get(&(h.file_path.clone(), h.src_name)) else {
                 continue;
             };
-            if let Some(targets) = by_name.get(&h.dst_name) {
-                let conf = if targets.len() == 1 { 0.95 } else { 0.7 };
+            // 1. Prefer same-file target first (highest precision)
+            if let Some(&local_dst) = by_file_and_name.get(&(h.file_path, h.dst_name.clone())) {
+                if local_dst != src_id {
+                    resolved.push(EdgeRecord {
+                        src_id,
+                        dst_id: local_dst,
+                        kind: h.kind,
+                        provenance: EdgeProvenance::Extracted,
+                        confidence: 0.98,
+                    });
+                }
+                continue;
+            }
+            // 2. Cross-file fallback only for low-ambiguity symbol names (<= 6 definitions)
+            if let Some(targets) = by_name.get(&h.dst_name)
+                && targets.len() <= 6
+            {
+                let conf = if targets.len() == 1 { 0.92 } else { 0.7 };
                 for &dst_id in targets.iter().take(4) {
                     if dst_id != src_id {
                         resolved.push(EdgeRecord {
@@ -163,7 +332,6 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
                 }
             }
         }
-        // Compute communities in-memory and commit edges + communities + graph_dirty=0 in ONE atomic IMMEDIATE transaction
         let eng = GraphEngine::from_parts(syms, resolved.clone());
         let comms = eng.detect_communities();
         store.commit_graph_rebuild(&resolved, &comms)?;

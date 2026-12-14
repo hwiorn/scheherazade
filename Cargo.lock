@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "sch-ast"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "ignore",
@@ -1788,12 +1788,13 @@ dependencies = [
 
 [[package]]
 name = "sch-cli"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
  "ignore",
  "mimalloc",
+ "rayon",
  "regex",
  "sch-ast",
  "sch-core",
@@ -1815,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "sch-core"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1830,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "sch-docs"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "cfb",
@@ -1846,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "sch-emacs"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1866,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "sch-graph"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "sch-core",
@@ -1878,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "sch-lsp"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "sch-core",
@@ -1893,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "sch-mason"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1914,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "sch-render"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "sch-core",
  "serde",
@@ -1923,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "sch-store"
-version = "0.1.1"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "rusqlite",
