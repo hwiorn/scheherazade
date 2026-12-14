@@ -184,6 +184,13 @@ fn sync_index_with_mode(
     let mut live_paths = HashSet::new();
     let mut walk_had_errors = false;
     let was_in_progress = store.get_meta("sync_in_progress")?.as_deref() == Some("1");
+    let pending_retry: HashSet<String> = store
+        .get_meta("pending_retry_paths")?
+        .unwrap_or_default()
+        .lines()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     let expected_policy = current_extraction_policy_version();
     let policy_mismatch =
         store.get_meta("extraction_policy_version")?.as_deref() != Some(expected_policy);
@@ -258,6 +265,7 @@ fn sync_index_with_mode(
         live_paths.insert(rel_str.clone());
 
         if !force_backfill
+            && !pending_retry.contains(&rel_str)
             && let Some(&(_, old_mtime, old_size, old_ctime, old_inode)) = existing.get(&rel_str)
             && old_mtime == st.mtime_ns
             && old_size == st.size
@@ -285,15 +293,15 @@ fn sync_index_with_mode(
 
     let needs_write = !dirty.is_empty() || code_changed;
     if needs_write {
-        // Invalidate TTL and mark sync in progress before the first batch commit
+        // Atomically invalidate TTL and mark sync in progress before the first batch commit
         // so concurrent read-only queries never report stale=false on a partial index.
-        store.set_meta("sync_in_progress", "1")?;
-        store.set_meta("last_sync_ts", "0")?;
+        let mut start_meta = vec![("sync_in_progress", "1"), ("last_sync_ts", "0")];
         if policy_mismatch {
             // Invalidate old extraction policy before committing partial batches so a crash
             // mid-transition cannot leave a mixed-policy index marked as complete.
-            store.set_meta("extraction_policy_version", "")?;
+            start_meta.push(("extraction_policy_version", ""));
         }
+        store.set_meta_batch(&start_meta)?;
     }
 
     // Bounded-memory chunked parallel extraction: at most BATCH_COMMIT_SIZE files in RAM at once
@@ -457,20 +465,25 @@ fn sync_index_with_mode(
         store.commit_graph_rebuild(&resolved, &comms)?;
     }
 
+    // Atomically commit all end-of-sync metadata in ONE SQLite IMMEDIATE transaction
+    // so readers never observe `sync_in_progress=0` before `last_sync_incomplete` is persisted.
+    let now_str = Store::now_unix().to_string();
+    let retry_joined = extraction_failures.join("\n");
+    let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(5);
     if needs_write || was_in_progress {
-        store.set_meta("sync_in_progress", "0")?;
+        end_meta.push(("sync_in_progress", "0"));
     }
     if !walk_had_errors {
-        // Every healthy file has now been indexed under `expected_policy`; stamp policy version
-        // so persistent per-file extraction errors do not repeatedly re-index healthy files and churn symbol IDs.
-        store.set_meta("extraction_policy_version", expected_policy)?;
+        end_meta.push(("extraction_policy_version", expected_policy));
     }
+    end_meta.push(("pending_retry_paths", retry_joined.as_str()));
     if !walk_had_errors && extraction_failures.is_empty() {
-        store.set_meta("last_sync_incomplete", "0")?;
-        store.set_meta("last_sync_ts", &Store::now_unix().to_string())?;
+        end_meta.push(("last_sync_incomplete", "0"));
+        end_meta.push(("last_sync_ts", now_str.as_str()));
     } else {
-        store.set_meta("last_sync_incomplete", "1")?;
+        end_meta.push(("last_sync_incomplete", "1"));
     }
+    store.set_meta_batch(&end_meta)?;
     Ok(FreshnessEnvelope {
         stale: !stale_files.is_empty() || walk_had_errors || !extraction_failures.is_empty(),
         stale_files,

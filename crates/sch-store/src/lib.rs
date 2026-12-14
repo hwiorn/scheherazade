@@ -427,6 +427,28 @@ impl Store {
         })
     }
 
+    pub fn set_meta_batch(&mut self, pairs: &[(&str, &str)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sch_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )?;
+                for (k, v) in pairs {
+                    stmt.execute(params![k, v])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn needs_edge_hints_backfill(&self) -> Result<bool> {
         let code_files: i64 =
             self.conn

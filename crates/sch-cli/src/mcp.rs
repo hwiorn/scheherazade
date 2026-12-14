@@ -262,12 +262,24 @@ impl McpServer {
             "get_symbols_overview" => {
                 let file_path = args["file_path"].as_str().unwrap_or("");
                 let mut store = self.store.lock().await;
-                let freshness = sync_index(&self.config, &mut store)?;
-                let syms = store.get_symbols_in_file(file_path)?;
-                let rev = store
-                    .get_file(file_path)?
-                    .map(|f| f.rev)
-                    .unwrap_or_default();
+                let mut freshness = sync_index(&self.config, &mut store)?;
+                let ((syms, rev), snap_stale) = store.with_read_snapshot(|s| {
+                    let syms = s.get_symbols_in_file(file_path)?;
+                    let rev = s.get_file(file_path)?.map(|f| f.rev).unwrap_or_default();
+                    Ok((syms, rev))
+                })?;
+                if snap_stale {
+                    freshness.stale = true;
+                    if !freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>")
+                    {
+                        freshness
+                            .stale_files
+                            .push("<indexing_in_progress>".to_string());
+                    }
+                }
                 let summary: Vec<Value> = syms
                     .iter()
                     .map(|s| {
@@ -468,8 +480,21 @@ impl McpServer {
                 if action == "locate" {
                     let query = args["query"].as_str().unwrap_or("");
                     let mut store = self.store.lock().await;
-                    let freshness = sync_index(&self.config, &mut store)?;
-                    let syms = store.search_symbols(query, 20)?;
+                    let mut freshness = sync_index(&self.config, &mut store)?;
+                    let (syms, snap_stale) =
+                        store.with_read_snapshot(|s| s.search_symbols(query, 20))?;
+                    if snap_stale {
+                        freshness.stale = true;
+                        if !freshness
+                            .stale_files
+                            .iter()
+                            .any(|s| s == "<indexing_in_progress>")
+                        {
+                            freshness
+                                .stale_files
+                                .push("<indexing_in_progress>".to_string());
+                        }
+                    }
                     let mut cache = self.locate_cache.lock().await;
                     let mut hits = Vec::new();
                     for (i, s) in syms.into_iter().enumerate() {
@@ -515,8 +540,21 @@ impl McpServer {
                 let query = args["query"].as_str().unwrap_or("");
                 let limit = args["limit"].as_u64().unwrap_or(20) as usize;
                 let mut store = self.store.lock().await;
-                let freshness = sync_index(&self.config, &mut store)?;
-                let hits = store.search_doc_lines(query, limit)?;
+                let mut freshness = sync_index(&self.config, &mut store)?;
+                let (hits, snap_stale) =
+                    store.with_read_snapshot(|s| s.search_doc_lines(query, limit))?;
+                if snap_stale {
+                    freshness.stale = true;
+                    if !freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>")
+                    {
+                        freshness
+                            .stale_files
+                            .push("<indexing_in_progress>".to_string());
+                    }
+                }
                 Ok(json!({ "freshness": freshness, "hits": hits }))
             }
             "read_ranges" => {
@@ -844,9 +882,21 @@ impl McpServer {
             }
             "index_status" => {
                 let mut store = self.store.lock().await;
-                let freshness = sync_index(&self.config, &mut store)?;
-                let stats = store.get_stats()?;
-                let savings = store.get_savings()?;
+                let mut freshness = sync_index(&self.config, &mut store)?;
+                let ((stats, savings), snap_stale) =
+                    store.with_read_snapshot(|s| Ok((s.get_stats()?, s.get_savings()?)))?;
+                if snap_stale {
+                    freshness.stale = true;
+                    if !freshness
+                        .stale_files
+                        .iter()
+                        .any(|s| s == "<indexing_in_progress>")
+                    {
+                        freshness
+                            .stale_files
+                            .push("<indexing_in_progress>".to_string());
+                    }
+                }
                 Ok(json!({ "freshness": freshness, "stats": stats, "savings": savings }))
             }
             "read_file" if self.config.enable_basic_tools => {
