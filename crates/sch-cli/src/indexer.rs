@@ -288,6 +288,7 @@ fn sync_index_with_mode(
 
     let mut stale_files = Vec::new();
     let mut extraction_failures: Vec<String> = Vec::new();
+    let mut remaining_retry: HashSet<String> = pending_retry.clone();
     let mut code_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
     let mut doc_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
 
@@ -394,6 +395,7 @@ fn sync_index_with_mode(
                     doc_batch.push(d);
                 }
                 ExtractedItem::Failed(rel_path) => {
+                    remaining_retry.insert(rel_path.clone());
                     extraction_failures.push(rel_path.clone());
                     stale_files.push(format!("extract_failed:{rel_path}"));
                 }
@@ -401,6 +403,12 @@ fn sync_index_with_mode(
         }
         if !code_batch.is_empty() || !doc_batch.is_empty() {
             store.commit_file_batch(&code_batch, &doc_batch)?;
+            for c in &code_batch {
+                remaining_retry.remove(&c.rel_path);
+            }
+            for d in &doc_batch {
+                remaining_retry.remove(&d.rel_path);
+            }
             code_batch.clear();
             doc_batch.clear();
         }
@@ -408,6 +416,7 @@ fn sync_index_with_mode(
 
     if !walk_had_errors {
         let pruned = store.prune_missing_files(&live_paths)?;
+        remaining_retry.retain(|p| live_paths.contains(p));
         if !pruned.is_empty() {
             code_changed = true;
             stale_files.extend(pruned);
@@ -468,7 +477,10 @@ fn sync_index_with_mode(
     // Atomically commit all end-of-sync metadata in ONE SQLite IMMEDIATE transaction
     // so readers never observe `sync_in_progress=0` before `last_sync_incomplete` is persisted.
     let now_str = Store::now_unix().to_string();
-    let retry_joined = extraction_failures.join("\n");
+    let mut retry_list: Vec<String> = remaining_retry.into_iter().collect();
+    retry_list.sort();
+    let retry_joined = retry_list.join("\n");
+    let all_clean = !walk_had_errors && extraction_failures.is_empty() && retry_list.is_empty();
     let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(5);
     if needs_write || was_in_progress {
         end_meta.push(("sync_in_progress", "0"));
@@ -477,7 +489,7 @@ fn sync_index_with_mode(
         end_meta.push(("extraction_policy_version", expected_policy));
     }
     end_meta.push(("pending_retry_paths", retry_joined.as_str()));
-    if !walk_had_errors && extraction_failures.is_empty() {
+    if all_clean {
         end_meta.push(("last_sync_incomplete", "0"));
         end_meta.push(("last_sync_ts", now_str.as_str()));
     } else {
@@ -485,7 +497,7 @@ fn sync_index_with_mode(
     }
     store.set_meta_batch(&end_meta)?;
     Ok(FreshnessEnvelope {
-        stale: !stale_files.is_empty() || walk_had_errors || !extraction_failures.is_empty(),
+        stale: !stale_files.is_empty() || !all_clean,
         stale_files,
     })
 }
