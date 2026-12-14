@@ -430,16 +430,12 @@ async fn handle_index(State(st): State<HttpState>) -> Html<String> {
 
 async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
     match Store::open_readonly(&st.db_path) {
-        Ok(store) => match (store.get_stats(), store.get_savings()) {
-            (Ok(index), Ok(savings)) => {
-                let stale = store.get_meta("graph_dirty").ok().flatten().as_deref() == Some("1")
-                    || store.get_meta("sync_in_progress").ok().flatten().as_deref() == Some("1");
+        Ok(store) => match store.with_read_snapshot(|s| Ok((s.get_stats()?, s.get_savings()?))) {
+            Ok(((index, savings), stale)) => {
                 let emacs = st.bridge.get_context().await;
                 Json(json!({ "index": index, "savings": savings, "emacs": emacs, "stale": stale }))
             }
-            (Err(err), _) | (_, Err(err)) => {
-                Json(json!({ "error": format!("stats query failed: {err}") }))
-            }
+            Err(err) => Json(json!({ "error": format!("stats query failed: {err}") })),
         },
         Err(err) => Json(json!({ "error": format!("store unavailable: {err}") })),
     }

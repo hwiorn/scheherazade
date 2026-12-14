@@ -351,7 +351,7 @@ impl McpServer {
                     } else {
                         let abs = self.config.project_root.join(&s.file_path);
                         let raw = std::fs::read_to_string(&abs).unwrap_or_default();
-                        if !rev.is_empty() && sch_core::compute_rev(raw.as_bytes()) != rev {
+                        if rev.is_empty() || sch_core::compute_rev(raw.as_bytes()) != rev {
                             freshness.stale = true;
                             if !freshness.stale_files.iter().any(|p| p == &s.file_path) {
                                 freshness.stale_files.push(s.file_path.clone());
