@@ -138,7 +138,7 @@ impl MasonManager {
     /// Download and SHA-256 verify `mason-org/mason-registry` `registry.json.zip`.
     pub async fn sync_registry(&self) -> Result<Vec<MasonRegistryEntry>> {
         let client = reqwest::Client::builder()
-            .user_agent("scheherazade-mason/0.1")
+            .user_agent(concat!("scheherazade-mason/", env!("CARGO_PKG_VERSION")))
             .build()?;
 
         let zip_bytes = client

@@ -17,7 +17,7 @@
 
 <br />
 
-**Scheherazade (세헤라자데)** is a single-binary, zero-ML Rust MCP server and CLI inspired by **Serena** and engineered by distilling the best token-efficiency, knowledge-graph, and safe-editing patterns from modern code-indexing MCP engines.
+**Scheherazade** *(pronounced **shuh-HEHR-uh-zahd** · `/ʃəˌhɛrəˈzɑːd/` · 세헤라자데)* is a single-binary, zero-ML Rust MCP server and CLI inspired by **Serena** and engineered by distilling the best token-efficiency, knowledge-graph, and safe-editing patterns from modern code-indexing MCP engines.
 
 It pairs a **SQLite WAL + `tree-sitter` AST + multi-format document index** with **on-demand `mason-lsp` auto-provisioning** (shared seamlessly between Neovim and Emacs) and a **bidirectional Emacs IPC bridge** (`ediff` approval workflows, Org/SVG views, and a pure-Rust embedded interactive HTML/JS dashboard).
 
@@ -153,8 +153,8 @@ make ci
 
 To cut a release:
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 ---
