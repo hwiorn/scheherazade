@@ -26,9 +26,9 @@ pub fn is_doc_full_mode() -> bool {
 
 fn current_extraction_policy_version() -> &'static str {
     if is_doc_full_mode() {
-        "3:full"
+        "4:full"
     } else {
-        "3:compact"
+        "4:compact"
     }
 }
 
@@ -184,13 +184,18 @@ fn sync_index_with_mode(
     let mut live_paths = HashSet::new();
     let mut walk_had_errors = false;
     let was_in_progress = store.get_meta("sync_in_progress")?.as_deref() == Some("1");
-    let pending_retry: HashSet<String> = store
-        .get_meta("pending_retry_paths")?
-        .unwrap_or_default()
-        .lines()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    let pending_retry: HashSet<String> = match store.get_meta("pending_retry_paths")? {
+        Some(raw) if !raw.is_empty() => serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_else(|_| {
+                raw.lines()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .into_iter()
+            .collect(),
+        _ => HashSet::new(),
+    };
     let expected_policy = current_extraction_policy_version();
     let policy_mismatch =
         store.get_meta("extraction_policy_version")?.as_deref() != Some(expected_policy);
@@ -479,7 +484,11 @@ fn sync_index_with_mode(
     let now_str = Store::now_unix().to_string();
     let mut retry_list: Vec<String> = remaining_retry.into_iter().collect();
     retry_list.sort();
-    let retry_joined = retry_list.join("\n");
+    let retry_joined = if retry_list.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&retry_list)?
+    };
     let all_clean = !walk_had_errors && extraction_failures.is_empty() && retry_list.is_empty();
     let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(5);
     if needs_write || was_in_progress {
