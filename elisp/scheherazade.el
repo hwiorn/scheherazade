@@ -115,11 +115,11 @@
 (defvar scheherazade--last-context-hash nil
   "Hash of last pushed context payload to skip redundant IPC traffic.")
 
-(defvar scheherazade--active-review-id nil
-  "Current ediff review ID awaiting user approval/rejection.")
+(defvar scheherazade--ediff-reviews (make-hash-table :test 'equal)
+  "Map of review-id -> plist (:file ORIG :proposed-file PROP :buffer BUF).")
 
-(defvar scheherazade--active-proposed-buffer nil
-  "Buffer containing the proposed content for active ediff review.")
+(defvar-local scheherazade--buffer-review-id nil
+  "Buffer-local Scheherazade review ID attached to a proposed ediff buffer.")
 
 (defvar scheherazade--dashboard-process nil
   "Running `scheherazade dashboard' process.")
@@ -183,24 +183,27 @@
     tag))
 
 (defun scheherazade--verify-sha256 (archive-file sums-url archive-name)
-  "Verify ARCHIVE-FILE SHA-256 against SUMS-URL for ARCHIVE-NAME when available."
-  (condition-case nil
-      (let* ((sums (scheherazade--http-get-string sums-url))
-             (expected
-              (cl-loop for line in (split-string sums "\n" t)
-                       for parts = (split-string line)
-                       when (and (>= (length parts) 2)
-                                 (string= (cadr parts) archive-name))
-                       return (car parts))))
-        (when expected
-          (let ((actual (with-temp-buffer
-                          (set-buffer-multibyte nil)
-                          (insert-file-contents-literally archive-file)
-                          (secure-hash 'sha256 (current-buffer)))))
-            (unless (string= (downcase expected) (downcase actual))
-              (error "Scheherazade: SHA-256 mismatch for %s (expected %s, got %s)"
-                     archive-name expected actual)))))
-    (error nil)))
+  "Verify ARCHIVE-FILE SHA-256 against SUMS-URL for ARCHIVE-NAME.
+Network fetch failure for optional checksums is ignored, but an actual
+SHA-256 mismatch ALWAYS signals an uncaught error and aborts install."
+  (let* ((sums (condition-case nil
+                   (scheherazade--http-get-string sums-url)
+                 (error nil)))
+         (expected
+          (when sums
+            (cl-loop for line in (split-string sums "\n" t)
+                     for parts = (split-string line)
+                     when (and (>= (length parts) 2)
+                               (string= (cadr parts) archive-name))
+                     return (car parts)))))
+    (when expected
+      (let ((actual (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (insert-file-contents-literally archive-file)
+                      (secure-hash 'sha256 (current-buffer)))))
+        (unless (string= (downcase expected) (downcase actual))
+          (error "Scheherazade: SHA-256 mismatch for %s (expected %s, got %s)"
+                 archive-name expected actual))))))
 
 ;;;###autoload
 (defun scheherazade-install-binary (&optional version)
@@ -390,44 +393,68 @@ When FORCE is nil, skips redundant identical payloads."
            (when-let* ((url (plist-get params :url)))
              (scheherazade--open-url url)))
           ("emacs/ediff"
-           (let ((review-id (plist-get params :review_id))
-                 (orig (plist-get params :file_path))
-                 (prop (plist-get params :proposed_file_path)))
-             (setq scheherazade--active-review-id review-id)
-             (setq scheherazade--active-proposed-buffer (find-file-noselect prop))
+           (let* ((review-id (plist-get params :review_id))
+                  (orig (plist-get params :file_path))
+                  (prop (plist-get params :proposed_file_path))
+                  (prop-buf (find-file-noselect prop)))
+             (with-current-buffer prop-buf
+               (setq-local scheherazade--buffer-review-id review-id))
+             (puthash review-id
+                      (list :file orig :proposed-file prop :buffer prop-buf)
+                      scheherazade--ediff-reviews)
              (ediff-files orig prop)
              (message "Scheherazade ediff [%s]: M-x scheherazade-ediff-approve / reject"
                       review-id)))))
     (error (message "Scheherazade RPC parse error: %s" err))))
 
-;;;###autoload
-(defun scheherazade-ediff-approve ()
-  "Approve the active Scheherazade ediff review and send final buffer content."
-  (interactive)
-  (when scheherazade--active-review-id
-    (let ((final (when (buffer-live-p scheherazade--active-proposed-buffer)
-                   (with-current-buffer scheherazade--active-proposed-buffer
-                     (buffer-substring-no-properties (point-min) (point-max))))))
-      (scheherazade--send-rpc
-       "ediff/decision"
-       `(:review_id ,scheherazade--active-review-id
-         :status "approved"
-         :final_content ,(or final :null)))
-      (setq scheherazade--active-review-id nil)
-      (message "Scheherazade: ediff review approved."))))
+(defun scheherazade--resolve-review-id ()
+  "Resolve the target ediff review ID from buffer-local state or prompt."
+  (or scheherazade--buffer-review-id
+      (let ((keys (hash-table-keys scheherazade--ediff-reviews)))
+        (cond
+         ((null keys) (user-error "No pending Scheherazade ediff review"))
+         ((= (length keys) 1) (car keys))
+         (t (completing-read "Select Scheherazade ediff review: " keys nil t))))))
+
+(defun scheherazade--cleanup-review (review-id)
+  "Remove REVIEW-ID from active table and delete its temporary proposed file."
+  (when-let* ((entry (gethash review-id scheherazade--ediff-reviews)))
+    (remhash review-id scheherazade--ediff-reviews)
+    (let ((prop-file (plist-get entry :proposed-file)))
+      (when (and (stringp prop-file) (file-exists-p prop-file))
+        (ignore-errors (delete-file prop-file))))))
 
 ;;;###autoload
-(defun scheherazade-ediff-reject ()
-  "Reject the active Scheherazade ediff review."
+(defun scheherazade-ediff-approve (&optional review-id)
+  "Approve Scheherazade ediff REVIEW-ID and send final buffer content."
   (interactive)
-  (when scheherazade--active-review-id
+  (unless (scheherazade--connected-p)
+    (user-error "Scheherazade IPC is not connected"))
+  (let* ((rid (or review-id (scheherazade--resolve-review-id)))
+         (entry (gethash rid scheherazade--ediff-reviews))
+         (buf (plist-get entry :buffer)))
+    (unless (and entry (buffer-live-p buf))
+      (user-error "Proposed buffer for review %s is no longer live; refusing empty approval" rid))
+    (let ((final (with-current-buffer buf
+                   (buffer-substring-no-properties (point-min) (point-max)))))
+      (scheherazade--send-rpc
+       "ediff/decision"
+       `(:review_id ,rid :status "approved" :final_content ,final))
+      (scheherazade--cleanup-review rid)
+      (message "Scheherazade: ediff review %s approved." rid))))
+
+;;;###autoload
+(defun scheherazade-ediff-reject (&optional review-id)
+  "Reject Scheherazade ediff REVIEW-ID."
+  (interactive)
+  (unless (scheherazade--connected-p)
+    (user-error "Scheherazade IPC is not connected"))
+  (let ((rid (or review-id (scheherazade--resolve-review-id))))
     (scheherazade--send-rpc
      "ediff/decision"
-     `(:review_id ,scheherazade--active-review-id
-       :status "rejected"
-       :final_content :null))
-    (setq scheherazade--active-review-id nil)
-    (message "Scheherazade: ediff review rejected.")))
+     `(:review_id ,rid :status "rejected" :final_content :null))
+    (scheherazade--cleanup-review rid)
+    (message "Scheherazade: ediff review %s rejected." rid)))
 
 ;;;###autoload
 (defun scheherazade-connect (socket-path)
@@ -444,7 +471,10 @@ When FORCE is nil, skips redundant identical payloads."
          :family 'local
          :service socket-path
          :coding 'utf-8
-         :sentinel (lambda (_proc _event) (force-mode-line-update t))
+         :sentinel (lambda (proc _event)
+                     (unless (process-live-p proc)
+                       (setq scheherazade--current-socket nil))
+                     (force-mode-line-update t))
          :filter (lambda (_proc chunk)
                    (setq scheherazade--ipc-buffer
                          (concat scheherazade--ipc-buffer chunk))
@@ -471,7 +501,8 @@ When FORCE is nil, skips redundant identical payloads."
              (sock (plist-get res :socket_path)))
         (when (and (stringp sock)
                    (file-exists-p sock)
-                   (not (equal sock scheherazade--current-socket)))
+                   (not (and (scheherazade--connected-p)
+                             (equal sock scheherazade--current-socket))))
           (scheherazade-connect sock)))
     (error nil)))
 
@@ -488,9 +519,9 @@ When FORCE is nil, skips redundant identical payloads."
   (thing-at-point 'symbol t))
 
 (cl-defmethod xref-backend-definitions ((_backend (eql scheherazade)) identifier)
-  "Lookup IDENTIFIER definitions from Scheherazade SQLite AST index."
+  "Lookup exact IDENTIFIER definitions from Scheherazade SQLite AST index."
   (let* ((root (scheherazade--project-root))
-         (res (scheherazade--cli-json "query" "symbol" identifier))
+         (res (scheherazade--cli-json "query" "symbol" "--exact" identifier))
          (syms (plist-get res :symbols)))
     (mapcar (lambda (s)
               (xref-make
@@ -792,6 +823,9 @@ When FORCE is nil, skips redundant identical payloads."
         (scheherazade-auto-connect-project))
     (when (timerp scheherazade--idle-timer)
       (cancel-timer scheherazade--idle-timer))
+    (when (scheherazade--connected-p)
+      (delete-process scheherazade--process))
+    (setq scheherazade--current-socket nil)
     (remove-hook 'window-buffer-change-functions
                  #'scheherazade--on-window-buffer-change)
     (remove-hook 'prog-mode-hook #'scheherazade-enable-xref)))

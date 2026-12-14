@@ -340,20 +340,28 @@ pub fn stat_file(path: &Path) -> Result<FileStat> {
     }
 }
 
-pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> Result<String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let lock_key = compute_rev(canon.to_string_lossy().as_bytes());
-    let lock_path = std::env::temp_dir().join(format!("sch-edit-{lock_key}.lock"));
+/// Acquire a persistent advisory exclusive lock for serializing project-wide operations (sync, mason).
+pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<fs::File> {
+    let canon = key_path
+        .canonicalize()
+        .unwrap_or_else(|_| key_path.to_path_buf());
+    let key_hash = compute_rev(canon.to_string_lossy().as_bytes());
+    let lock_path = std::env::temp_dir().join(format!("sch-{namespace}-{key_hash}.lock"));
     let lock_file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)?;
-    // Advisory exclusive lock on a persistent temp-dir inode (never unlinked to avoid split-brain locks)
     lock_file.lock()?;
+    Ok(lock_file)
+}
+
+pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> Result<String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let lock_file = acquire_named_lock("edit", path)?;
 
     let result = (|| {
+        let orig_perms = fs::metadata(path)?.permissions();
         let current = fs::read(path)?;
         let actual_rev = compute_rev(&current);
         if actual_rev != expected_rev {
@@ -369,8 +377,15 @@ pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> 
             path.file_name().and_then(|n| n.to_str()).unwrap_or("edit")
         );
         let tmp_path = parent.join(tmp_name);
-        fs::write(&tmp_path, new_content.as_bytes())?;
-        fs::rename(&tmp_path, path)?;
+        if let Err(e) = fs::write(&tmp_path, new_content.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        let _ = fs::set_permissions(&tmp_path, orig_perms);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(compute_rev(new_content.as_bytes()))
     })();
 

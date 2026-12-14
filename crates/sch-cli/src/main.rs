@@ -78,6 +78,8 @@ enum QueryKind {
     Status,
     Symbol {
         query: String,
+        #[arg(long)]
+        exact: bool,
     },
     Docs {
         query: String,
@@ -150,8 +152,13 @@ async fn main() -> Result<()> {
                 QueryKind::Status => {
                     json!({ "freshness": freshness, "stats": store.get_stats()?, "savings": store.get_savings()? })
                 }
-                QueryKind::Symbol { query } => {
-                    json!({ "freshness": freshness, "symbols": store.search_symbols(&query, 20)? })
+                QueryKind::Symbol { query, exact } => {
+                    let symbols = if exact {
+                        store.get_symbols_by_exact_name(&query, 20)?
+                    } else {
+                        store.search_symbols(&query, 20)?
+                    };
+                    json!({ "freshness": freshness, "symbols": symbols })
                 }
                 QueryKind::Docs { query } => {
                     json!({ "freshness": freshness, "hits": store.search_doc_lines(&query, 20)? })
@@ -166,7 +173,13 @@ async fn main() -> Result<()> {
                 }
                 QueryKind::Impact { target, depth } => {
                     let eng = GraphEngine::from_store(&store)?;
-                    let syms = store.search_symbols(&target, 20)?;
+                    // Prefer exact file-path lookup when target is a file so large files aren't truncated to 20 partial hits
+                    let file_syms = store.get_symbols_in_file(&target)?;
+                    let syms = if !file_syms.is_empty() {
+                        file_syms
+                    } else {
+                        store.search_symbols(&target, 20)?
+                    };
                     let reports: Vec<_> = syms
                         .iter()
                         .filter_map(|s| eng.analyze_impact(s.id, depth))

@@ -60,7 +60,7 @@ struct ActiveLsp {
     stdout: BufReader<ChildStdout>,
     next_id: i64,
     last_used: Instant,
-    opened_docs: HashMap<String, i32>,
+    opened_docs: HashMap<String, (i32, String)>, // uri -> (version, blake3)
 }
 
 impl ActiveLsp {
@@ -68,6 +68,7 @@ impl ActiveLsp {
         let args = lsp_stdio_args(&binary);
         let mut child = Command::new(&binary)
             .args(args)
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -192,9 +193,15 @@ impl ActiveLsp {
 
     async fn ensure_doc_open(&mut self, lang: &str, abs_file: &Path) -> Result<String> {
         let uri = path_to_file_uri(abs_file);
-        let text = std::fs::read_to_string(abs_file).unwrap_or_default();
-        if let Some(ver) = self.opened_docs.get_mut(&uri) {
+        let text = std::fs::read_to_string(abs_file)
+            .with_context(|| format!("failed to read {} for LSP sync", abs_file.display()))?;
+        let hash = sch_core::compute_blake3(text.as_bytes());
+        if let Some((ver, old_hash)) = self.opened_docs.get_mut(&uri) {
+            if *old_hash == hash {
+                return Ok(uri);
+            }
             *ver += 1;
+            *old_hash = hash;
             let version = *ver;
             self.notify(
                 "textDocument/didChange",
@@ -205,7 +212,7 @@ impl ActiveLsp {
             )
             .await?;
         } else {
-            self.opened_docs.insert(uri.clone(), 1);
+            self.opened_docs.insert(uri.clone(), (1, hash));
             self.notify(
                 "textDocument/didOpen",
                 json!({
@@ -316,17 +323,31 @@ impl LspPool {
         count
     }
 
-    async fn get_or_spawn(&self, lang: &str) -> Result<Arc<Mutex<ActiveLsp>>> {
+    async fn evict_lang(&self, lang: &str) {
+        let removed = self.servers.lock().await.remove(lang);
+        if let Some(handle) = removed
+            && let Ok(srv) = Arc::try_unwrap(handle)
         {
-            let guard = self.servers.lock().await;
-            if let Some(existing) = guard.get(lang) {
-                return Ok(Arc::clone(existing));
+            srv.into_inner().shutdown().await;
+        }
+    }
+
+    async fn get_or_spawn(&self, lang: &str) -> Result<Arc<Mutex<ActiveLsp>>> {
+        let existing = self.servers.lock().await.get(lang).cloned();
+        if let Some(handle) = existing {
+            if handle.lock().await.is_alive() {
+                return Ok(handle);
             }
+            self.evict_lang(lang).await;
         }
         let binary = self.mason.resolve_or_install_for_lang(lang).await?;
         let srv = ActiveLsp::spawn(binary, &self.workspace_root).await?;
         let handle = Arc::new(Mutex::new(srv));
         let mut guard = self.servers.lock().await;
+        // Double-check after spawn so concurrent callers share one instance (single-flight)
+        if let Some(already) = guard.get(lang) {
+            return Ok(Arc::clone(already));
+        }
         guard.insert(lang.to_string(), Arc::clone(&handle));
         Ok(handle)
     }
@@ -339,17 +360,23 @@ impl LspPool {
         character: u32,
     ) -> Result<Value> {
         let handle = self.get_or_spawn(lang).await?;
-        let mut srv = handle.lock().await;
-        let uri = srv.ensure_doc_open(lang, abs_file).await?;
-        srv.request(
-            "textDocument/references",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line_zero_based, "character": character },
-                "context": { "includeDeclaration": true }
-            }),
-        )
-        .await
+        let res = {
+            let mut srv = handle.lock().await;
+            let uri = srv.ensure_doc_open(lang, abs_file).await?;
+            srv.request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line_zero_based, "character": character },
+                    "context": { "includeDeclaration": true }
+                }),
+            )
+            .await
+        };
+        if res.is_err() {
+            self.evict_lang(lang).await;
+        }
+        res
     }
 
     pub async fn rename(
@@ -361,17 +388,23 @@ impl LspPool {
         new_name: &str,
     ) -> Result<Value> {
         let handle = self.get_or_spawn(lang).await?;
-        let mut srv = handle.lock().await;
-        let uri = srv.ensure_doc_open(lang, abs_file).await?;
-        srv.request(
-            "textDocument/rename",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line_zero_based, "character": character },
-                "newName": new_name
-            }),
-        )
-        .await
+        let res = {
+            let mut srv = handle.lock().await;
+            let uri = srv.ensure_doc_open(lang, abs_file).await?;
+            srv.request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line_zero_based, "character": character },
+                    "newName": new_name
+                }),
+            )
+            .await
+        };
+        if res.is_err() {
+            self.evict_lang(lang).await;
+        }
+        res
     }
 }
 

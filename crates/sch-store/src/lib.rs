@@ -75,18 +75,18 @@ fn retry_busy<T, F>(mut op: F) -> Result<T>
 where
     F: FnMut() -> std::result::Result<T, rusqlite::Error>,
 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut delay_ms = 15u64;
-    for attempt in 0..8 {
+    loop {
         match op() {
             Ok(v) => return Ok(v),
-            Err(e) if is_busy_error(&e) && attempt < 7 => {
+            Err(e) if is_busy_error(&e) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                delay_ms = (delay_ms * 2).min(400);
+                delay_ms = (delay_ms * 2).min(250);
             }
             Err(e) => return Err(e.into()),
         }
     }
-    unreachable!()
 }
 
 impl Store {
@@ -124,14 +124,14 @@ impl Store {
     }
 
     fn configure_pragmas(&self) -> Result<()> {
-        // Incremental auto_vacuum + 64 MiB WAL size cap + 10s busy_timeout to eliminate lock contention & unbounded growth.
+        // Incremental auto_vacuum + 64 MiB WAL size cap + 1s busy_timeout (bounded by 5s retry_busy deadline).
         retry_busy(|| {
             self.conn.execute_batch(
                 "PRAGMA auto_vacuum = INCREMENTAL;
                  PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA foreign_keys = ON;
-                 PRAGMA busy_timeout = 10000;
+                 PRAGMA busy_timeout = 1000;
                  PRAGMA wal_autocheckpoint = 1000;
                  PRAGMA journal_size_limit = 67108864;
                  PRAGMA temp_store = MEMORY;",
@@ -182,17 +182,18 @@ impl Store {
             Ok((ps, pr, pt))
         })?;
 
-        let wal_checkpointed = if full_vacuum {
+        let (vacuumed, wal_checkpointed) = if full_vacuum {
             retry_busy(|| {
                 self.conn.execute_batch("VACUUM;")?;
                 let busy: i64 =
                     self.conn
                         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
                 self.conn.execute_batch("PRAGMA optimize;")?;
-                Ok(busy == 0)
+                Ok((true, busy == 0))
             })?
         } else {
-            self.wal_heal()?
+            let ckpt = self.wal_heal()?;
+            (true, ckpt)
         };
 
         Ok(MaintenanceReport {
@@ -200,7 +201,7 @@ impl Store {
             pruned_reviews,
             pruned_telemetry,
             wal_checkpointed,
-            vacuumed: wal_checkpointed,
+            vacuumed,
         })
     }
 
@@ -586,6 +587,67 @@ impl Store {
                 kind: EdgeKind::from_str_lossy(&r.get::<_, String>(3)?),
             })
         })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Atomically replace extracted edges, communities, and clear `graph_dirty` in a single IMMEDIATE transaction.
+    pub fn commit_graph_rebuild(
+        &mut self,
+        edges: &[EdgeRecord],
+        communities: &[(i64, i64, f64)],
+    ) -> Result<()> {
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM edges WHERE provenance = 'EXTRACTED'", [])?;
+            for e in edges {
+                tx.execute(
+                    "INSERT OR REPLACE INTO edges (src_id, dst_id, kind, provenance, confidence)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        e.src_id,
+                        e.dst_id,
+                        e.kind.as_str(),
+                        e.provenance.as_str(),
+                        e.confidence,
+                    ],
+                )?;
+            }
+            tx.execute("DELETE FROM communities", [])?;
+            for &(symbol_id, community_id, centrality) in communities {
+                tx.execute(
+                    "INSERT INTO communities (symbol_id, community_id, centrality_score) VALUES (?1, ?2, ?3)",
+                    params![symbol_id, community_id, centrality],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO sch_meta (key, value) VALUES ('edge_hints_migrated', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '0')
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn get_symbols_by_exact_name(&self, name: &str, limit: usize) -> Result<Vec<SymbolRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                    s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                    s.is_test, s.deprioritize_weight
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 OR s.fqname = ?1
+             ORDER BY s.deprioritize_weight DESC, f.path ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![name, limit as i64], Self::map_symbol)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 

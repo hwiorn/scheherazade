@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail};
+use sch_core::acquire_named_lock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
+use std::process::Stdio;
 use tracing::info;
 
 pub const MASON_REGISTRY_ZIP_URL: &str =
@@ -67,6 +69,10 @@ impl MasonManager {
         self.root.join("packages")
     }
 
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root.join("staging")
+    }
+
     pub fn registry_cache_path(&self) -> PathBuf {
         self.root
             .join("registries")
@@ -81,7 +87,6 @@ impl MasonManager {
     }
 
     pub fn default_lsp_for_lang(lang: &str) -> Option<(&'static str, &'static str)> {
-        // (mason package name, primary executable name)
         match lang {
             "rust" => Some(("rust-analyzer", "rust-analyzer")),
             "python" => Some(("pyright", "pyright-langserver")),
@@ -98,11 +103,14 @@ impl MasonManager {
         }
     }
 
+    /// Only list packages that have a valid `mason-receipt.json` (never half-staged dirs).
     pub fn status(&self) -> MasonStatus {
         let mut installed = Vec::new();
         if let Ok(entries) = fs::read_dir(self.packages_dir()) {
             for e in entries.flatten() {
-                if e.path().is_dir()
+                let p = e.path();
+                if p.is_dir()
+                    && p.join("mason-receipt.json").is_file()
                     && let Some(name) = e.file_name().to_str()
                 {
                     installed.push(name.to_string());
@@ -118,7 +126,6 @@ impl MasonManager {
         }
     }
 
-    /// Resolve executable from shared mason `bin/` first, then system `PATH`.
     pub fn find_existing_binary(&self, exe: &str) -> Option<PathBuf> {
         let mason_bin = self.bin_dir().join(exe);
         if mason_bin.exists() {
@@ -135,7 +142,6 @@ impl MasonManager {
         None
     }
 
-    /// Download and SHA-256 verify `mason-org/mason-registry` `registry.json.zip`.
     pub async fn sync_registry(&self) -> Result<Vec<MasonRegistryEntry>> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("scheherazade-mason/", env!("CARGO_PKG_VERSION")))
@@ -149,7 +155,6 @@ impl MasonManager {
             .bytes()
             .await?;
 
-        // Verify SHA-256 against checksums.txt if reachable
         if let Ok(resp) = client.get(MASON_REGISTRY_CHECKSUM_URL).send().await
             && let Ok(text) = resp.text().await
             && let Some(expected) = text
@@ -191,7 +196,6 @@ impl MasonManager {
         self.sync_registry().await
     }
 
-    /// Resolve an LSP executable for `lang`, auto-installing via pure-Rust Mason PURL installer if missing.
     pub async fn resolve_or_install_for_lang(&self, lang: &str) -> Result<PathBuf> {
         let (pkg_name, exe_name) = Self::default_lsp_for_lang(lang)
             .with_context(|| format!("no default mason LSP mapping for language '{lang}'"))?;
@@ -217,7 +221,34 @@ impl MasonManager {
             .with_context(|| format!("installed {pkg_name} but binary {exe_name} not found"))
     }
 
-    /// Install a Mason package by name using PURL dispatch (`pkg:npm`, `pkg:pypi`, `pkg:cargo`, `pkg:golang`, `pkg:github`).
+    /// Run an installer command with stdin detached and stdout/stderr captured so MCP JSON-RPC stdout is NEVER polluted.
+    async fn run_isolated_cmd(program: &str, args: &[&str], envs: &[(&str, String)]) -> Result<()> {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .output()
+            .await
+            .with_context(|| format!("failed to execute {program}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "{program} {:?} failed ({}): {}",
+                args,
+                out.status,
+                stderr.lines().take(5).collect::<Vec<_>>().join(" | ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Install a Mason package into a staging dir first, validate executables, then atomically promote
+    /// under an advisory lock so concurrent installs never corrupt shared Neovim/Emacs Mason state.
     pub async fn install_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
         let entries = self.load_registry().await?;
         let entry = entries
@@ -225,11 +256,22 @@ impl MasonManager {
             .find(|e| e.name == pkg_name)
             .with_context(|| format!("package '{pkg_name}' not found in mason-registry"))?;
 
-        let pkg_dir = self.packages_dir().join(&entry.name);
-        fs::create_dir_all(&pkg_dir)?;
-        fs::create_dir_all(self.bin_dir())?;
-
         let purl = &entry.source.id;
+        if purl.starts_with("pkg:github/") {
+            bail!(
+                "pkg:github direct asset download for {pkg_name} ({purl}) is not yet supported; install via system package manager"
+            );
+        }
+
+        fs::create_dir_all(self.staging_dir())?;
+        let stage_dir = self
+            .staging_dir()
+            .join(format!("{}-{}", entry.name, std::process::id()));
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+        fs::create_dir_all(&stage_dir)?;
+
         let version = purl
             .split('@')
             .nth(1)
@@ -239,60 +281,69 @@ impl MasonManager {
             .unwrap_or("latest")
             .to_string();
 
-        if let Some(rest) = purl.strip_prefix("pkg:npm/") {
+        let install_res: Result<()> = if let Some(rest) = purl.strip_prefix("pkg:npm/") {
             let spec = rest.split('?').next().unwrap_or(rest).replace("%40", "@");
-            let status = tokio::process::Command::new("npm")
-                .args(["install", "--prefix", &pkg_dir.to_string_lossy(), &spec])
-                .status()
-                .await
-                .context("failed to execute npm for pkg:npm mason install")?;
-            if !status.success() {
-                bail!("npm install failed for {pkg_name}");
-            }
+            let stage_s = stage_dir.to_string_lossy().to_string();
+            Self::run_isolated_cmd("npm", &["install", "--prefix", &stage_s, &spec], &[]).await
         } else if let Some(rest) = purl.strip_prefix("pkg:pypi/") {
             let spec = rest.split('?').next().unwrap_or(rest).replace('@', "==");
-            let venv = pkg_dir.join("venv");
-            let st1 = tokio::process::Command::new("python3")
-                .args(["-m", "venv", &venv.to_string_lossy()])
-                .status()
-                .await?;
-            if !st1.success() {
-                bail!("python3 -m venv failed for {pkg_name}");
-            }
-            let pip = venv.join("bin").join("pip");
-            let st2 = tokio::process::Command::new(pip)
-                .args(["install", "--no-input", &spec])
-                .status()
-                .await?;
-            if !st2.success() {
-                bail!("pip install failed for {pkg_name}");
-            }
+            let venv = stage_dir.join("venv");
+            let venv_s = venv.to_string_lossy().to_string();
+            Self::run_isolated_cmd("python3", &["-m", "venv", &venv_s], &[]).await?;
+            let pip = venv.join("bin").join("pip").to_string_lossy().to_string();
+            Self::run_isolated_cmd(&pip, &["install", "--no-input", &spec], &[]).await
         } else if let Some(rest) = purl.strip_prefix("pkg:cargo/") {
             let crate_name = rest.split('@').next().unwrap_or(rest);
-            let status = tokio::process::Command::new("cargo")
-                .args(["install", "--root", &pkg_dir.to_string_lossy(), crate_name])
-                .status()
-                .await?;
-            if !status.success() {
-                bail!("cargo install failed for {pkg_name}");
+            let stage_s = stage_dir.to_string_lossy().to_string();
+            if version != "latest" {
+                Self::run_isolated_cmd(
+                    "cargo",
+                    &[
+                        "install",
+                        "--root",
+                        &stage_s,
+                        "--version",
+                        &version,
+                        crate_name,
+                    ],
+                    &[],
+                )
+                .await
+            } else {
+                Self::run_isolated_cmd("cargo", &["install", "--root", &stage_s, crate_name], &[])
+                    .await
             }
         } else if let Some(rest) = purl.strip_prefix("pkg:golang/") {
             let mod_spec = rest.split('?').next().unwrap_or(rest);
-            let status = tokio::process::Command::new("go")
-                .env("GOBIN", pkg_dir.join("bin"))
-                .args(["install", mod_spec])
-                .status()
-                .await?;
-            if !status.success() {
-                bail!("go install failed for {pkg_name}");
-            }
-        } else if purl.starts_with("pkg:github/") {
-            bail!(
-                "pkg:github direct asset download for {pkg_name} ({purl}): please install via system package manager or run `mason` — asset platform selector requires matching target triple"
-            );
+            let gobin = stage_dir.join("bin").to_string_lossy().to_string();
+            Self::run_isolated_cmd("go", &["install", mod_spec], &[("GOBIN", gobin)]).await
         } else {
-            bail!("unsupported Mason PURL scheme: {purl}");
+            Err(anyhow::anyhow!("unsupported Mason PURL scheme: {purl}"))
+        };
+
+        if let Err(e) = install_res {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
         }
+
+        // Verify staged binaries exist before touching live packages/ or bin/
+        for (bin_name, raw_target) in &entry.bin {
+            let rel_target = resolve_bin_target_path(raw_target);
+            if !stage_dir.join(&rel_target).exists() {
+                let _ = fs::remove_dir_all(&stage_dir);
+                bail!(
+                    "staged package '{pkg_name}' missing expected binary '{bin_name}' at '{rel_target}'"
+                );
+            }
+        }
+
+        let _lock = acquire_named_lock("mason", &self.root)?;
+        fs::create_dir_all(self.packages_dir())?;
+        let pkg_dir = self.packages_dir().join(&entry.name);
+        if pkg_dir.exists() {
+            fs::remove_dir_all(&pkg_dir)?;
+        }
+        fs::rename(&stage_dir, &pkg_dir)?;
 
         let info = InstalledPackageInfo {
             name: entry.name.clone(),
@@ -305,28 +356,45 @@ impl MasonManager {
         Ok(info)
     }
 
-    /// Link executables into `bin/` and write BOTH:
-    /// 1) `mason.nvim` compatible `packages/<name>/mason-receipt.json`
-    /// 2) `mason.el` compatible `packages/index` Elisp `prin1` hash-table
+    /// Link executables into `bin/` (only after confirming target exists!) and atomically write BOTH
+    /// `mason.nvim` (`mason-receipt.json`) and `mason.el` (`packages/index`) under shared Mason lock.
     pub fn finalize_dual_metadata(&self, info: &InstalledPackageInfo) -> Result<()> {
+        let _lock = acquire_named_lock("mason", &self.root)?;
         fs::create_dir_all(self.bin_dir())?;
         fs::create_dir_all(&info.install_dir)?;
 
-        // 1. Symlink binaries into shared bin/
+        // Validate every declared binary target BEFORE modifying any existing symlink or writing receipt
+        let mut verified_targets = Vec::new();
         for (bin_name, raw_target) in &info.bins {
             let rel_target = resolve_bin_target_path(raw_target);
             let target_abs = info.install_dir.join(&rel_target);
-            let link_path = self.bin_dir().join(bin_name);
-            if link_path.exists() || link_path.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&link_path);
+            if !target_abs.exists() {
+                bail!(
+                    "cannot finalize '{}': target binary '{}' does not exist",
+                    info.name,
+                    target_abs.display()
+                );
+            }
+            verified_targets.push((bin_name.clone(), target_abs));
+        }
+
+        // 1. Atomically replace symlinks in shared bin/
+        for (bin_name, target_abs) in verified_targets {
+            let link_path = self.bin_dir().join(&bin_name);
+            let tmp_link = self
+                .bin_dir()
+                .join(format!(".{bin_name}.tmp-{}", std::process::id()));
+            if tmp_link.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&tmp_link);
             }
             #[cfg(unix)]
-            if target_abs.exists() {
-                std::os::unix::fs::symlink(&target_abs, &link_path)?;
+            {
+                std::os::unix::fs::symlink(&target_abs, &tmp_link)?;
+                fs::rename(&tmp_link, &link_path)?;
             }
         }
 
-        // 2. Write mason.nvim compatible mason-receipt.json
+        // 2. Atomically write mason.nvim compatible mason-receipt.json
         let receipt = serde_json::json!({
             "schema_version": "1.1",
             "name": info.name,
@@ -340,12 +408,12 @@ impl MasonManager {
             },
             "managed_by": "scheherazade"
         });
-        fs::write(
-            info.install_dir.join("mason-receipt.json"),
-            serde_json::to_string_pretty(&receipt)?,
-        )?;
+        let receipt_path = info.install_dir.join("mason-receipt.json");
+        let tmp_receipt = info.install_dir.join(".mason-receipt.json.tmp");
+        fs::write(&tmp_receipt, serde_json::to_string_pretty(&receipt)?)?;
+        fs::rename(&tmp_receipt, &receipt_path)?;
 
-        // 3. Maintain mason.el compatible packages/index (Elisp prin1 hash-table)
+        // 3. Atomically update mason.el compatible packages/index (Elisp prin1 hash-table)
         self.sync_mason_el_index(info)?;
         Ok(())
     }
@@ -354,7 +422,6 @@ impl MasonManager {
         let index_path = self.mason_el_index_path();
         let mut entries: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
 
-        // Scan existing mason-receipt.json files so packages/index stays complete & deterministic
         if let Ok(dirs) = fs::read_dir(self.packages_dir()) {
             for e in dirs.flatten() {
                 let receipt_path = e.path().join("mason-receipt.json");
@@ -389,7 +456,11 @@ impl MasonManager {
         entries.insert(info.name.clone(), (info.version.clone(), info.bins.clone()));
 
         let elisp = render_mason_el_index(&entries);
-        fs::write(&index_path, elisp)?;
+        let tmp_index = self
+            .packages_dir()
+            .join(format!(".index.tmp-{}", std::process::id()));
+        fs::write(&tmp_index, elisp)?;
+        fs::rename(&tmp_index, &index_path)?;
         Ok(())
     }
 }
@@ -408,7 +479,6 @@ fn resolve_bin_target_path(raw: &str) -> String {
     }
 }
 
-/// Render an Emacs Lisp `prin1`-readable `#s(hash-table ...)` matching `mason.el`'s `packages/index` format.
 pub fn render_mason_el_index(
     entries: &BTreeMap<String, (String, BTreeMap<String, String>)>,
 ) -> String {
@@ -441,7 +511,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dual_metadata_writes_nvim_receipt_and_mason_el_index_and_symlink() {
+    fn dual_metadata_writes_nvim_receipt_and_mason_el_index_and_preserves_existing_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = MasonManager::new(dir.path().to_path_buf());
         let pkg_dir = mgr.packages_dir().join("pyright");
@@ -456,12 +526,25 @@ mod tests {
             name: "pyright".into(),
             version: "1.1.390".into(),
             purl: "pkg:npm/pyright@1.1.390".into(),
-            bins,
+            bins: bins.clone(),
             install_dir: pkg_dir.clone(),
         };
         mgr.finalize_dual_metadata(&info).unwrap();
 
         assert!(pkg_dir.join("mason-receipt.json").exists());
+        assert!(mgr.bin_dir().join("pyright-langserver").exists());
+
+        // Attempting to finalize a broken package with missing binary MUST fail & preserve existing symlink
+        let mut bad_bins = BTreeMap::new();
+        bad_bins.insert("pyright-langserver".into(), "npm:missing-binary".into());
+        let bad_info = InstalledPackageInfo {
+            name: "pyright".into(),
+            version: "2.0.0".into(),
+            purl: "pkg:npm/pyright@2.0.0".into(),
+            bins: bad_bins,
+            install_dir: pkg_dir.clone(),
+        };
+        assert!(mgr.finalize_dual_metadata(&bad_info).is_err());
         assert!(mgr.bin_dir().join("pyright-langserver").exists());
 
         let el_index = fs::read_to_string(mgr.mason_el_index_path()).unwrap();

@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use ignore::WalkBuilder;
 use sch_core::{
-    Config, EdgeProvenance, EdgeRecord, FileKind, FreshnessEnvelope, compute_blake3, compute_rev,
-    detect_language, safe_resolve_path, stat_file,
+    Config, EdgeProvenance, EdgeRecord, FileKind, FreshnessEnvelope, acquire_named_lock,
+    compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
 };
 use sch_graph::GraphEngine;
 use sch_store::Store;
@@ -15,6 +15,9 @@ const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per file cap
 /// Prunes deleted/ignored files, extracts before committing atomically, and resolves edges from
 /// persistent `edge_hints` so unchanged callers never lose edges when callees are re-indexed.
 pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
+    // Serialize cross-process sync_index (MCP + Emacs CLI) so graph rebuilds never race
+    let _sync_lock = acquire_named_lock("sync", &config.db_path)?;
+
     let mut existing: HashMap<String, (i64, i64, u64, i64, u64)> = HashMap::new();
     for f in store.list_files()? {
         existing.insert(f.path, (f.id, f.mtime_ns, f.size, f.ctime_ns, f.inode));
@@ -72,6 +75,7 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
 
         let (kind, lang) = detect_language(abs_path);
         let Ok(bytes) = std::fs::read(abs_path) else {
+            walk_had_errors = true;
             continue;
         };
         let hash = compute_blake3(&bytes);
@@ -159,13 +163,11 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
                 }
             }
         }
+        // Commit extracted edges, communities, and clear graph_dirty in ONE atomic IMMEDIATE transaction
         store.replace_extracted_edges(&resolved)?;
-
         let eng = GraphEngine::from_store(store)?;
         let comms = eng.detect_communities();
-        store.save_communities(&comms)?;
-        store.set_meta("edge_hints_migrated", "1")?;
-        store.set_meta("graph_dirty", "0")?;
+        store.commit_graph_rebuild(&resolved, &comms)?;
     }
 
     Ok(FreshnessEnvelope {

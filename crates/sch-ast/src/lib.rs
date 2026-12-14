@@ -274,6 +274,10 @@ fn extract_fallback(
     }
 }
 
+pub fn supports_symbolic_edit(lang: &str) -> bool {
+    ts_language_for(lang).is_some()
+}
+
 pub fn replace_symbol_body(
     lang: &str,
     source: &str,
@@ -281,6 +285,11 @@ pub fn replace_symbol_body(
     byte_end: usize,
     replacement: &str,
 ) -> std::result::Result<String, SchError> {
+    if !supports_symbolic_edit(lang) {
+        return Err(SchError::Other(format!(
+            "symbolic edit refused for fallback language '{lang}': full tree-sitter AST range required"
+        )));
+    }
     if byte_start > byte_end
         || byte_end > source.len()
         || !source.is_char_boundary(byte_start)
@@ -305,6 +314,11 @@ pub fn insert_relative_to_symbol(
     snippet: &str,
     before: bool,
 ) -> std::result::Result<String, SchError> {
+    if !supports_symbolic_edit(lang) {
+        return Err(SchError::Other(format!(
+            "symbolic edit refused for fallback language '{lang}': full tree-sitter AST range required"
+        )));
+    }
     if byte_pos > source.len() || !source.is_char_boundary(byte_pos) {
         return Err(SchError::Other(
             "symbol byte position out of bounds or not on UTF-8 char boundary".into(),
@@ -364,5 +378,24 @@ pub fn runner() -> i32 {
         )
         .unwrap();
         assert!(good.contains("a + b + 1"));
+    }
+
+    #[test]
+    fn fallback_language_refuses_symbolic_edit_preserving_source() {
+        let elisp = "(defun foo ()\n  (message \"a\")\n  (message \"b\"))\n";
+        let ext = extract_file(1, "demo.el", "elisp", elisp, 1.0).unwrap();
+        assert_eq!(ext.symbols.len(), 1);
+        let sym = &ext.symbols[0];
+        let err = replace_symbol_body(
+            "elisp",
+            elisp,
+            sym.byte_start,
+            sym.byte_end,
+            "(defun foo () nil)",
+        );
+        assert!(err.is_err());
+        let err2 =
+            insert_relative_to_symbol("elisp", elisp, sym.byte_end, "(defun bar () nil)", false);
+        assert!(err2.is_err());
     }
 }
