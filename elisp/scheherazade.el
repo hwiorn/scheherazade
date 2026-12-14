@@ -218,8 +218,8 @@
 
 ;;;###autoload
 (defun scheherazade-install-binary (&optional version)
-  "Download and install the Scheherazade release binary into `scheherazade-install-dir'.
-When VERSION is nil or empty (or \"latest\"), fetches the latest GitHub Release.
+  "Download and install the Scheherazade binary into `scheherazade-install-dir'.
+When VERSION is nil, empty, or \"latest\", fetches the latest GitHub Release.
 Verifies SHA-256 against SHA256SUMS.txt, extracts the binary, updates
 `scheherazade-binary', and adds `scheherazade-install-dir' to `exec-path'."
   (interactive
@@ -261,7 +261,7 @@ Verifies SHA-256 against SHA256SUMS.txt, extracts the binary, updates
 
 ;;;###autoload
 (defun scheherazade-ensure-binary ()
-  "Ensure the `scheherazade' binary is available, downloading the latest release if missing."
+  "Ensure the `scheherazade' binary exists, downloading the latest release."
   (interactive)
   (or (executable-find scheherazade-binary)
       (let ((local-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
