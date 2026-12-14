@@ -152,7 +152,8 @@ impl Store {
         self.conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 1000;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -32000;",
         )?;
         // Only run write-lock pragmas on first-time initialization
         if ver < 1 {
@@ -285,7 +286,6 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
                 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-                CREATE INDEX IF NOT EXISTS idx_symbols_fqname ON symbols(fqname);
 
                 CREATE TABLE IF NOT EXISTS edge_hints (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -303,7 +303,7 @@ impl Store {
                     provenance TEXT NOT NULL,
                     confidence REAL NOT NULL DEFAULT 1.0,
                     PRIMARY KEY (src_id, dst_id, kind, provenance)
-                );
+                ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
 
                 CREATE TABLE IF NOT EXISTS communities (
@@ -505,10 +505,11 @@ impl Store {
                     del_sym.execute(params![file_id])?;
                     del_hints.execute(params![file_id])?;
                     for sym in &item.symbols {
+                        // Store empty fqname in DB (computed on read as file_path || '::' || name) to save ~30MB
                         ins_sym.execute(params![
                             file_id,
                             sym.name,
-                            sym.fqname,
+                            "",
                             sym.kind,
                             sym.signature,
                             sym.start_line as i64,
@@ -1284,12 +1285,20 @@ impl Store {
     }
 
     fn map_symbol(r: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRecord> {
+        let file_path: String = r.get(2)?;
+        let name: String = r.get(3)?;
+        let stored_fq: String = r.get(4)?;
+        let fqname = if stored_fq.is_empty() {
+            format!("{file_path}::{name}")
+        } else {
+            stored_fq
+        };
         Ok(SymbolRecord {
             id: r.get(0)?,
             file_id: r.get(1)?,
-            file_path: r.get(2)?,
-            name: r.get(3)?,
-            fqname: r.get(4)?,
+            file_path,
+            name,
+            fqname,
             kind: r.get(5)?,
             signature: r.get(6)?,
             start_line: r.get::<_, i64>(7)? as u32,

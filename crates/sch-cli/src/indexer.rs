@@ -36,11 +36,13 @@ fn is_skipped_filename(name: &str) -> bool {
         || name.ends_with(".map")
 }
 
-/// Compact plain-text Markdown/Org lines to headings + first 2 non-empty summary lines per section
-/// so huge docs/ folders stay ultra-fast and compact in SQLite without losing searchability.
+/// Keep headings only for plain-text Markdown/Org files so huge docs/ folders stay tiny in SQLite
+/// (binary PDF/DOCX/PPTX/XLSX/HWPX/HWP keep full extracted text lines).
 fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
+    if lines.len() <= 16 {
+        return lines;
+    }
     let mut out = Vec::new();
-    let mut body_under_heading = 0usize;
     for l in lines {
         let trimmed = l.text.trim();
         if trimmed.is_empty() {
@@ -49,14 +51,10 @@ fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
         let is_heading = (lang == "markdown" && trimmed.starts_with('#'))
             || (lang == "org" && trimmed.starts_with('*') && trimmed.contains(' '));
         if is_heading {
-            body_under_heading = 0;
             out.push(l);
-        } else if body_under_heading < 2 {
-            body_under_heading += 1;
-            out.push(l);
-        }
-        if out.len() >= MAX_TEXT_DOC_SUMMARY_LINES {
-            break;
+            if out.len() >= MAX_TEXT_DOC_SUMMARY_LINES {
+                break;
+            }
         }
     }
     out
@@ -152,6 +150,10 @@ pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelop
         };
 
         let (kind, lang) = detect_language(&abs_path);
+        // Skip unknown plain-text / binary extensions (e.g. .log, .csv, .svg, .patch)
+        if lang == "text" {
+            continue;
+        }
         let max_bytes = match kind {
             FileKind::Code => MAX_CODE_FILE_BYTES,
             FileKind::Doc => MAX_DOC_FILE_BYTES,
