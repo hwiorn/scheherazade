@@ -452,11 +452,92 @@ impl MasonManager {
         fs::rename(&tmp_receipt, &receipt_path)?;
 
         // 3. Atomically update mason.el compatible packages/index (Elisp prin1 hash-table)
-        self.sync_mason_el_index(info)?;
+        self.rebuild_mason_el_index(Some(info))?;
         Ok(())
     }
 
-    fn sync_mason_el_index(&self, info: &InstalledPackageInfo) -> Result<()> {
+    /// Returns existing package metadata immediately if already installed with live bins,
+    /// otherwise installs the package from the Mason registry.
+    pub async fn ensure_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
+        validate_package_name(pkg_name)?;
+        if let Some(existing) = self.read_installed_package(pkg_name) {
+            let all_bins_present = existing
+                .bins
+                .keys()
+                .all(|bin| self.bin_dir().join(bin).exists());
+            if all_bins_present && !existing.bins.is_empty() {
+                return Ok(existing);
+            }
+        }
+        self.install_package(pkg_name).await
+    }
+
+    /// Refreshes the Mason registry cache and reinstalls `pkg_name` to its latest version.
+    pub async fn upgrade_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
+        validate_package_name(pkg_name)?;
+        self.sync_registry().await?;
+        self.install_package(pkg_name).await
+    }
+
+    /// Uninstalls `pkg_name`, removes its symlinks in `bin/`, and atomically rebuilds `packages/index`.
+    /// Returns `Ok(true)` if the package existed and was removed, `Ok(false)` if not installed.
+    pub fn uninstall_package(&self, pkg_name: &str) -> Result<bool> {
+        validate_package_name(pkg_name)?;
+        let _lock = acquire_named_lock("mason", &self.root)?;
+        let pkg_dir = self.packages_dir().join(pkg_name);
+        if !pkg_dir.exists() {
+            return Ok(false);
+        }
+        if let Some(info) = self.read_installed_package(pkg_name) {
+            for bin_name in info.bins.keys() {
+                let link_path = self.bin_dir().join(bin_name);
+                if link_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&link_path);
+                }
+            }
+        }
+        fs::remove_dir_all(&pkg_dir)?;
+        self.rebuild_mason_el_index(None)?;
+        Ok(true)
+    }
+
+    pub fn read_installed_package(&self, pkg_name: &str) -> Option<InstalledPackageInfo> {
+        if validate_package_name(pkg_name).is_err() {
+            return None;
+        }
+        let install_dir = self.packages_dir().join(pkg_name);
+        let receipt_path = install_dir.join("mason-receipt.json");
+        let txt = fs::read_to_string(&receipt_path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&txt).ok()?;
+        let name = val.get("name")?.as_str()?.to_string();
+        let version = val
+            .pointer("/primary_source/version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("latest")
+            .to_string();
+        let purl = val
+            .pointer("/primary_source/id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut bins = BTreeMap::new();
+        if let Some(obj) = val.pointer("/links/bin").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    bins.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        Some(InstalledPackageInfo {
+            name,
+            version,
+            purl,
+            install_dir,
+            bins,
+        })
+    }
+
+    fn rebuild_mason_el_index(&self, extra: Option<&InstalledPackageInfo>) -> Result<()> {
         let index_path = self.mason_el_index_path();
         let mut entries: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
 
@@ -491,7 +572,9 @@ impl MasonManager {
                 }
             }
         }
-        entries.insert(info.name.clone(), (info.version.clone(), info.bins.clone()));
+        if let Some(info) = extra {
+            entries.insert(info.name.clone(), (info.version.clone(), info.bins.clone()));
+        }
 
         let elisp = render_mason_el_index(&entries);
         let tmp_index = self
@@ -501,6 +584,17 @@ impl MasonManager {
         fs::rename(&tmp_index, &index_path)?;
         Ok(())
     }
+}
+
+fn validate_package_name(pkg_name: &str) -> Result<()> {
+    if pkg_name.is_empty()
+        || pkg_name.contains('/')
+        || pkg_name.contains('\\')
+        || pkg_name.contains("..")
+    {
+        anyhow::bail!("invalid mason package name: '{pkg_name}'");
+    }
+    Ok(())
 }
 
 fn resolve_bin_target_path(raw: &str) -> String {
@@ -589,5 +683,44 @@ mod tests {
         assert!(el_index.starts_with("#s(hash-table"));
         assert!(el_index.contains("\"pyright\""));
         assert!(el_index.contains(":version \"1.1.390\""));
+    }
+
+    #[tokio::test]
+    async fn ensure_and_uninstall_updates_bins_and_elisp_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf());
+        let pkg_dir = mgr.packages_dir().join("ruff");
+        let bin_target = pkg_dir.join("bin/ruff");
+        fs::create_dir_all(bin_target.parent().unwrap()).unwrap();
+        fs::write(&bin_target, "#!/bin/sh\necho ruff\n").unwrap();
+
+        let mut bins = BTreeMap::new();
+        bins.insert("ruff".into(), "cargo:ruff".into());
+        let info = InstalledPackageInfo {
+            name: "ruff".into(),
+            version: "0.8.0".into(),
+            purl: "pkg:cargo/ruff@0.8.0".into(),
+            bins,
+            install_dir: pkg_dir.clone(),
+        };
+        mgr.finalize_dual_metadata(&info).unwrap();
+
+        // ensure_package hits local cache without network
+        let ensured = mgr.ensure_package("ruff").await.unwrap();
+        assert_eq!(ensured.name, "ruff");
+        assert_eq!(ensured.version, "0.8.0");
+        assert!(mgr.bin_dir().join("ruff").exists());
+
+        // uninstall_package removes symlink, package dir, and removes entry from Elisp index
+        assert!(mgr.uninstall_package("ruff").unwrap());
+        assert!(!mgr.bin_dir().join("ruff").exists());
+        assert!(!pkg_dir.exists());
+        assert!(!mgr.uninstall_package("ruff").unwrap());
+        let el_index = fs::read_to_string(mgr.mason_el_index_path()).unwrap();
+        assert!(!el_index.contains("\"ruff\""));
+
+        // Rejects path traversal package names
+        assert!(mgr.uninstall_package("../escape").is_err());
+        assert!(mgr.ensure_package("a/b").await.is_err());
     }
 }

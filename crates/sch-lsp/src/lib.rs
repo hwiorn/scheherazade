@@ -1,3 +1,5 @@
+pub mod gateway;
+
 use anyhow::{Context, Result, bail};
 use sch_mason::MasonManager;
 use serde::{Deserialize, Serialize};
@@ -38,7 +40,7 @@ fn path_to_file_uri(path: &Path) -> String {
     encoded
 }
 
-fn lsp_stdio_args(binary: &Path) -> &'static [&'static str] {
+pub fn lsp_stdio_args(binary: &Path) -> &'static [&'static str] {
     let name = binary
         .file_name()
         .and_then(|n| n.to_str())

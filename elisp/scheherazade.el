@@ -705,6 +705,8 @@ When FORCE is nil, skips redundant identical payloads."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "g") #'scheherazade-mason-list)
     (define-key map (kbd "i") #'scheherazade-mason-install-package)
+    (define-key map (kbd "u") #'scheherazade-mason-upgrade-package)
+    (define-key map (kbd "d") #'scheherazade-mason-uninstall-package)
     (define-key map (kbd "s") #'scheherazade-mason-sync)
     map)
   "Keymap for `scheherazade-mason-mode'.")
@@ -747,6 +749,73 @@ When FORCE is nil, skips redundant identical payloads."
   (scheherazade--cli-json "mason" "ensure" pkg)
   (scheherazade-setup-mason-path)
   (message "Scheherazade: installed %s and refreshed exec-path." pkg))
+
+;;;###autoload
+(defun scheherazade-mason-uninstall-package (pkg)
+  "Uninstall Mason package PKG from shared ~/.local/share/nvim/mason."
+  (interactive
+   (list (or (tabulated-list-get-id)
+             (read-string "Uninstall Mason package: "))))
+  (let ((res (scheherazade--cli-json "mason" "uninstall" pkg)))
+    (if (eq (plist-get res :removed) t)
+        (message "Scheherazade: uninstalled %s." pkg)
+      (message "Scheherazade: package %s was not installed." pkg)))
+  (when (eq major-mode 'scheherazade-mason-mode)
+    (scheherazade-mason-list)))
+
+;;;###autoload
+(defun scheherazade-mason-upgrade-package (pkg)
+  "Refresh Mason registry and upgrade PKG to latest version."
+  (interactive
+   (list (or (tabulated-list-get-id)
+             (read-string "Upgrade Mason package: "))))
+  (message "Scheherazade: upgrading %s..." pkg)
+  (scheherazade--cli-json "mason" "upgrade" pkg)
+  (scheherazade-setup-mason-path)
+  (message "Scheherazade: upgraded %s." pkg)
+  (when (eq major-mode 'scheherazade-mason-mode)
+    (scheherazade-mason-list)))
+
+;;;###autoload
+(defun scheherazade-mason-ensure-async (packages &optional callback)
+  "Asynchronously ensure PACKAGES are installed via `scheherazade mason ensure'.
+Refreshes `exec-path' and invokes CALLBACK with (OK) when finished.
+Drop-in replacement for `mason.el' auto-install hooks."
+  (let* ((pkgs (if (listp packages) packages (list packages)))
+         (bin (scheherazade-ensure-binary))
+         (buf (get-buffer-create " *scheherazade-mason-ensure*")))
+    (make-process
+     :name (format "scheherazade-mason-ensure-%s" (string-join pkgs ","))
+     :buffer buf
+     :command (append (list bin "mason" "ensure") pkgs)
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((ok (and (eq (process-status proc) 'exit)
+                        (zerop (process-exit-status proc)))))
+           (when ok (scheherazade-setup-mason-path))
+           (when (functionp callback)
+             (funcall callback ok))))))))
+
+;;;###autoload
+(defun scheherazade-lsp-gateway-contact (backends &optional method-routes project-root)
+  "Build an Eglot stdio contact command using `scheherazade lsp-gateway'.
+BACKENDS is a list of (NAME PROGRAM ARG...) specs (same shape as `lsp-mux').
+METHOD-ROUTES is an optional alist of (METHOD . (BACKEND-NAMES...)).
+Automatically syncs the SQLite code index on `textDocument/didSave'."
+  (let* ((bin (scheherazade-ensure-binary))
+         (root (or project-root (scheherazade--project-root)))
+         (args (list bin "--project" root "lsp-gateway")))
+    (dolist (b backends)
+      (let* ((name (car b))
+             (cmd (mapconcat #'identity (cdr b) " ")))
+        (setq args (append args (list "--backend" (format "%s=%s" name cmd))))))
+    (dolist (r method-routes)
+      (let ((method (car r))
+            (targets (mapconcat #'identity (cdr r) ",")))
+        (setq args (append args (list "--route" (format "%s=%s" method targets))))))
+    args))
 
 ;;;###autoload
 (defun scheherazade-ensure-lsp-for-buffer ()

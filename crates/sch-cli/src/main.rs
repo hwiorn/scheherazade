@@ -71,6 +71,24 @@ enum Commands {
         #[arg(long)]
         full_vacuum: bool,
     },
+    /// Run a unified LSP gateway / multi-backend multiplexer (stdio by default, or --port for TCP)
+    LspGateway {
+        /// Auto-resolve default Mason LSP backend for this language (e.g. rust, python, typescript)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Explicit backend spec: `name=program [arg1 arg2...]` (repeatable)
+        #[arg(long = "backend")]
+        backends: Vec<String>,
+        /// Method routing rule: `method=backend1,backend2` (repeatable)
+        #[arg(long = "route")]
+        routes: Vec<String>,
+        /// Listen on 127.0.0.1:<port> (0 for ephemeral) instead of stdio
+        #[arg(long)]
+        port: Option<u16>,
+        /// Disable automatic SQLite index sync on textDocument/didSave
+        #[arg(long)]
+        no_index_on_save: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -102,7 +120,19 @@ enum QueryKind {
 enum MasonAction {
     Status,
     Sync,
-    Ensure { package: String },
+    /// Ensure one or more Mason packages are installed (skips if already installed)
+    Ensure {
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Uninstall a Mason package and remove its bin symlinks
+    Uninstall {
+        package: String,
+    },
+    /// Refresh registry and upgrade a Mason package to latest
+    Upgrade {
+        package: String,
+    },
 }
 
 #[tokio::main]
@@ -278,9 +308,21 @@ async fn main() -> Result<()> {
                     let entries = mgr.sync_registry().await?;
                     json!({ "synced_packages": entries.len(), "cache": mgr.registry_cache_path() })
                 }
-                MasonAction::Ensure { package } => {
-                    let info = mgr.install_package(&package).await?;
-                    json!({ "installed": info })
+                MasonAction::Ensure { packages } => {
+                    let mut results = Vec::with_capacity(packages.len());
+                    for pkg in &packages {
+                        let info = mgr.ensure_package(pkg).await?;
+                        results.push(info);
+                    }
+                    json!({ "ensured": results })
+                }
+                MasonAction::Uninstall { package } => {
+                    let removed = mgr.uninstall_package(&package)?;
+                    json!({ "package": package, "removed": removed })
+                }
+                MasonAction::Upgrade { package } => {
+                    let info = mgr.upgrade_package(&package).await?;
+                    json!({ "upgraded": info })
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -328,6 +370,88 @@ async fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&json!({ "maintenance": report, "stats": stats }))?
             );
+        }
+        Commands::LspGateway {
+            lang,
+            backends,
+            routes,
+            port,
+            no_index_on_save,
+        } => {
+            let mgr = MasonManager::new(config.mason_root.clone());
+            let mut specs: Vec<sch_lsp::gateway::BackendSpec> = Vec::new();
+            for raw in &backends {
+                let (name, cmd_str) = raw.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("invalid --backend '{raw}': expected `name=program [args...]`")
+                })?;
+                let mut parts = cmd_str.split_whitespace();
+                let prog_raw = parts
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("empty command in --backend '{raw}'"))?;
+                let program = mgr
+                    .find_existing_binary(prog_raw)
+                    .unwrap_or_else(|| PathBuf::from(prog_raw));
+                let args: Vec<String> = parts.map(str::to_string).collect();
+                specs.push(sch_lsp::gateway::BackendSpec {
+                    name: name.trim().to_string(),
+                    program,
+                    args,
+                });
+            }
+            if specs.is_empty()
+                && let Some(lang_name) = lang.as_deref()
+            {
+                let bin = mgr.resolve_or_install_for_lang(lang_name).await?;
+                let args = sch_lsp::lsp_stdio_args(&bin)
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                specs.push(sch_lsp::gateway::BackendSpec {
+                    name: lang_name.to_string(),
+                    program: bin,
+                    args,
+                });
+            }
+            if specs.is_empty() {
+                anyhow::bail!("lsp-gateway requires --lang <lang> or at least one --backend");
+            }
+
+            let mut method_routes: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for raw in &routes {
+                let (method, targets) = raw.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("invalid --route '{raw}': expected `method=b1,b2`")
+                })?;
+                let list: Vec<String> = targets
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                method_routes.insert(method.trim().to_string(), list);
+            }
+
+            let on_save: Option<sch_lsp::gateway::OnSaveCallback> = if no_index_on_save {
+                None
+            } else {
+                let cfg_clone = config.clone();
+                Some(Arc::new(move |_saved_path| {
+                    if let Ok(mut store) = Store::open(&cfg_clone.db_path) {
+                        let _ = indexer::sync_index_force(&cfg_clone, &mut store);
+                    }
+                }))
+            };
+
+            let gw_cfg = sch_lsp::gateway::GatewayConfig {
+                workspace_root: config.project_root.clone(),
+                backends: specs,
+                method_routes,
+                on_save,
+            };
+            if let Some(p) = port {
+                sch_lsp::gateway::run_tcp_gateway(gw_cfg, &format!("127.0.0.1:{p}")).await?;
+            } else {
+                sch_lsp::gateway::run_stdio_gateway(gw_cfg).await?;
+            }
         }
     }
     Ok(())
