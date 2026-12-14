@@ -3,20 +3,46 @@
 ;; Author: Tim Lee <hwiorn@gmail.com>
 ;; Version: 0.1.1
 ;; Package-Requires: ((emacs "29.1"))
-;; Keywords: tools, lsp, mcp, ediff
+;; Keywords: tools, lsp, mcp, ediff, magit, xref
 
 ;;; Commentary:
-;; Connects Emacs to the Scheherazade Rust MCP server over a local Unix Domain
-;; Socket (JSON-RPC 2.0 NDJSON), shares the Neovim/Emacs Mason `bin/` directory
-;; via `exec-path` and `PATH`, pushes live buffer/cursor/region context, and
-;; handles interactive `ediff` review callbacks.
+;; Complete bidirectional Emacs integration for the Scheherazade Rust MCP server:
+;; - Idle-debounced Unix Domain Socket JSON-RPC 2.0 IPC (buffer/cursor/region/flymake)
+;; - Shared Neovim/Emacs Mason `bin/' PATH injection + Tabulated Mason UI
+;; - GitHub Release binary installer with built-in SHA-256 verification
+;; - Interactive `ediff' approval/rejection callbacks
+;; - Magit integration (AI edit review + pre-commit blast-radius Org report)
+;; - Native `xref' backend + multi-format document/symbol fuzzy search
+;; - Embedded `xwidget-webkit' interactive Rust HTML/JS graph dashboard
+;; - `*compilation*' `slim_log' Line-1 fault pinner + explicit context pinning
+;; - `project.el' auto-socket switcher + mode-line indicator
+;; - `transient' command hub, `eglot'/`lsp-mode' auto-provisioning, `embark' actions
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'json)
+(require 'compile)
 (require 'ediff)
+(require 'flymake)
+(require 'json)
+(require 'project)
+(require 'subr-x)
+(require 'tabulated-list)
 (require 'url)
+(require 'xref)
+
+;; Optional external package declarations (clean byte-compile without hard deps)
+(declare-function magit-status "magit-status" (&optional directory cache))
+(declare-function xwidget-webkit-browse-url "xwidget" (url &optional new-session))
+(declare-function flycheck-overlay-errors-in "flycheck" (beg end))
+(declare-function flycheck-error-line "flycheck" (err))
+(declare-function flycheck-error-level "flycheck" (err))
+(declare-function flycheck-error-message "flycheck" (err))
+(declare-function eglot-ensure "eglot" ())
+(declare-function lsp "lsp-mode" (&optional arg))
+(declare-function org-display-inline-images "org" (&optional include-linked refresh beg end))
+(defvar flycheck-mode)
+(defvar embark-keymap-alist)
 
 (defgroup scheherazade nil
   "Scheherazade Rust MCP & Mason-LSP bridge."
@@ -45,14 +71,62 @@
   :type 'directory
   :group 'scheherazade)
 
+(defcustom scheherazade-idle-delay 0.3
+  "Seconds of Emacs idle time before pushing context updates to Scheherazade."
+  :type 'number
+  :group 'scheherazade)
+
+(defcustom scheherazade-auto-connect t
+  "When non-nil, `scheherazade-mode' auto-switches Unix sockets per project."
+  :type 'boolean
+  :group 'scheherazade)
+
+(defcustom scheherazade-mode-lsp-map
+  '((rust-mode . "rust-analyzer")
+    (rust-ts-mode . "rust-analyzer")
+    (python-mode . "pyright")
+    (python-ts-mode . "pyright")
+    (typescript-mode . "typescript-language-server")
+    (typescript-ts-mode . "typescript-language-server")
+    (tsx-ts-mode . "typescript-language-server")
+    (js-mode . "typescript-language-server")
+    (js-ts-mode . "typescript-language-server")
+    (go-mode . "gopls")
+    (go-ts-mode . "gopls")
+    (c-mode . "clangd")
+    (c++-mode . "clangd")
+    (c-ts-mode . "clangd")
+    (c++-ts-mode . "clangd")
+    (lua-mode . "lua-language-server")
+    (sh-mode . "bash-language-server"))
+  "Alist mapping Emacs major modes to Mason LSP package names."
+  :type '(alist :key-type symbol :value-type string)
+  :group 'scheherazade)
+
 (defvar scheherazade--process nil
   "Active Unix Domain Socket process connected to Scheherazade.")
+
+(defvar scheherazade--current-socket nil
+  "Socket path currently connected by `scheherazade--process'.")
+
+(defvar scheherazade--idle-timer nil
+  "Idle timer for debounced context push.")
+
+(defvar scheherazade--last-context-hash nil
+  "Hash of last pushed context payload to skip redundant IPC traffic.")
 
 (defvar scheherazade--active-review-id nil
   "Current ediff review ID awaiting user approval/rejection.")
 
 (defvar scheherazade--active-proposed-buffer nil
   "Buffer containing the proposed content for active ediff review.")
+
+(defvar scheherazade--dashboard-process nil
+  "Running `scheherazade dashboard' process.")
+
+;;; ============================================================================
+;;; 1. Mason Shared PATH & Release Binary Downloader
+;;; ============================================================================
 
 ;;;###autoload
 (defun scheherazade-setup-mason-path ()
@@ -63,100 +137,6 @@
       (add-to-list 'exec-path bin-dir)
       (unless (string-match-p (regexp-quote bin-dir) (or (getenv "PATH") ""))
         (setenv "PATH" (concat bin-dir path-separator (or (getenv "PATH") "")))))))
-
-(defun scheherazade--send-rpc (method params)
-  "Send a JSON-RPC 2.0 notification METHOD with PARAMS over Unix Socket."
-  (when (and scheherazade--process (process-live-p scheherazade--process))
-    (let ((payload (json-serialize `(:jsonrpc "2.0" :method ,method :params ,params))))
-      (process-send-string scheherazade--process (concat payload "\n")))))
-
-(defun scheherazade-push-context ()
-  "Push current buffer, cursor line/col, and active region to Scheherazade."
-  (when (and scheherazade--process (process-live-p scheherazade--process))
-    (let* ((file (buffer-file-name))
-           (region (when (use-region-p)
-                     (buffer-substring-no-properties (region-beginning) (region-end))))
-           (open (cl-remove-if-not #'identity
-                                   (mapcar #'buffer-file-name (buffer-list)))))
-      (scheherazade--send-rpc
-       "context/update"
-       `(:connected t
-         :current_file ,(or file :null)
-         :line ,(line-number-at-pos)
-         :column ,(current-column)
-         :selected_region ,(or region :null)
-         :open_buffers ,(vconcat open))))))
-
-(defun scheherazade-ediff-approve ()
-  "Approve the active Scheherazade ediff review and send final buffer content."
-  (interactive)
-  (when scheherazade--active-review-id
-    (let ((final (when (buffer-live-p scheherazade--active-proposed-buffer)
-                   (with-current-buffer scheherazade--active-proposed-buffer
-                     (buffer-substring-no-properties (point-min) (point-max))))))
-      (scheherazade--send-rpc
-       "ediff/decision"
-       `(:review_id ,scheherazade--active-review-id
-         :status "approved"
-         :final_content ,(or final :null)))
-      (setq scheherazade--active-review-id nil)
-      (message "Scheherazade: ediff review approved."))))
-
-(defun scheherazade-ediff-reject ()
-  "Reject the active Scheherazade ediff review."
-  (interactive)
-  (when scheherazade--active-review-id
-    (scheherazade--send-rpc
-     "ediff/decision"
-     `(:review_id ,scheherazade--active-review-id
-       :status "rejected"
-       :final_content :null))
-    (setq scheherazade--active-review-id nil)
-    (message "Scheherazade: ediff review rejected.")))
-
-(defun scheherazade--handle-rpc-line (line)
-  "Handle one NDJSON RPC LINE from the Scheherazade Rust server."
-  (condition-case err
-      (let* ((msg (json-parse-string line :object-type 'plist))
-             (method (plist-get msg :method))
-             (params (plist-get msg :params)))
-        (pcase method
-          ("emacs/open"
-           (let ((file (plist-get params :file_path))
-                 (lnum (or (plist-get params :line) 1)))
-             (find-file file)
-             (goto-char (point-min))
-             (forward-line (max 0 (1- lnum)))
-             (recenter)))
-          ("emacs/ediff"
-           (let ((review-id (plist-get params :review_id))
-                 (orig (plist-get params :file_path))
-                 (prop (plist-get params :proposed_file_path)))
-             (setq scheherazade--active-review-id review-id)
-             (setq scheherazade--active-proposed-buffer (find-file-noselect prop))
-             (ediff-files orig prop)
-             (message "Scheherazade ediff [%s]: M-x scheherazade-ediff-approve / reject" review-id)))))
-    (error (message "Scheherazade RPC parse error: %s" err))))
-
-;;;###autoload
-(defun scheherazade-connect (socket-path)
-  "Connect to Scheherazade Unix Domain Socket at SOCKET-PATH."
-  (interactive "fScheherazade socket path: ")
-  (scheherazade-setup-mason-path)
-  (when (and scheherazade--process (process-live-p scheherazade--process))
-    (delete-process scheherazade--process))
-  (setq scheherazade--process
-        (make-network-process
-         :name "scheherazade-ipc"
-         :family 'local
-         :service socket-path
-         :coding 'utf-8
-         :filter (lambda (_proc chunk)
-                   (dolist (line (split-string chunk "\n" t))
-                     (scheherazade--handle-rpc-line line)))))
-  (add-hook 'post-command-hook #'scheherazade-push-context)
-  (scheherazade-push-context)
-  (message "Scheherazade connected to %s" socket-path))
 
 (defun scheherazade--detect-target ()
   "Return the release target triple for the current OS and CPU architecture."
@@ -270,14 +250,530 @@ Verifies SHA-256 against SHA256SUMS.txt, extracts the binary, updates
           local-bin))
       (scheherazade-install-binary)))
 
+;;; ============================================================================
+;;; 2. Project & CLI-JSON Helpers
+;;; ============================================================================
+
+(defun scheherazade--project-root ()
+  "Return the active project root directory or `default-directory'."
+  (expand-file-name
+   (or (when-let* ((proj (project-current nil)))
+         (project-root proj))
+       default-directory)))
+
+(defun scheherazade--cli-json (&rest args)
+  "Run `scheherazade' CLI with ARGS for current project and parse JSON output."
+  (let* ((bin (scheherazade-ensure-binary))
+         (root (scheherazade--project-root))
+         (full-args (append (list "--project" root "--json") args)))
+    (with-temp-buffer
+      (let ((exit (apply #'call-process bin nil t nil full-args)))
+        (unless (zerop exit)
+          (error "Scheherazade CLI failed (%s): %s" exit (buffer-string)))
+        (goto-char (point-min))
+        (json-parse-buffer :object-type 'plist :array-type 'list)))))
+
+;;; ============================================================================
+;;; 3. Bidirectional Unix Domain Socket IPC + Idle Debounce + Diagnostics + Pins
+;;; ============================================================================
+
+(defun scheherazade--connected-p ()
+  "Return non-nil when connected to a live Scheherazade IPC socket."
+  (and scheherazade--process (process-live-p scheherazade--process)))
+
+(defun scheherazade--send-rpc (method params)
+  "Send a JSON-RPC 2.0 notification METHOD with PARAMS over Unix Socket."
+  (when (scheherazade--connected-p)
+    (let ((payload (json-serialize `(:jsonrpc "2.0" :method ,method :params ,params))))
+      (process-send-string scheherazade--process (concat payload "\n")))))
+
+(defun scheherazade--collect-diagnostics ()
+  "Collect current buffer diagnostics from `flymake' or `flycheck'."
+  (let ((out '()))
+    (when (bound-and-true-p flymake-mode)
+      (dolist (diag (flymake-diagnostics))
+        (push `(:line ,(line-number-at-pos (flymake-diagnostic-beg diag))
+                :severity ,(symbol-name (flymake-diagnostic-type diag))
+                :message ,(flymake-diagnostic-text diag))
+              out)))
+    (when (and (null out)
+               (bound-and-true-p flycheck-mode)
+               (fboundp 'flycheck-overlay-errors-in))
+      (dolist (err (flycheck-overlay-errors-in (point-min) (point-max)))
+        (push `(:line ,(or (flycheck-error-line err) 1)
+                :severity ,(symbol-name (or (flycheck-error-level err) 'warning))
+                :message ,(or (flycheck-error-message err) ""))
+              out)))
+    (vconcat (nreverse out))))
+
+(defun scheherazade-push-context (&optional force)
+  "Push buffer, cursor, region, and diagnostics to Scheherazade.
+When FORCE is nil, skips redundant identical payloads."
+  (when (scheherazade--connected-p)
+    (let* ((file (buffer-file-name))
+           (region (when (use-region-p)
+                     (buffer-substring-no-properties (region-beginning) (region-end))))
+           (open (cl-remove-if-not #'identity
+                                   (mapcar #'buffer-file-name (buffer-list))))
+           (diags (scheherazade--collect-diagnostics))
+           (params `(:connected t
+                     :current_file ,(or file :null)
+                     :line ,(line-number-at-pos)
+                     :column ,(current-column)
+                     :selected_region ,(or region :null)
+                     :open_buffers ,(vconcat open)
+                     :diagnostics ,diags))
+           (hash (sxhash-equal params)))
+      (when (or force (not (equal hash scheherazade--last-context-hash)))
+        (setq scheherazade--last-context-hash hash)
+        (scheherazade--send-rpc "context/update" params)))))
+
+;;;###autoload
+(defun scheherazade-pin-region ()
+  "Pin active region (or current line) into Scheherazade live AI context."
+  (interactive)
+  (let* ((file (or (buffer-file-name) (buffer-name)))
+         (beg (if (use-region-p) (region-beginning) (line-beginning-position)))
+         (end (if (use-region-p) (region-end) (line-end-position)))
+         (start-line (line-number-at-pos beg))
+         (end-line (line-number-at-pos end))
+         (text (buffer-substring-no-properties beg end)))
+    (scheherazade--send-rpc
+     "context/pin"
+     `(:file_path ,file :start_line ,start-line :end_line ,end-line :text ,text))
+    (message "Scheherazade: pinned %s:L%d-%d" (file-name-nondirectory file) start-line end-line)))
+
+;;;###autoload
+(defun scheherazade-clear-pins ()
+  "Clear all pinned code snippets in Scheherazade."
+  (interactive)
+  (scheherazade--send-rpc "context/clear_pins" '())
+  (message "Scheherazade: cleared pinned contexts."))
+
+(defun scheherazade--open-url (url)
+  "Open URL in embedded `xwidget-webkit' when available, else `browse-url'."
+  (if (and (featurep 'xwidget-internal) (fboundp 'xwidget-webkit-browse-url))
+      (progn
+        (when (one-window-p) (split-window-right))
+        (other-window 1)
+        (xwidget-webkit-browse-url url))
+    (browse-url url)))
+
+(defun scheherazade--handle-rpc-line (line)
+  "Handle one NDJSON RPC LINE from the Scheherazade Rust server."
+  (condition-case err
+      (let* ((msg (json-parse-string line :object-type 'plist))
+             (method (plist-get msg :method))
+             (params (plist-get msg :params)))
+        (pcase method
+          ("emacs/open"
+           (let ((file (plist-get params :file_path))
+                 (lnum (or (plist-get params :line) 1)))
+             (find-file file)
+             (goto-char (point-min))
+             (forward-line (max 0 (1- lnum)))
+             (recenter)
+             (when (and (derived-mode-p 'org-mode) (fboundp 'org-display-inline-images))
+               (org-display-inline-images t))))
+          ("emacs/magit-status"
+           (let ((repo (plist-get params :repo_root)))
+             (if (fboundp 'magit-status)
+                 (magit-status repo)
+               (vc-dir repo))))
+          ("emacs/open-url"
+           (when-let* ((url (plist-get params :url)))
+             (scheherazade--open-url url)))
+          ("emacs/ediff"
+           (let ((review-id (plist-get params :review_id))
+                 (orig (plist-get params :file_path))
+                 (prop (plist-get params :proposed_file_path)))
+             (setq scheherazade--active-review-id review-id)
+             (setq scheherazade--active-proposed-buffer (find-file-noselect prop))
+             (ediff-files orig prop)
+             (message "Scheherazade ediff [%s]: M-x scheherazade-ediff-approve / reject"
+                      review-id)))))
+    (error (message "Scheherazade RPC parse error: %s" err))))
+
+;;;###autoload
+(defun scheherazade-ediff-approve ()
+  "Approve the active Scheherazade ediff review and send final buffer content."
+  (interactive)
+  (when scheherazade--active-review-id
+    (let ((final (when (buffer-live-p scheherazade--active-proposed-buffer)
+                   (with-current-buffer scheherazade--active-proposed-buffer
+                     (buffer-substring-no-properties (point-min) (point-max))))))
+      (scheherazade--send-rpc
+       "ediff/decision"
+       `(:review_id ,scheherazade--active-review-id
+         :status "approved"
+         :final_content ,(or final :null)))
+      (setq scheherazade--active-review-id nil)
+      (message "Scheherazade: ediff review approved."))))
+
+;;;###autoload
+(defun scheherazade-ediff-reject ()
+  "Reject the active Scheherazade ediff review."
+  (interactive)
+  (when scheherazade--active-review-id
+    (scheherazade--send-rpc
+     "ediff/decision"
+     `(:review_id ,scheherazade--active-review-id
+       :status "rejected"
+       :final_content :null))
+    (setq scheherazade--active-review-id nil)
+    (message "Scheherazade: ediff review rejected.")))
+
+;;;###autoload
+(defun scheherazade-connect (socket-path)
+  "Connect to Scheherazade Unix Domain Socket at SOCKET-PATH."
+  (interactive "fScheherazade socket path: ")
+  (scheherazade-setup-mason-path)
+  (when (scheherazade--connected-p)
+    (delete-process scheherazade--process))
+  (setq scheherazade--current-socket socket-path)
+  (setq scheherazade--process
+        (make-network-process
+         :name "scheherazade-ipc"
+         :family 'local
+         :service socket-path
+         :coding 'utf-8
+         :sentinel (lambda (_proc _event) (force-mode-line-update t))
+         :filter (lambda (_proc chunk)
+                   (dolist (line (split-string chunk "\n" t))
+                     (scheherazade--handle-rpc-line line)))))
+  (when (timerp scheherazade--idle-timer)
+    (cancel-timer scheherazade--idle-timer))
+  (setq scheherazade--idle-timer
+        (run-with-idle-timer scheherazade-idle-delay t #'scheherazade-push-context))
+  (scheherazade-push-context t)
+  (force-mode-line-update t)
+  (message "Scheherazade connected to %s" socket-path))
+
+;;;###autoload
+(defun scheherazade-auto-connect-project ()
+  "Connect automatically to the active project's Scheherazade Unix Socket if live."
+  (interactive)
+  (condition-case nil
+      (let* ((res (scheherazade--cli-json "query" "socket-path"))
+             (sock (plist-get res :socket_path)))
+        (when (and (stringp sock)
+                   (file-exists-p sock)
+                   (not (equal sock scheherazade--current-socket)))
+          (scheherazade-connect sock)))
+    (error nil)))
+
+;;; ============================================================================
+;;; 4. Native `xref' Backend & Multi-Format Document / Symbol Search
+;;; ============================================================================
+
+(defun scheherazade-xref-backend ()
+  "Xref backend identifier for Scheherazade."
+  'scheherazade)
+
+(cl-defmethod xref-backend-identifier-at-point ((_backend (eql scheherazade)))
+  "Return symbol at point for Scheherazade xref."
+  (thing-at-point 'symbol t))
+
+(cl-defmethod xref-backend-definitions ((_backend (eql scheherazade)) identifier)
+  "Lookup IDENTIFIER definitions from Scheherazade SQLite AST index."
+  (let* ((root (scheherazade--project-root))
+         (res (scheherazade--cli-json "query" "symbol" identifier))
+         (syms (plist-get res :symbols)))
+    (mapcar (lambda (s)
+              (xref-make
+               (or (plist-get s :signature) (plist-get s :fqname))
+               (xref-make-file-location
+                (expand-file-name (plist-get s :file_path) root)
+                (or (plist-get s :start_line) 1)
+                0)))
+            syms)))
+
+(cl-defmethod xref-backend-references ((_backend (eql scheherazade)) identifier)
+  "Lookup IDENTIFIER callers/impact from Scheherazade context graph."
+  (let* ((root (scheherazade--project-root))
+         (res (scheherazade--cli-json "query" "impact" identifier))
+         (reports (plist-get res :reports))
+         (items '()))
+    (dolist (rep reports)
+      (dolist (sym (plist-get rep :affected_symbols))
+        (push (xref-make
+               (plist-get sym :fqname)
+               (xref-make-file-location
+                (expand-file-name (plist-get sym :file_path) root)
+                (or (plist-get sym :start_line) 1)
+                0))
+              items)))
+    (nreverse items)))
+
+;;;###autoload
+(defun scheherazade-enable-xref ()
+  "Register Scheherazade as a fallback `xref' backend in the current buffer."
+  (interactive)
+  (add-hook 'xref-backend-functions #'scheherazade-xref-backend 90 t))
+
+;;;###autoload
+(defun scheherazade-search-symbol (query)
+  "Search indexed code symbols matching QUERY and jump to definition."
+  (interactive "sScheherazade symbol query: ")
+  (let* ((root (scheherazade--project-root))
+         (res (scheherazade--cli-json "query" "symbol" query))
+         (syms (plist-get res :symbols))
+         (table (mapcar (lambda (s)
+                          (cons (format "%s  [%s:%d]  %s"
+                                        (plist-get s :name)
+                                        (plist-get s :file_path)
+                                        (plist-get s :start_line)
+                                        (plist-get s :signature))
+                                s))
+                        syms))
+         (completion-extra-properties '(:category scheherazade-symbol))
+         (choice (completing-read "Symbol: " table nil t))
+         (sym (cdr (assoc choice table))))
+    (when sym
+      (find-file (expand-file-name (plist-get sym :file_path) root))
+      (goto-char (point-min))
+      (forward-line (max 0 (1- (or (plist-get sym :start_line) 1))))
+      (recenter))))
+
+;;;###autoload
+(defun scheherazade-search-docs (query)
+  "Search PDF/DOCX/PPTX/XLSX/HWPX/HWP/Org/MD documents matching QUERY."
+  (interactive "sScheherazade document query: ")
+  (let* ((root (scheherazade--project-root))
+         (res (scheherazade--cli-json "query" "docs" query))
+         (hits (plist-get res :hits))
+         (table (mapcar (lambda (h)
+                          (cons (format "%s (%s L%d): %s"
+                                        (plist-get h :file_path)
+                                        (plist-get h :page_or_sheet)
+                                        (plist-get h :line_no)
+                                        (plist-get h :text))
+                                h))
+                        hits))
+         (choice (completing-read "Document hit: " table nil t))
+         (hit (cdr (assoc choice table))))
+    (when hit
+      (find-file (expand-file-name (plist-get hit :file_path) root))
+      (when (member (file-name-extension (plist-get hit :file_path)) '("md" "org" "txt"))
+        (goto-char (point-min))
+        (forward-line (max 0 (1- (or (plist-get hit :line_no) 1))))))))
+
+;;; ============================================================================
+;;; 5. Magit Blast-Radius Report & `*compilation*' `slim_log'
+;;; ============================================================================
+
+;;;###autoload
+(defun scheherazade-magit-impact ()
+  "Analyze blast radius of dirty Git files and display an Org report."
+  (interactive)
+  (let* ((root (scheherazade--project-root))
+         (default-directory root)
+         (changed (split-string
+                   (shell-command-to-string "git diff --name-only HEAD")
+                   "\n" t))
+         (cycles (plist-get (scheherazade--cli-json "query" "cycles") :cycles))
+         (buf (get-buffer-create "*scheherazade-impact*")))
+    (with-current-buffer buf
+      (erase-buffer)
+      (insert (format "#+TITLE: Scheherazade Pre-Commit Impact (%s)\n\n"
+                      (file-name-nondirectory (directory-file-name root))))
+      (insert "* Changed Files & Blast Radius\n")
+      (if (null changed)
+          (insert "- Working tree clean.\n")
+        (dolist (f changed)
+          (let* ((res (scheherazade--cli-json "query" "impact" f))
+                 (reps (plist-get res :reports)))
+            (insert (format "** [[file:%s][%s]]\n" (expand-file-name f root) f))
+            (dolist (r reps)
+              (dolist (a (plist-get r :affected_symbols))
+                (insert (format "- [[file:%s::%d][%s]]\n"
+                                (expand-file-name (plist-get a :file_path) root)
+                                (or (plist-get a :start_line) 1)
+                                (plist-get a :fqname))))))))
+      (insert "\n* Tarjan Dependency Cycles\n")
+      (if (null cycles)
+          (insert "- No circular dependencies detected.\n")
+        (dolist (cyc cycles)
+          (insert (format "- %s\n" (mapconcat #'identity cyc " -> ")))))
+      (org-mode)
+      (goto-char (point-min)))
+    (pop-to-buffer buf)))
+
+;;;###autoload
+(defun scheherazade-slim-compilation ()
+  "Compress `*compilation*' with `scheherazade slim-log' (Line-1 fault pinned)."
+  (interactive)
+  (let ((comp-buf (get-buffer "*compilation*")))
+    (unless comp-buf
+      (user-error "No *compilation* buffer found"))
+    (let* ((bin (scheherazade-ensure-binary))
+           (raw (with-current-buffer comp-buf (buffer-string)))
+           (out-buf (get-buffer-create "*scheherazade-slim-log*")))
+      (with-current-buffer out-buf
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert raw)
+          (call-process-region (point-min) (point-max) bin t t nil "slim-log")
+          (compilation-mode)
+          (goto-char (point-min))))
+      (pop-to-buffer out-buf))))
+
+;;; ============================================================================
+;;; 6. Interactive Rust HTML/JS Dashboard (`xwidget-webkit' + Browser Fallback)
+;;; ============================================================================
+
 ;;;###autoload
 (defun scheherazade-dashboard ()
-  "Launch Scheherazade on-demand interactive HTML/JS dashboard."
+  "Launch Scheherazade interactive HTML/JS dashboard and open it in Emacs."
   (interactive)
-  (let ((bin (scheherazade-ensure-binary))
-        (buf (get-buffer-create "*scheherazade-dashboard*")))
-    (start-process "scheherazade-dashboard" buf bin "dashboard")
-    (display-buffer buf)))
+  (let* ((bin (scheherazade-ensure-binary))
+         (root (scheherazade--project-root))
+         (buf (get-buffer-create "*scheherazade-dashboard*")))
+    (when (and scheherazade--dashboard-process
+               (process-live-p scheherazade--dashboard-process))
+      (delete-process scheherazade--dashboard-process))
+    (setq scheherazade--dashboard-process
+          (make-process
+           :name "scheherazade-dashboard"
+           :buffer buf
+           :command (list bin "--project" root "dashboard")
+           :filter (lambda (proc chunk)
+                     (with-current-buffer (process-buffer proc)
+                       (goto-char (point-max))
+                       (insert chunk))
+                     (when (string-match "\\(http://127\\.0\\.0\\.1:[0-9]+\\)" chunk)
+                       (scheherazade--open-url (match-string 1 chunk))))))
+    (message "Scheherazade: starting interactive HTML/JS dashboard...")))
+
+;;; ============================================================================
+;;; 7. Tabulated Mason Manager UI & `eglot'/`lsp-mode' Auto-Provisioning
+;;; ============================================================================
+
+(defvar scheherazade-mason-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "g") #'scheherazade-mason-list)
+    (define-key map (kbd "i") #'scheherazade-mason-install-package)
+    (define-key map (kbd "s") #'scheherazade-mason-sync)
+    map)
+  "Keymap for `scheherazade-mason-mode'.")
+
+(define-derived-mode scheherazade-mason-mode tabulated-list-mode "Sch-Mason"
+  "Major mode for inspecting shared Neovim/Emacs Mason LSP packages."
+  (setq tabulated-list-format [("Package" 32 t) ("Location" 50 t)])
+  (setq tabulated-list-padding 2)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun scheherazade-mason-list ()
+  "Open a tabulated list of shared ~/.local/share/nvim/mason LSP packages."
+  (interactive)
+  (let* ((res (scheherazade--cli-json "mason" "status"))
+         (root (or (plist-get res :mason_root) scheherazade-mason-dir))
+         (pkgs (plist-get res :installed))
+         (buf (get-buffer-create "*scheherazade-mason*")))
+    (with-current-buffer buf
+      (scheherazade-mason-mode)
+      (setq tabulated-list-entries
+            (mapcar (lambda (p)
+                      (list p (vector p (expand-file-name p (expand-file-name "packages" root)))))
+                    pkgs))
+      (tabulated-list-print t))
+    (pop-to-buffer buf)))
+
+;;;###autoload
+(defun scheherazade-mason-sync ()
+  "Sync `mason-org/mason-registry' cache with SHA-256 verification."
+  (interactive)
+  (let ((res (scheherazade--cli-json "mason" "sync")))
+    (message "Scheherazade Mason synced %s packages." (plist-get res :synced_packages))))
+
+;;;###autoload
+(defun scheherazade-mason-install-package (pkg)
+  "Install Mason package PKG into shared ~/.local/share/nvim/mason."
+  (interactive "sMason package name: ")
+  (message "Scheherazade: installing %s..." pkg)
+  (scheherazade--cli-json "mason" "ensure" pkg)
+  (scheherazade-setup-mason-path)
+  (message "Scheherazade: installed %s and refreshed exec-path." pkg))
+
+;;;###autoload
+(defun scheherazade-ensure-lsp-for-buffer ()
+  "Auto-install the Mason LSP for current `major-mode' and start eglot/lsp."
+  (interactive)
+  (let ((pkg (alist-get major-mode scheherazade-mode-lsp-map)))
+    (unless pkg
+      (user-error "No Mason LSP mapping configured for %s" major-mode))
+    (scheherazade-mason-install-package pkg)
+    (cond
+     ((fboundp 'eglot-ensure) (eglot-ensure))
+     ((fboundp 'lsp) (lsp)))))
+
+;;; ============================================================================
+;;; 8. `transient' Command Hub, `embark' Actions & Global Minor Mode
+;;; ============================================================================
+
+;;;###autoload
+(defun scheherazade-menu ()
+  "Open the unified Scheherazade command hub (`transient' if available)."
+  (interactive)
+  (if (require 'transient nil t)
+      (progn
+        (eval
+         '(transient-define-prefix scheherazade--transient-hub ()
+            "Scheherazade Command Hub"
+            [["Search & Graph"
+              ("s" "Search symbols" scheherazade-search-symbol)
+              ("d" "Search docs (PDF/HWP/Org)" scheherazade-search-docs)
+              ("m" "Magit blast-radius report" scheherazade-magit-impact)
+              ("g" "Interactive HTML/JS dashboard" scheherazade-dashboard)]
+             ["AI Context & Build"
+              ("p" "Pin region to AI" scheherazade-pin-region)
+              ("c" "Clear AI pins" scheherazade-clear-pins)
+              ("l" "Slim *compilation* log" scheherazade-slim-compilation)
+              ("a" "Approve active ediff" scheherazade-ediff-approve)
+              ("r" "Reject active ediff" scheherazade-ediff-reject)]
+             ["Mason & Binary"
+              ("M" "Mason package list" scheherazade-mason-list)
+              ("L" "Ensure LSP for buffer" scheherazade-ensure-lsp-for-buffer)
+              ("B" "Install/upgrade binary" scheherazade-install-binary)
+              ("C" "Auto-connect project socket" scheherazade-auto-connect-project)]]))
+        (call-interactively 'scheherazade--transient-hub))
+    (call-interactively #'scheherazade-search-symbol)))
+
+;;;###autoload
+(defun scheherazade-embark-setup ()
+  "Register Scheherazade symbol actions when `embark' is installed."
+  (interactive)
+  (when (boundp 'embark-keymap-alist)
+    (let ((map (make-sparse-keymap)))
+      (define-key map (kbd "i") #'scheherazade-magit-impact)
+      (define-key map (kbd "g") #'scheherazade-dashboard)
+      (add-to-list 'embark-keymap-alist (cons 'scheherazade-symbol map)))))
+
+(defun scheherazade--mode-line ()
+  "Return compact mode-line status indicator for Scheherazade."
+  (if (scheherazade--connected-p) " [Sch:✓]" " [Sch:○]"))
+
+(defun scheherazade--on-buffer-switch ()
+  "Hook run on buffer/window switch to auto-connect project socket."
+  (when (and scheherazade-auto-connect (buffer-file-name))
+    (scheherazade-auto-connect-project)))
+
+;;;###autoload
+(define-minor-mode scheherazade-mode
+  "Global minor mode integrating Emacs with Scheherazade Rust MCP."
+  :global t
+  :lighter (:eval (scheherazade--mode-line))
+  (if scheherazade-mode
+      (progn
+        (scheherazade-setup-mason-path)
+        (add-hook 'window-buffer-change-functions
+                  (lambda (_win) (scheherazade--on-buffer-switch)))
+        (add-hook 'prog-mode-hook #'scheherazade-enable-xref)
+        (scheherazade-auto-connect-project))
+    (when (timerp scheherazade--idle-timer)
+      (cancel-timer scheherazade--idle-timer))
+    (remove-hook 'prog-mode-hook #'scheherazade-enable-xref)))
 
 (provide 'scheherazade)
 ;;; scheherazade.el ends here

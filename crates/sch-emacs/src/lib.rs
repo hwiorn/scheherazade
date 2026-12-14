@@ -22,6 +22,21 @@ use tokio_stream::wrappers::BroadcastStream;
 use tracing::info;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmacsDiagnostic {
+    pub line: u32,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PinnedContext {
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmacsContextSnapshot {
     pub connected: bool,
     pub current_file: Option<String>,
@@ -29,6 +44,10 @@ pub struct EmacsContextSnapshot {
     pub column: Option<u32>,
     pub selected_region: Option<String>,
     pub open_buffers: Vec<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<EmacsDiagnostic>,
+    #[serde(default)]
+    pub pinned: Vec<PinnedContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,8 +151,25 @@ impl EmacsBridge {
             "context/update" => {
                 if let Ok(mut snap) = serde_json::from_value::<EmacsContextSnapshot>(params) {
                     snap.connected = true;
-                    *self.context.lock().await = snap;
+                    let mut guard = self.context.lock().await;
+                    if snap.pinned.is_empty() && !guard.pinned.is_empty() {
+                        snap.pinned = guard.pinned.clone();
+                    }
+                    *guard = snap;
                 }
+            }
+            "context/pin" => {
+                if let Ok(pin) = serde_json::from_value::<PinnedContext>(params) {
+                    self.emit_event(format!(
+                        "emacs: pinned {}:L{}-{}",
+                        pin.file_path, pin.start_line, pin.end_line
+                    ));
+                    self.context.lock().await.pinned.push(pin);
+                }
+            }
+            "context/clear_pins" => {
+                self.context.lock().await.pinned.clear();
+                self.emit_event("emacs: cleared pinned contexts");
             }
             "ediff/decision" => {
                 if let Ok(decision) = serde_json::from_value::<EdiffDecision>(params) {
@@ -196,6 +232,28 @@ impl EmacsBridge {
                 "emacs not connected (start scheherazade-mode in Emacs or emacs --daemon)".into(),
             ),
         }
+    }
+
+    pub async fn open_magit_status(&self, repo_root: &str) -> Result<String> {
+        if self
+            .send_rpc("emacs/magit-status", json!({ "repo_root": repo_root }))
+            .await?
+        {
+            self.emit_event(format!("emacs/magit-status -> {repo_root}"));
+            return Ok("opened magit-status via Unix Socket IPC".into());
+        }
+        Ok("emacs not connected".into())
+    }
+
+    pub async fn open_url_in_emacs(&self, url: &str) -> Result<String> {
+        if self
+            .send_rpc("emacs/open-url", json!({ "url": url }))
+            .await?
+        {
+            self.emit_event(format!("emacs/open-url -> {url}"));
+            return Ok("opened url in Emacs via Unix Socket IPC".into());
+        }
+        Ok("emacs not connected".into())
     }
 
     pub async fn request_ediff_review(

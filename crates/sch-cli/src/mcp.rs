@@ -207,6 +207,11 @@ impl McpServer {
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" } }, "required": ["file_path"] }),
             ),
             tool_def(
+                "emacs_magit_status",
+                "Open Magit status in Emacs for reviewing multi-file edits.",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            tool_def(
                 "emacs_get_context",
                 "Get live Emacs buffer, cursor line/column, selected region, and open buffers.",
                 json!({ "type": "object", "properties": {} }),
@@ -557,6 +562,13 @@ impl McpServer {
                     .await?;
                 Ok(json!({ "ok": true, "message": msg }))
             }
+            "emacs_magit_status" => {
+                let msg = self
+                    .bridge
+                    .open_magit_status(&self.config.project_root.to_string_lossy())
+                    .await?;
+                Ok(json!({ "ok": true, "message": msg }))
+            }
             "emacs_get_context" => Ok(json!(self.bridge.get_context().await)),
             "emacs_ediff_review" => {
                 let rel = args["file_path"].as_str().unwrap_or("");
@@ -633,6 +645,9 @@ impl McpServer {
                         .await?;
                         *url_guard = Some(format!("http://{addr}"));
                     }
+                    if open_in_emacs && let Some(ref url) = *url_guard {
+                        let _ = self.bridge.open_url_in_emacs(url).await;
+                    }
                     return Ok(json!({ "format": "html", "url": url_guard.clone() }));
                 }
 
@@ -647,7 +662,12 @@ impl McpServer {
                     let body = syms
                         .iter()
                         .take(50)
-                        .map(|s| format!("- ~{}~ ({}:{})", s.fqname, s.file_path, s.start_line))
+                        .map(|s| {
+                            format!(
+                                "- [[file:{}::{}][{}]] ({})",
+                                s.file_path, s.start_line, s.fqname, s.kind
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     let org = render_org_report(title, &[("Indexed Symbols", body)]);
@@ -742,7 +762,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 21);
 
         // First find_symbol returns body
         let r1 = srv

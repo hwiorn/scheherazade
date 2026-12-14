@@ -78,6 +78,13 @@ enum QueryKind {
         limit: usize,
     },
     Cycles,
+    Impact {
+        /// Symbol name or relative file path
+        target: String,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+    },
+    SocketPath,
 }
 
 #[derive(Subcommand)]
@@ -137,6 +144,19 @@ async fn main() -> Result<()> {
                 QueryKind::Cycles => {
                     let eng = GraphEngine::from_store(&store)?;
                     json!({ "freshness": freshness, "cycles": eng.detect_cycles() })
+                }
+                QueryKind::Impact { target, depth } => {
+                    let eng = GraphEngine::from_store(&store)?;
+                    let syms = store.search_symbols(&target, 20)?;
+                    let reports: Vec<_> = syms
+                        .iter()
+                        .filter_map(|s| eng.analyze_impact(s.id, depth))
+                        .collect();
+                    json!({ "freshness": freshness, "target": target, "reports": reports })
+                }
+                QueryKind::SocketPath => {
+                    let sock = default_socket_path(&config.project_root);
+                    json!({ "socket_path": sock.display().to_string() })
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);

@@ -82,7 +82,7 @@ flowchart TB
 
 ---
 
-## MCP Tool Surface (20 Default Tools)
+## MCP Tool Surface (21 Default Tools)
 
 Host-overlapping basic tools (`read_file`) are disabled by default to avoid clashing with Claude Code / Codex / AGY built-ins, and can be opted in with `scheherazade mcp --enable-basic-tools`.
 
@@ -92,7 +92,7 @@ Host-overlapping basic tools (`read_file`) are disabled by default to avoid clas
 | **Docs, Ranges & Logs** | `search_documents`, `read_ranges`, `slim_log` |
 | **Safe Atomic Editing & LSP** | `replace_symbol_body`, `insert_before_symbol`, `insert_after_symbol`, `rename_symbol` |
 | **Mason-LSP** | `mason_status`, `mason_ensure` |
-| **Emacs & Visualization** | `emacs_open`, `emacs_get_context`, `emacs_ediff_review`, `render_view` (`svg` \| `org` \| `html`) |
+| **Emacs & Visualization** | `emacs_open`, `emacs_magit_status`, `emacs_get_context`, `emacs_ediff_review`, `render_view` (`svg` \| `org` \| `html`) |
 | **Diagnostics** | `index_status` |
 
 ---
@@ -116,10 +116,18 @@ make install-local
 ```elisp
 (add-to-list 'load-path "/path/to/scheherazade/elisp")
 (require 'scheherazade)
-(scheherazade-setup-mason-path) ;; shares ~/.local/share/nvim/mason/bin with lsp-mode/eglot
 (scheherazade-ensure-binary)    ;; auto-downloads latest GitHub Release binary if missing
+(scheherazade-mode 1)           ;; shares Mason bin/, auto-connects project socket, enables xref & mode-line
+(scheherazade-embark-setup)     ;; optional Embark actions on symbol candidates
 ```
-Install or upgrade the binary anytime from Emacs with `M-x scheherazade-install-binary`, connect to an active project session via `M-x scheherazade-connect`, or launch the interactive graph UI via `M-x scheherazade-dashboard`.
+Key interactive commands:
+- `M-x scheherazade-menu` — Unified `transient` command hub
+- `M-x scheherazade-search-symbol` / `M-x scheherazade-search-docs` — Fast symbol & PDF/DOCX/PPTX/XLSX/HWPX/HWP/Org search (`vertico`/`consult` compatible)
+- `M-x scheherazade-magit-impact` — Pre-commit Org blast-radius & Tarjan cycle report for dirty Git files
+- `M-x scheherazade-dashboard` — Opens the Rust interactive HTML/JS graph inside `xwidget-webkit` (or browser fallback)
+- `M-x scheherazade-pin-region` / `M-x scheherazade-slim-compilation` — Pin code into live AI context or fold `*compilation*` logs to Line-1 fault
+- `M-x scheherazade-mason-list` / `M-x scheherazade-ensure-lsp-for-buffer` — Tabulated Mason LSP UI & auto-provisioning for `eglot`/`lsp-mode`
+- `M-x scheherazade-install-binary` — Download/upgrade release binary with SHA-256 verification
 
 ---
 
