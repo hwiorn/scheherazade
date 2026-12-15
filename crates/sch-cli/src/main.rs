@@ -1,5 +1,6 @@
 mod indexer;
 mod mcp;
+mod treesit;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -92,6 +93,11 @@ enum Commands {
         #[arg(long)]
         no_index_on_save: bool,
     },
+    /// Manage Emacs Tree-sitter grammar shared libraries (`libtree-sitter-*.{dylib,so,dll}`)
+    Treesit {
+        #[command(subcommand)]
+        action: TreesitAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -116,7 +122,37 @@ enum QueryKind {
         #[arg(long, default_value_t = 3)]
         depth: usize,
     },
+    /// Direct 1-hop callers/references for a symbol (used by Emacs xref-backend-references)
+    References {
+        symbol: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     SocketPath,
+}
+
+#[derive(Subcommand)]
+enum TreesitAction {
+    /// List installed grammars and built-in catalog
+    Status {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Ensure one or more Tree-sitter grammars are compiled and installed
+    Ensure {
+        #[arg(required = true)]
+        langs: Vec<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove an installed Tree-sitter grammar library
+    Remove {
+        lang: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -295,6 +331,38 @@ async fn main() -> Result<()> {
                         .filter_map(|s| eng.analyze_impact(s.id, depth))
                         .collect();
                     json!({ "freshness": f, "target": target, "reports": reports })
+                }
+                QueryKind::References { symbol, limit } => {
+                    let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+                    let mut f = freshness;
+                    if snap_stale {
+                        f.stale = true;
+                        if !f.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+                            f.stale_files.push("<indexing_in_progress>".to_string());
+                        }
+                    }
+                    let targets = eng.search_symbols_in_snapshot(&symbol, 20);
+                    let mut seen = std::collections::HashSet::new();
+                    let mut refs = Vec::new();
+                    for t in &targets {
+                        for caller in eng.callers(t.id, 1) {
+                            let key = (
+                                caller.file_path.clone(),
+                                caller.start_line,
+                                caller.name.clone(),
+                            );
+                            if seen.insert(key) {
+                                refs.push(caller);
+                                if refs.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        if refs.len() >= limit {
+                            break;
+                        }
+                    }
+                    json!({ "freshness": f, "symbol": symbol, "references": refs })
                 }
                 QueryKind::SocketPath => {
                     let sock = default_socket_path(&config.project_root);
@@ -499,6 +567,33 @@ async fn main() -> Result<()> {
             } else {
                 sch_lsp::gateway::run_stdio_gateway(gw_cfg).await?;
             }
+        }
+        Commands::Treesit { action } => {
+            let out = match action {
+                TreesitAction::Status { dir } => {
+                    let target_dir = dir.unwrap_or_else(treesit::default_treesit_dir);
+                    let installed = treesit::list_installed_grammars(&target_dir)?;
+                    json!({
+                        "dir": target_dir,
+                        "installed": installed,
+                        "catalog": treesit::GRAMMAR_CATALOG
+                    })
+                }
+                TreesitAction::Ensure { langs, dir, force } => {
+                    let target_dir = dir.unwrap_or_else(treesit::default_treesit_dir);
+                    let mut results = Vec::with_capacity(langs.len());
+                    for lang in &langs {
+                        results.push(treesit::ensure_grammar(&target_dir, lang, force)?);
+                    }
+                    json!({ "dir": target_dir, "ensured": results })
+                }
+                TreesitAction::Remove { lang, dir } => {
+                    let target_dir = dir.unwrap_or_else(treesit::default_treesit_dir);
+                    let removed = treesit::remove_grammar(&target_dir, &lang)?;
+                    json!({ "dir": target_dir, "lang": lang, "removed": removed })
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
     }
     Ok(())

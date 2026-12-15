@@ -1,7 +1,7 @@
 ;;; scheherazade.el --- Bidirectional Emacs bridge for Scheherazade MCP -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.1.5
+;; Version: 0.2.1
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, lsp, mcp, ediff, magit, xref
 
@@ -251,7 +251,7 @@ without extracting an archive, updates `scheherazade-binary', and adds
         (delete-file tmp-file)))))
 
 ;;;###autoload
-(defconst scheherazade-required-version "0.2.0"
+(defconst scheherazade-required-version "0.2.1"
   "Minimum `scheherazade' CLI version required by this Elisp package.")
 
 (defvar scheherazade--verified-bin-stamp nil
@@ -569,21 +569,32 @@ When FORCE is nil, skips redundant identical payloads."
             syms)))
 
 (cl-defmethod xref-backend-references ((_backend (eql scheherazade)) identifier)
-  "Lookup IDENTIFIER callers/impact from Scheherazade context graph."
+  "Lookup IDENTIFIER 1-hop callers from Scheherazade context graph."
   (let* ((root (scheherazade--project-root))
-         (res (scheherazade--cli-json "query" "impact" identifier))
-         (reports (plist-get res :reports))
-         (items '()))
-    (dolist (rep reports)
-      (dolist (sym (plist-get rep :affected_symbols))
-        (push (xref-make
-               (plist-get sym :fqname)
+         (res (scheherazade--cli-json "query" "references" identifier))
+         (refs (plist-get res :references)))
+    (mapcar (lambda (sym)
+              (xref-make
+               (or (plist-get sym :fqname) (plist-get sym :name))
                (xref-make-file-location
                 (expand-file-name (plist-get sym :file_path) root)
                 (or (plist-get sym :start_line) 1)
-                0))
-              items)))
-    (nreverse items)))
+                0)))
+            refs)))
+
+(cl-defmethod xref-backend-apropos ((_backend (eql scheherazade)) pattern)
+  "Search project-wide Tree-sitter symbols matching PATTERN without LSP."
+  (let* ((root (scheherazade--project-root))
+         (res (scheherazade--cli-json "query" "symbol" pattern))
+         (syms (plist-get res :symbols)))
+    (mapcar (lambda (s)
+              (xref-make
+               (or (plist-get s :signature) (plist-get s :fqname))
+               (xref-make-file-location
+                (expand-file-name (plist-get s :file_path) root)
+                (or (plist-get s :start_line) 1)
+                0)))
+            syms)))
 
 ;;;###autoload
 (defun scheherazade-enable-xref ()
@@ -851,6 +862,56 @@ Automatically syncs the SQLite code index on `textDocument/didSave'."
     args))
 
 ;;;###autoload
+(defun scheherazade-treesit-status ()
+  "Display installed Emacs Tree-sitter grammars managed by Scheherazade."
+  (interactive)
+  (let* ((dir (expand-file-name "tree-sitter" user-emacs-directory))
+         (res (scheherazade--cli-json "treesit" "status" "--dir" dir))
+         (installed (plist-get res :installed))
+         (names (mapcar (lambda (g) (plist-get g :lang)) installed)))
+    (message "Scheherazade treesit (%s): %d installed [%s]"
+             dir (length names) (string-join names ", "))))
+
+;;;###autoload
+(defun scheherazade-treesit-ensure-async (langs &optional callback)
+  "Asynchronously compile/install Tree-sitter grammar(s) LANGS into Emacs.
+Installs into `tree-sitter/' under `user-emacs-directory' and calls CALLBACK."
+  (interactive
+   (list (split-string (read-string "Tree-sitter language(s) (space-separated): ")
+                       nil t)))
+  (let* ((lang-list (if (listp langs) langs (list langs)))
+         (bin (scheherazade-ensure-binary))
+         (dir (expand-file-name "tree-sitter" user-emacs-directory))
+         (buf (get-buffer-create " *scheherazade-treesit-ensure*")))
+    (message "Scheherazade: ensuring tree-sitter grammar(s) %s..."
+             (string-join lang-list ", "))
+    (make-process
+     :name (format "scheherazade-treesit-%s" (string-join lang-list ","))
+     :buffer buf
+     :command (append (list bin "treesit" "ensure" "--dir" dir) lang-list)
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((ok (and (eq (process-status proc) 'exit)
+                        (zerop (process-exit-status proc)))))
+           (message "Scheherazade: tree-sitter %s %s"
+                    (string-join lang-list ", ")
+                    (if ok "ready" "failed (see *scheherazade-treesit-ensure*)"))
+           (when (functionp callback)
+             (funcall callback ok))))))))
+
+;;;###autoload
+(defun scheherazade-treesit-remove (lang)
+  "Remove installed Tree-sitter grammar LANG from `user-emacs-directory'."
+  (interactive "sRemove tree-sitter language: ")
+  (let* ((dir (expand-file-name "tree-sitter" user-emacs-directory))
+         (res (scheherazade--cli-json "treesit" "remove" "--dir" dir lang)))
+    (if (eq (plist-get res :removed) t)
+        (message "Scheherazade: removed tree-sitter grammar %s." lang)
+      (message "Scheherazade: tree-sitter grammar %s was not installed." lang))))
+
+;;;###autoload
 (defun scheherazade-ensure-lsp-for-buffer ()
   "Auto-install the Mason LSP for current `major-mode' and start eglot/lsp."
   (interactive)
@@ -888,6 +949,7 @@ Automatically syncs the SQLite code index on `textDocument/didSave'."
               ("r" "Reject active ediff" scheherazade-ediff-reject)]
              ["Mason & Binary"
               ("M" "Mason package list" scheherazade-mason-list)
+              ("T" "Tree-sitter grammar status" scheherazade-treesit-status)
               ("L" "Ensure LSP for buffer" scheherazade-ensure-lsp-for-buffer)
               ("B" "Install/upgrade binary" scheherazade-install-binary)
               ("C" "Auto-connect project socket" scheherazade-auto-connect-project)]]))
