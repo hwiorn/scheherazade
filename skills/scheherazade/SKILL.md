@@ -1,28 +1,25 @@
 ---
 name: scheherazade
-description: High-speed Rust + SQLite + mason-lsp + Emacs semantic code/document MCP server. Use for token-efficient symbol exploration, context-graph impact analysis, syntax-checked atomic edits (--rev), multi-format document search (MD/Org/PDF/DOCX/PPTX/XLSX/HWPX/HWP), on-demand mason-lsp references/rename, and Emacs ediff/SVG/HTML/Org visualization.
+description: High-speed Rust + SQLite + Tree-sitter + Mason-LSP + LSP Gateway + Emacs MCP server for token-minimal code navigation, call-graph blast-radius analysis, dynamic multi-language AST indexing, atomic syntax-gated symbol editing, and document indexing.
 ---
 
-# Scheherazade MCP Workflow
+# Scheherazade MCP Skill
 
-## Core Token-Saving Sequence
+Use `scheherazade` MCP tools instead of reading large source files verbatim or shelling out to ad-hoc grep/find chains.
 
-1. **Orient without reading whole files**
-   - Call `get_symbols_overview(file_path)` first to get signatures, line ranges, and the file `rev`.
-   - Use `locate_and_expand(action="locate", query=...)` followed by `locate_and_expand(action="expand", id="L1", context_lines=8)` for progressive disclosure.
-2. **Targeted Symbol Retrieval with Deduplication**
-   - Call `find_symbol(query, include_body=true)` — `include_seen` defaults to `false`, omitting unchanged symbols already viewed in this session (`<--removed duplicated-->`).
-   - Follow inline `cot_anchor.callers` / `cot_anchor.callees` instead of running blind grep loops.
-3. **Graph & Blast-Radius Analysis**
-   - Call `query_graph(mode="callers|callees|shortest_path|subgraph|god_nodes")` or `analyze_impact(symbol_id, depth=3)` before refactoring to see affected files and Tarjan dependency cycles.
-4. **On-Demand `mason-lsp` Precision**
-   - Call `find_referencing_symbols` or `rename_symbol` when compiler-grade cross-file type resolution is required. Scheherazade automatically installs missing LSPs into `~/.local/share/nvim/mason` (shared with Neovim & Emacs) and shuts idle LSPs down after 15 minutes.
-5. **Safe Atomic Edits (`--rev` + Syntax Gate)**
-   - Pass the `rev` returned by `get_symbols_overview` or `find_symbol` to `replace_symbol_body`, `insert_before_symbol`, or `insert_after_symbol`. Edits are validated with `tree-sitter` before commit and fail cleanly on `rev` conflict.
-6. **Multi-Format Documents & Logs**
-   - Use `search_documents(query)` to search Markdown, Org, PDF, DOCX, PPTX, XLSX, HWPX, and HWP files on a unified line coordinate system.
-   - Use `slim_log(raw_log)` on noisy build/test output to pin the primary project `file:line` fault to Line 1.
-7. **Emacs & Interactive Visualization**
-   - Use `emacs_get_context` to inspect the user's live Emacs buffer/cursor/region.
-   - Use `emacs_ediff_review` to present proposed edits in Emacs `ediff` and receive approve/reject decisions.
-   - Use `render_view(format="svg"|"org"|"html")` for SVG graphs, Org reports, or the on-demand Rust interactive HTML/JS dashboard.
+## Core Workflow
+
+1. **Orient & index (lock-free TTL)** — Call `get_project_overview` or `index_project` (skips redundant re-indexing within TTL; non-blocking `try_lock`).
+2. **Search symbols compactly** — Use `find_symbol` (supports exact/prefix/regex + limit) and `get_symbol_body` instead of reading whole files. Already-seen symbols are deduplicated per session (`symbols_seen`).
+3. **Trace blast radius & callers** — Use `analyze_impact` (capped BFS + Tarjan SCC cycles), `trace_call_path`, and `find_references` (SQLite index + optional Mason LSP fusion).
+4. **Edit safely (atomic + syntax-gated)** — Read current `rev` from `get_symbol_body`, then call `replace_symbol_body` or `insert_relative_to_symbol`. Edits check BLAKE3 `rev` and Tree-sitter syntax before writing atomically.
+5. **Docs & slim logs** — Use `search_docs` for PDF/DOCX/PPTX/XLSX/HWP/HWPX/Org/Markdown, and `slim_log` to pin the first fault frame and fold repetitive build/test noise.
+6. **Emacs & visual graphs** — Use `emacs_get_context`, `emacs_open_location`, `emacs_show_ediff`, `render_plan_or_graph` (SVG/Org/interactive HTML), and `open_dashboard`.
+
+## Mason LSP, Unified LSP Gateway & Tree-sitter
+
+- **Zero-config LSPs**: Call `ensure_lsp` or `scheherazade mason ensure <pkg>` (shares `~/.local/share/nvim/mason` with Neovim/Emacs; also supports `uninstall`, `upgrade`, `status`, `sync`).
+- **Unified LSP Gateway**: `scheherazade lsp-gateway --backend-json '[...]'` multiplexes multiple LSP servers over one stdio/UDS connection, merges per-URI diagnostics, and syncs the SQLite index on `didSave`.
+- **75+ Language Tree-sitter & Dynamic AST**:
+  - 6 compiled-in AST grammars (`rust`, `python`, `js/jsx`, `ts/tsx`, `go`, `ruby`) + **runtime dynamic loading** of any installed `libtree-sitter-<lang>.{dylib,so,dll}` from `SCHEHERAZADE_TREESIT_DIR` or Emacs `tree-sitter/`.
+  - Manage grammars via `scheherazade treesit status`, `ensure <lang...>` / `ensure --all` / `ensure <lang> --repo <url> [--rev <ref>] [--subdir <dir>]`, and `remove <lang>`.

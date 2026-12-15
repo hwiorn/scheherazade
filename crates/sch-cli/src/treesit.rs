@@ -26,82 +26,19 @@ pub struct GrammarStatus {
     pub size_bytes: u64,
 }
 
+/// Curated catalog of Tree-sitter grammars covering full `treesit-auto` parity (62) plus
+/// Emacs/web/ML/functional extras (75 total). Custom grammars can also be built via
+/// `--repo`, `--rev`, and `--subdir`.
 pub const GRAMMAR_CATALOG: &[GrammarSpec] = &[
     GrammarSpec {
-        lang: "rust",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-rust",
+        lang: "astro",
+        repo_url: "https://github.com/virchau13/tree-sitter-astro",
         revision: None,
         src_subdir: "src",
     },
     GrammarSpec {
-        lang: "python",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-python",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "javascript",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-javascript",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "typescript",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-typescript",
-        revision: None,
-        src_subdir: "typescript/src",
-    },
-    GrammarSpec {
-        lang: "tsx",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-typescript",
-        revision: None,
-        src_subdir: "tsx/src",
-    },
-    GrammarSpec {
-        lang: "go",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-go",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "ruby",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-ruby",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "c",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-c",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "cpp",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-cpp",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "java",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-java",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "json",
-        repo_url: "https://github.com/tree-sitter/tree-sitter-json",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "yaml",
-        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-yaml",
-        revision: None,
-        src_subdir: "src",
-    },
-    GrammarSpec {
-        lang: "toml",
-        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-toml",
+        lang: "awk",
+        repo_url: "https://github.com/Beaglefoot/tree-sitter-awk",
         revision: None,
         src_subdir: "src",
     },
@@ -112,8 +49,146 @@ pub const GRAMMAR_CATALOG: &[GrammarSpec] = &[
         src_subdir: "src",
     },
     GrammarSpec {
+        lang: "bibtex",
+        repo_url: "https://github.com/latex-lsp/tree-sitter-bibtex",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "blueprint",
+        repo_url: "https://github.com/huanie/tree-sitter-blueprint",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "c",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-c",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "c-sharp",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-c-sharp",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "clojure",
+        repo_url: "https://github.com/sogaiu/tree-sitter-clojure",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "cmake",
+        repo_url: "https://github.com/uyha/tree-sitter-cmake",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "cobol",
+        repo_url: "https://github.com/yutaro-sakamoto/tree-sitter-cobol",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "commonlisp",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-commonlisp",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "cpp",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-cpp",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
         lang: "css",
         repo_url: "https://github.com/tree-sitter/tree-sitter-css",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "dart",
+        repo_url: "https://github.com/UserNobody14/tree-sitter-dart",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "dockerfile",
+        repo_url: "https://github.com/camdencheek/tree-sitter-dockerfile",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "elisp",
+        repo_url: "https://github.com/Wilfred/tree-sitter-elisp",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "elixir",
+        repo_url: "https://github.com/elixir-lang/tree-sitter-elixir",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "erlang",
+        repo_url: "https://github.com/WhatsApp/tree-sitter-erlang",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "gitcommit",
+        repo_url: "https://github.com/gbprod/tree-sitter-gitcommit",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "glsl",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-glsl",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "go",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-go",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "gomod",
+        repo_url: "https://github.com/camdencheek/tree-sitter-go-mod",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "gowork",
+        repo_url: "https://github.com/omertuc/tree-sitter-go-work",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "graphql",
+        repo_url: "https://github.com/bkegley/tree-sitter-graphql",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "haskell",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-haskell",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "hcl",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-hcl",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "heex",
+        repo_url: "https://github.com/phoenixframework/tree-sitter-heex",
         revision: None,
         src_subdir: "src",
     },
@@ -124,18 +199,300 @@ pub const GRAMMAR_CATALOG: &[GrammarSpec] = &[
         src_subdir: "src",
     },
     GrammarSpec {
-        lang: "elisp",
-        repo_url: "https://github.com/Wilfred/tree-sitter-elisp",
+        lang: "hyprlang",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-hyprlang",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "janet-simple",
+        repo_url: "https://github.com/sogaiu/tree-sitter-janet-simple",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "java",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-java",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "javascript",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-javascript",
+        revision: Some("master"),
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "json",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-json",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "julia",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-julia",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "kotlin",
+        repo_url: "https://github.com/fwcd/tree-sitter-kotlin",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "latex",
+        repo_url: "https://github.com/latex-lsp/tree-sitter-latex",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "lua",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-lua",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "magik",
+        repo_url: "https://github.com/krn-robin/tree-sitter-magik",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "make",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-make",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "markdown",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-markdown",
+        revision: None,
+        src_subdir: "tree-sitter-markdown/src",
+    },
+    GrammarSpec {
+        lang: "markdown-inline",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-markdown",
+        revision: None,
+        src_subdir: "tree-sitter-markdown-inline/src",
+    },
+    GrammarSpec {
+        lang: "nix",
+        repo_url: "https://github.com/nix-community/tree-sitter-nix",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "nu",
+        repo_url: "https://github.com/nushell/tree-sitter-nu",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "ocaml",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-ocaml",
+        revision: None,
+        src_subdir: "grammars/ocaml/src",
+    },
+    GrammarSpec {
+        lang: "ocaml-interface",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-ocaml",
+        revision: None,
+        src_subdir: "grammars/interface/src",
+    },
+    GrammarSpec {
+        lang: "org",
+        repo_url: "https://github.com/milisims/tree-sitter-org",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "perl",
+        repo_url: "https://github.com/ganezdragon/tree-sitter-perl",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "php",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-php",
+        revision: None,
+        src_subdir: "php/src",
+    },
+    GrammarSpec {
+        lang: "prisma",
+        repo_url: "https://github.com/victorhqc/tree-sitter-prisma",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "proto",
+        repo_url: "https://github.com/mitchellh/tree-sitter-proto",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "python",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-python",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "r",
+        repo_url: "https://github.com/r-lib/tree-sitter-r",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "ruby",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-ruby",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "rust",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-rust",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "scala",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-scala",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "scheme",
+        repo_url: "https://github.com/6cdh/tree-sitter-scheme",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "scss",
+        repo_url: "https://github.com/serenadeai/tree-sitter-scss",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "solidity",
+        repo_url: "https://github.com/JoranHonig/tree-sitter-solidity",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "sql",
+        repo_url: "https://github.com/DerekStride/tree-sitter-sql",
+        revision: Some("gh-pages"),
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "surface",
+        repo_url: "https://github.com/connorlay/tree-sitter-surface",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "svelte",
+        repo_url: "https://github.com/Himujjal/tree-sitter-svelte",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "swift",
+        repo_url: "https://github.com/alex-pinkus/tree-sitter-swift",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "toml",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-toml",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "tsx",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-typescript",
+        revision: Some("master"),
+        src_subdir: "tsx/src",
+    },
+    GrammarSpec {
+        lang: "typescript",
+        repo_url: "https://github.com/tree-sitter/tree-sitter-typescript",
+        revision: Some("master"),
+        src_subdir: "typescript/src",
+    },
+    GrammarSpec {
+        lang: "typespec",
+        repo_url: "https://github.com/happenslol/tree-sitter-typespec",
+        revision: Some("main"),
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "typst",
+        repo_url: "https://github.com/uben0/tree-sitter-typst",
+        revision: Some("master"),
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "verilog",
+        repo_url: "https://github.com/gmlarumbe/tree-sitter-systemverilog",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "vhdl",
+        repo_url: "https://github.com/alemuller/tree-sitter-vhdl",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "vue",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-vue",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "wast",
+        repo_url: "https://github.com/wasm-lsp/tree-sitter-wasm",
+        revision: None,
+        src_subdir: "wast/src",
+    },
+    GrammarSpec {
+        lang: "wat",
+        repo_url: "https://github.com/wasm-lsp/tree-sitter-wasm",
+        revision: None,
+        src_subdir: "wat/src",
+    },
+    GrammarSpec {
+        lang: "wgsl",
+        repo_url: "https://github.com/mehmetoguzderin/tree-sitter-wgsl",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "yaml",
+        repo_url: "https://github.com/tree-sitter-grammars/tree-sitter-yaml",
+        revision: None,
+        src_subdir: "src",
+    },
+    GrammarSpec {
+        lang: "zig",
+        repo_url: "https://github.com/maxxnino/tree-sitter-zig",
         revision: None,
         src_subdir: "src",
     },
 ];
 
 pub fn default_treesit_dir() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("SCHEHERAZADE_TREESIT_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        return PathBuf::from(env_dir);
+    if let Ok(env_dir) = std::env::var("SCHEHERAZADE_TREESIT_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && !trimmed.eq_ignore_ascii_case("off")
+            && trimmed != "0"
+            && let Some(first) = std::env::split_paths(trimmed).find(|p| !p.as_os_str().is_empty())
+        {
+            return first;
+        }
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -222,11 +579,70 @@ pub fn remove_grammar(dir: &Path, lang: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<GrammarStatus> {
+fn validate_repo_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || !(trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("ssh://")
+            || trimmed.starts_with("git@")
+            || trimmed.starts_with("file://"))
+    {
+        bail!(
+            "invalid grammar repository URL '{url}': expected https://, http://, ssh://, git@, or file://"
+        );
+    }
+    Ok(())
+}
+
+fn validate_revision(rev: &str) -> Result<()> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        bail!("invalid git revision '{rev}'");
+    }
+    Ok(())
+}
+
+fn validate_src_subdir(subdir: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    let p = Path::new(subdir);
+    if subdir.trim().is_empty() || p.is_absolute() {
+        bail!("invalid grammar source subdir '{subdir}'");
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("grammar source subdir must stay inside repo: '{subdir}'");
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        clean.push("src");
+    }
+    Ok(clean)
+}
+
+pub fn ensure_grammar_with_override(
+    dir: &Path,
+    lang: &str,
+    force_rebuild: bool,
+    repo_override: Option<&str>,
+    rev_override: Option<&str>,
+    subdir_override: Option<&str>,
+) -> Result<GrammarStatus> {
     let fname = grammar_filename(lang)?;
     fs::create_dir_all(dir)?;
     let dest = dir.join(&fname);
-    if !force_rebuild && dest.is_file() {
+    let has_override =
+        repo_override.is_some() || rev_override.is_some() || subdir_override.is_some();
+    if !force_rebuild && !has_override && dest.is_file() {
         let meta = fs::metadata(&dest)?;
         if meta.len() > 0 {
             return Ok(GrammarStatus {
@@ -237,11 +653,27 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
         }
     }
 
-    let spec = lookup_grammar(lang).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unsupported tree-sitter language '{lang}' (run `scheherazade treesit status` to see catalog)"
-        )
-    })?;
+    let catalog_spec = lookup_grammar(lang);
+    let repo_url: &str = match (repo_override, catalog_spec) {
+        (Some(url), _) => url,
+        (None, Some(spec)) => spec.repo_url,
+        (None, None) => {
+            bail!(
+                "unsupported tree-sitter language '{lang}' (run `scheherazade treesit status` to see the {} built-in grammars, or pass `--repo <url>`)",
+                GRAMMAR_CATALOG.len()
+            );
+        }
+    };
+    let revision: Option<&str> = rev_override.or_else(|| catalog_spec.and_then(|s| s.revision));
+    let src_subdir_raw: &str = subdir_override
+        .or_else(|| catalog_spec.map(|s| s.src_subdir))
+        .unwrap_or("src");
+
+    validate_repo_url(repo_url)?;
+    if let Some(rev) = revision {
+        validate_revision(rev)?;
+    }
+    let clean_subdir = validate_src_subdir(src_subdir_raw)?;
 
     // Clone and compile in an isolated temp directory WITHOUT holding any directory-wide lock
     // so concurrent grammar queries or removals of other languages are never blocked.
@@ -251,22 +683,65 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
     let repo_dir = tmp_work.path().join("repo");
 
     let mut clone = Command::new("git");
-    clone.args(["clone", "--depth", "1", spec.repo_url]);
-    if let Some(rev) = spec.revision {
+    clone.args(["clone", "--depth", "1"]);
+    if let Some(rev) = revision {
         clone.args(["--branch", rev]);
     }
-    clone.arg(&repo_dir);
+    clone.arg("--").arg(repo_url).arg(&repo_dir);
     let clone_out = clone
         .output()
         .context("failed to run `git clone` for tree-sitter grammar")?;
     if !clone_out.status.success() {
-        bail!(
-            "git clone failed for '{lang}': {}",
-            String::from_utf8_lossy(&clone_out.stderr).trim()
-        );
+        if let Some(rev) = revision {
+            // `--branch` only accepts branches/tags; fall back to shallow fetch for commit SHAs.
+            let _ = fs::remove_dir_all(&repo_dir);
+            let mut fallback = Command::new("git");
+            fallback
+                .args(["clone", "--depth", "1", "--"])
+                .arg(repo_url)
+                .arg(&repo_dir);
+            let fb_out = fallback
+                .output()
+                .context("failed to run fallback `git clone` for tree-sitter grammar")?;
+            if !fb_out.status.success() {
+                bail!(
+                    "git clone failed for '{lang}': {}",
+                    String::from_utf8_lossy(&fb_out.stderr).trim()
+                );
+            }
+            let fetch_out = Command::new("git")
+                .args(["-C"])
+                .arg(&repo_dir)
+                .args(["fetch", "--depth", "1", "origin", rev])
+                .output()
+                .context("failed to fetch pinned revision for tree-sitter grammar")?;
+            if !fetch_out.status.success() {
+                bail!(
+                    "git fetch failed for '{lang}' revision '{rev}': {}",
+                    String::from_utf8_lossy(&fetch_out.stderr).trim()
+                );
+            }
+            let co_out = Command::new("git")
+                .args(["-C"])
+                .arg(&repo_dir)
+                .args(["checkout", "FETCH_HEAD"])
+                .output()
+                .context("failed to checkout pinned revision for tree-sitter grammar")?;
+            if !co_out.status.success() {
+                bail!(
+                    "git checkout failed for '{lang}' revision '{rev}': {}",
+                    String::from_utf8_lossy(&co_out.stderr).trim()
+                );
+            }
+        } else {
+            bail!(
+                "git clone failed for '{lang}': {}",
+                String::from_utf8_lossy(&clone_out.stderr).trim()
+            );
+        }
     }
 
-    let src_dir = repo_dir.join(spec.src_subdir);
+    let src_dir = repo_dir.join(&clean_subdir);
     let parser_c = src_dir.join("parser.c");
     if !parser_c.is_file() {
         bail!("parser.c not found at '{}'", parser_c.display());
@@ -421,13 +896,52 @@ mod tests {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].lang, "rust");
 
-        // ensure_grammar returns immediately when non-empty library already exists
-        let ensured = ensure_grammar(dir.path(), "rust", false).unwrap();
+        // ensure_grammar_with_override returns immediately when non-empty library already exists
+        let ensured =
+            ensure_grammar_with_override(dir.path(), "rust", false, None, None, None).unwrap();
         assert_eq!(ensured.lang, "rust");
         assert_eq!(ensured.size_bytes, 15);
 
         assert!(remove_grammar(dir.path(), "rust").unwrap());
         assert!(!remove_grammar(dir.path(), "rust").unwrap());
         assert!(list_installed_grammars(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_has_75_plus_unique_valid_grammars_and_blocks_unsafe_overrides() {
+        assert!(GRAMMAR_CATALOG.len() >= 75);
+        let mut seen = std::collections::HashSet::new();
+        for spec in GRAMMAR_CATALOG {
+            assert!(
+                validate_lang_name(spec.lang).is_ok(),
+                "invalid catalog lang: {}",
+                spec.lang
+            );
+            assert!(
+                seen.insert(spec.lang),
+                "duplicate catalog lang: {}",
+                spec.lang
+            );
+            assert!(
+                validate_repo_url(spec.repo_url).is_ok(),
+                "invalid catalog repo URL for {}: {}",
+                spec.lang,
+                spec.repo_url
+            );
+            if let Some(rev) = spec.revision {
+                assert!(validate_revision(rev).is_ok());
+            }
+            assert!(validate_src_subdir(spec.src_subdir).is_ok());
+        }
+
+        // Security checks for custom overrides
+        assert!(validate_repo_url("--upload-pack=evil").is_err());
+        assert!(validate_repo_url("ftp://example.com/repo").is_err());
+        assert!(validate_repo_url("https://github.com/example/tree-sitter-foo").is_ok());
+        assert!(validate_revision("--evil").is_err());
+        assert!(validate_revision("v0.23.0").is_ok());
+        assert!(validate_src_subdir("../escape").is_err());
+        assert!(validate_src_subdir("/etc/passwd").is_err());
+        assert!(validate_src_subdir("grammars/ocaml/src").is_ok());
     }
 }

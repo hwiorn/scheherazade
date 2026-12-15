@@ -1,7 +1,7 @@
 ;;; scheherazade.el --- Bidirectional Emacs bridge for Scheherazade MCP -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.2.1
+;; Version: 0.2.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, lsp, mcp, ediff, magit, xref
 
@@ -306,11 +306,27 @@ Rejects prerelease versions (e.g. `0.2.0-rc.1') before the required release."
          (project-root proj))
        default-directory)))
 
+(defun scheherazade--treesit-dir ()
+  "Return the active Emacs Tree-sitter grammar directory."
+  (let* ((raw (getenv "SCHEHERAZADE_TREESIT_DIR"))
+         (trimmed (and raw (string-trim raw)))
+         (disabled (and trimmed
+                        (member (downcase trimmed) '("" "none" "off" "0"))))
+         (first-dir (and trimmed (not disabled)
+                         (car (split-string trimmed path-separator t)))))
+    (or first-dir
+        (expand-file-name "tree-sitter" user-emacs-directory))))
+
 (defun scheherazade--cli-json (&rest args)
   "Run `scheherazade' CLI with ARGS for current project and parse JSON output."
   (let* ((bin (scheherazade-ensure-binary))
          (root (scheherazade--project-root))
-         (full-args (append (list "--project" root "--json") args)))
+         (full-args (append (list "--project" root "--json") args))
+         (process-environment
+          (if (getenv "SCHEHERAZADE_TREESIT_DIR")
+              process-environment
+            (cons (format "SCHEHERAZADE_TREESIT_DIR=%s" (scheherazade--treesit-dir))
+                  process-environment))))
     (with-temp-buffer
       (let ((exit (apply #'call-process bin nil t nil full-args)))
         (unless (zerop exit)
@@ -865,12 +881,13 @@ Automatically syncs the SQLite code index on `textDocument/didSave'."
 (defun scheherazade-treesit-status ()
   "Display installed Emacs Tree-sitter grammars managed by Scheherazade."
   (interactive)
-  (let* ((dir (expand-file-name "tree-sitter" user-emacs-directory))
+  (let* ((dir (scheherazade--treesit-dir))
          (res (scheherazade--cli-json "treesit" "status" "--dir" dir))
          (installed (plist-get res :installed))
+         (catalog (plist-get res :catalog))
          (names (mapcar (lambda (g) (plist-get g :lang)) installed)))
-    (message "Scheherazade treesit (%s): %d installed [%s]"
-             dir (length names) (string-join names ", "))))
+    (message "Scheherazade treesit (%s): %d/%d installed [%s]"
+             dir (length names) (length catalog) (string-join names ", "))))
 
 ;;;###autoload
 (defun scheherazade-treesit-ensure-async (langs &optional callback)
@@ -881,7 +898,7 @@ Installs into `tree-sitter/' under `user-emacs-directory' and calls CALLBACK."
                        nil t)))
   (let* ((lang-list (if (listp langs) langs (list langs)))
          (bin (scheherazade-ensure-binary))
-         (dir (expand-file-name "tree-sitter" user-emacs-directory))
+         (dir (scheherazade--treesit-dir))
          (buf (get-buffer-create " *scheherazade-treesit-ensure*")))
     (message "Scheherazade: ensuring tree-sitter grammar(s) %s..."
              (string-join lang-list ", "))
@@ -902,10 +919,67 @@ Installs into `tree-sitter/' under `user-emacs-directory' and calls CALLBACK."
              (funcall callback ok))))))))
 
 ;;;###autoload
+(defun scheherazade-treesit-ensure-all-async (&optional callback)
+  "Asynchronously install all built-in catalog Tree-sitter grammars into Emacs."
+  (interactive)
+  (let* ((bin (scheherazade-ensure-binary))
+         (dir (scheherazade--treesit-dir))
+         (buf (get-buffer-create " *scheherazade-treesit-ensure*")))
+    (message "Scheherazade: ensuring all catalog tree-sitter grammars into %s..." dir)
+    (make-process
+     :name "scheherazade-treesit-all"
+     :buffer buf
+     :command (list bin "treesit" "ensure" "--all" "--dir" dir)
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((ok (and (eq (process-status proc) 'exit)
+                        (zerop (process-exit-status proc)))))
+           (message "Scheherazade: tree-sitter --all %s"
+                    (if ok "completed" "finished with errors (see *scheherazade-treesit-ensure*)"))
+           (when (functionp callback)
+             (funcall callback ok))))))))
+
+;;;###autoload
+(defun scheherazade-treesit-ensure-custom-async (lang repo &optional rev subdir callback)
+  "Asynchronously compile/install custom Tree-sitter grammar LANG from REPO.
+Optional REV pins a git branch/tag/commit and SUBDIR sets the `parser.c' path."
+  (interactive
+   (list (read-string "Tree-sitter language name: ")
+         (read-string "Git repository URL: ")
+         (let ((r (read-string "Git rev/branch (optional): ")))
+           (unless (string-empty-p r) r))
+         (let ((s (read-string "Source subdir (default src): ")))
+           (unless (string-empty-p s) s))))
+  (let* ((bin (scheherazade-ensure-binary))
+         (dir (scheherazade--treesit-dir))
+         (buf (get-buffer-create " *scheherazade-treesit-ensure*"))
+         (cmd (append (list bin "treesit" "ensure" "--force" "--dir" dir "--repo" repo)
+                      (when rev (list "--rev" rev))
+                      (when subdir (list "--subdir" subdir))
+                      (list lang))))
+    (message "Scheherazade: ensuring custom tree-sitter grammar %s from %s..." lang repo)
+    (make-process
+     :name (format "scheherazade-treesit-%s" lang)
+     :buffer buf
+     :command cmd
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((ok (and (eq (process-status proc) 'exit)
+                        (zerop (process-exit-status proc)))))
+           (message "Scheherazade: custom tree-sitter %s %s"
+                    lang (if ok "ready" "failed (see *scheherazade-treesit-ensure*)"))
+           (when (functionp callback)
+             (funcall callback ok))))))))
+
+;;;###autoload
 (defun scheherazade-treesit-remove (lang)
   "Remove installed Tree-sitter grammar LANG from `user-emacs-directory'."
   (interactive "sRemove tree-sitter language: ")
-  (let* ((dir (expand-file-name "tree-sitter" user-emacs-directory))
+  (let* ((dir (scheherazade--treesit-dir))
          (res (scheherazade--cli-json "treesit" "remove" "--dir" dir lang)))
     (if (eq (plist-get res :removed) t)
         (message "Scheherazade: removed tree-sitter grammar %s." lang)
@@ -983,6 +1057,9 @@ Installs into `tree-sitter/' under `user-emacs-directory' and calls CALLBACK."
   (if scheherazade-mode
       (progn
         (scheherazade-setup-mason-path)
+        (unless (getenv "SCHEHERAZADE_TREESIT_DIR")
+          (setenv "SCHEHERAZADE_TREESIT_DIR"
+                  (expand-file-name "tree-sitter" user-emacs-directory)))
         (add-hook 'window-buffer-change-functions
                   #'scheherazade--on-window-buffer-change)
         (add-hook 'prog-mode-hook #'scheherazade-enable-xref)

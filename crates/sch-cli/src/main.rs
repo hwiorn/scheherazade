@@ -144,12 +144,23 @@ enum TreesitAction {
     },
     /// Ensure one or more Tree-sitter grammars are compiled and installed
     Ensure {
-        #[arg(required = true)]
         langs: Vec<String>,
+        /// Install all built-in catalog grammars
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         dir: Option<PathBuf>,
         #[arg(long)]
         force: bool,
+        /// Override upstream git repository URL (requires exactly one language)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Override git branch, tag, or commit SHA (requires exactly one language)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Override relative path to parser.c directory inside repo (default: src)
+        #[arg(long)]
+        subdir: Option<String>,
     },
     /// Remove an installed Tree-sitter grammar library
     Remove {
@@ -602,13 +613,67 @@ async fn main() -> Result<()> {
                         "catalog": treesit::GRAMMAR_CATALOG
                     })
                 }
-                TreesitAction::Ensure { langs, dir, force } => {
+                TreesitAction::Ensure {
+                    langs,
+                    all,
+                    dir,
+                    force,
+                    repo,
+                    rev,
+                    subdir,
+                } => {
                     let target_dir = dir.unwrap_or_else(treesit::default_treesit_dir);
-                    let mut results = Vec::with_capacity(langs.len());
-                    for lang in &langs {
-                        results.push(treesit::ensure_grammar(&target_dir, lang, force)?);
+                    let has_override = repo.is_some() || rev.is_some() || subdir.is_some();
+                    if all && has_override {
+                        anyhow::bail!("--all cannot be combined with --repo/--rev/--subdir");
                     }
-                    json!({ "dir": target_dir, "ensured": results })
+                    if all && !langs.is_empty() {
+                        anyhow::bail!("--all cannot be combined with explicit language names");
+                    }
+                    if !all && langs.is_empty() {
+                        anyhow::bail!("specify one or more languages or pass --all");
+                    }
+                    if has_override && langs.len() != 1 {
+                        anyhow::bail!(
+                            "--repo/--rev/--subdir requires specifying exactly one language"
+                        );
+                    }
+                    let target_langs: Vec<String> = if all {
+                        treesit::GRAMMAR_CATALOG
+                            .iter()
+                            .map(|s| s.lang.to_string())
+                            .collect()
+                    } else {
+                        langs
+                    };
+                    let mut results = Vec::with_capacity(target_langs.len());
+                    let mut failed = Vec::new();
+                    for lang in &target_langs {
+                        match treesit::ensure_grammar_with_override(
+                            &target_dir,
+                            lang,
+                            force,
+                            repo.as_deref(),
+                            rev.as_deref(),
+                            subdir.as_deref(),
+                        ) {
+                            Ok(status) => results.push(status),
+                            Err(err) if all => {
+                                failed.push(json!({ "lang": lang, "error": err.to_string() }));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    let summary = json!({
+                        "dir": target_dir,
+                        "ensured": results,
+                        "failed": failed
+                    });
+                    if !failed.is_empty() {
+                        println!("{}", serde_json::to_string_pretty(&summary)?);
+                        anyhow::bail!("{} tree-sitter grammar(s) failed to install", failed.len());
+                    }
+                    summary
                 }
                 TreesitAction::Remove { lang, dir } => {
                     let target_dir = dir.unwrap_or_else(treesit::default_treesit_dir);

@@ -12,6 +12,8 @@ sch-core = { path = "../sch-core" }
 serde.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true
+libloading.workspace = true
+dirs.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-javascript.workspace = true
 tree-sitter-python.workspace = true

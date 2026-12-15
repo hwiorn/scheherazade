@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 authors = ["Tim Lee <hwiorn@gmail.com>"]
 license = "MIT OR Apache-2.0"
@@ -49,6 +49,7 @@ quick-xml = "0.37"
 lopdf = "0.35"
 cfb = "0.11"
 tree-sitter = "0.24"
+libloading = "0.8"
 tree-sitter-rust = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-typescript = "0.23"

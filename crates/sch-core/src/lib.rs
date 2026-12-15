@@ -414,6 +414,24 @@ pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> 
 }
 
 pub fn detect_language(path: &Path) -> (FileKind, String) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match file_name.as_str() {
+        "dockerfile" | "containerfile" => return (FileKind::Config, "dockerfile".into()),
+        "makefile" | "gnumakefile" => return (FileKind::Config, "make".into()),
+        "cmakelists.txt" => return (FileKind::Config, "cmake".into()),
+        "go.mod" => return (FileKind::Config, "gomod".into()),
+        "go.work" => return (FileKind::Config, "gowork".into()),
+        "commit_editmsg" => return (FileKind::Doc, "gitcommit".into()),
+        _ => {}
+    }
+    if file_name.starts_with("dockerfile.") {
+        return (FileKind::Config, "dockerfile".into());
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -422,17 +440,64 @@ pub fn detect_language(path: &Path) -> (FileKind, String) {
     match ext.as_str() {
         "rs" => (FileKind::Code, "rust".into()),
         "py" | "pyi" => (FileKind::Code, "python".into()),
-        "ts" => (FileKind::Code, "typescript".into()),
+        "ts" | "mts" | "cts" => (FileKind::Code, "typescript".into()),
         "tsx" => (FileKind::Code, "tsx".into()),
         "js" | "mjs" | "cjs" => (FileKind::Code, "javascript".into()),
         "jsx" => (FileKind::Code, "jsx".into()),
         "go" => (FileKind::Code, "go".into()),
         "el" => (FileKind::Code, "elisp".into()),
         "c" | "h" => (FileKind::Code, "c".into()),
-        "cc" | "cpp" | "cxx" | "hpp" => (FileKind::Code, "cpp".into()),
-        "rb" => (FileKind::Code, "ruby".into()),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => (FileKind::Code, "cpp".into()),
+        "cs" => (FileKind::Code, "c-sharp".into()),
+        "rb" | "rake" | "gemspec" => (FileKind::Code, "ruby".into()),
         "java" => (FileKind::Code, "java".into()),
-        "sh" | "bash" | "zsh" => (FileKind::Code, "shell".into()),
+        "kt" | "kts" => (FileKind::Code, "kotlin".into()),
+        "scala" | "sc" => (FileKind::Code, "scala".into()),
+        "swift" => (FileKind::Code, "swift".into()),
+        "ex" | "exs" => (FileKind::Code, "elixir".into()),
+        "heex" => (FileKind::Code, "heex".into()),
+        "erl" | "hrl" => (FileKind::Code, "erlang".into()),
+        "zig" => (FileKind::Code, "zig".into()),
+        "lua" => (FileKind::Code, "lua".into()),
+        "php" => (FileKind::Code, "php".into()),
+        "dart" => (FileKind::Code, "dart".into()),
+        "hs" => (FileKind::Code, "haskell".into()),
+        "clj" | "cljs" | "cljc" | "edn" => (FileKind::Code, "clojure".into()),
+        "lisp" | "lsp" | "cl" | "asd" => (FileKind::Code, "commonlisp".into()),
+        "scm" | "ss" | "rkt" => (FileKind::Code, "scheme".into()),
+        "ml" => (FileKind::Code, "ocaml".into()),
+        "mli" => (FileKind::Code, "ocaml-interface".into()),
+        "nix" => (FileKind::Config, "nix".into()),
+        "nu" => (FileKind::Code, "nu".into()),
+        "pl" | "pm" => (FileKind::Code, "perl".into()),
+        "r" => (FileKind::Code, "r".into()),
+        "jl" => (FileKind::Code, "julia".into()),
+        "sql" => (FileKind::Code, "sql".into()),
+        "proto" => (FileKind::Code, "proto".into()),
+        "sol" => (FileKind::Code, "solidity".into()),
+        "graphql" | "gql" => (FileKind::Code, "graphql".into()),
+        "tf" | "tfvars" | "hcl" => (FileKind::Config, "hcl".into()),
+        "vue" => (FileKind::Code, "vue".into()),
+        "svelte" => (FileKind::Code, "svelte".into()),
+        "html" | "htm" => (FileKind::Code, "html".into()),
+        "css" => (FileKind::Code, "css".into()),
+        "scss" => (FileKind::Code, "scss".into()),
+        "sh" | "bash" | "zsh" => (FileKind::Code, "bash".into()),
+        "awk" => (FileKind::Code, "awk".into()),
+        "cmake" => (FileKind::Config, "cmake".into()),
+        "mk" => (FileKind::Config, "make".into()),
+        "glsl" | "vert" | "frag" | "comp" => (FileKind::Code, "glsl".into()),
+        "wgsl" => (FileKind::Code, "wgsl".into()),
+        "v" | "sv" | "svh" => (FileKind::Code, "verilog".into()),
+        "vhd" | "vhdl" => (FileKind::Code, "vhdl".into()),
+        "wat" => (FileKind::Code, "wat".into()),
+        "wast" => (FileKind::Code, "wast".into()),
+        "tsp" => (FileKind::Code, "typespec".into()),
+        "typ" => (FileKind::Doc, "typst".into()),
+        "tex" | "sty" | "cls" => (FileKind::Doc, "latex".into()),
+        "bib" => (FileKind::Doc, "bibtex".into()),
+        "cob" | "cbl" => (FileKind::Code, "cobol".into()),
+        "janet" => (FileKind::Code, "janet-simple".into()),
         "md" | "markdown" => (FileKind::Doc, "markdown".into()),
         "org" => (FileKind::Doc, "org".into()),
         "pdf" => (FileKind::Doc, "pdf".into()),
@@ -441,7 +506,10 @@ pub fn detect_language(path: &Path) -> (FileKind, String) {
         "xlsx" => (FileKind::Doc, "xlsx".into()),
         "hwpx" => (FileKind::Doc, "hwpx".into()),
         "hwp" => (FileKind::Doc, "hwp".into()),
-        "toml" | "yaml" | "yml" | "json" | "ini" => (FileKind::Config, ext),
+        "toml" | "yaml" | "yml" | "json" | "ini" => (
+            FileKind::Config,
+            if ext == "yml" { "yaml".into() } else { ext },
+        ),
         _ => (FileKind::Code, "text".into()),
     }
 }
@@ -541,5 +609,22 @@ error[E0425]: cannot find value `x` in this scope
         let first = slim.lines().next().unwrap();
         assert!(first.starts_with("[PRIMARY FAULT] error[E0425]"));
         assert!(slim.contains("folded 6 repetitive/progress lines"));
+    }
+
+    #[test]
+    fn detects_extended_languages_and_special_filenames() {
+        assert_eq!(detect_language(Path::new("Dockerfile")).1, "dockerfile");
+        assert_eq!(detect_language(Path::new("Makefile")).1, "make");
+        assert_eq!(detect_language(Path::new("CMakeLists.txt")).1, "cmake");
+        assert_eq!(detect_language(Path::new("go.mod")).1, "gomod");
+        assert_eq!(detect_language(Path::new("App.kt")).1, "kotlin");
+        assert_eq!(detect_language(Path::new("Program.cs")).1, "c-sharp");
+        assert_eq!(detect_language(Path::new("server.ex")).1, "elixir");
+        assert_eq!(detect_language(Path::new("main.zig")).1, "zig");
+        assert_eq!(detect_language(Path::new("Main.scala")).1, "scala");
+        assert_eq!(detect_language(Path::new("init.lua")).1, "lua");
+        assert_eq!(detect_language(Path::new("flake.nix")).1, "nix");
+        assert_eq!(detect_language(Path::new("deploy.sh")).1, "bash");
+        assert_eq!(detect_language(Path::new("ci.yml")).1, "yaml");
     }
 }
