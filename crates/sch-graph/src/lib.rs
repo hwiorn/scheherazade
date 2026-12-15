@@ -83,6 +83,18 @@ impl GraphEngine {
         self.file_revs.get(&file_id).map(String::as_str)
     }
 
+    /// Resolve symbols with exact `name` or `fqname` match directly from the loaded snapshot.
+    pub fn exact_symbols_in_snapshot(&self, symbol: &str) -> Vec<SymbolRecord> {
+        let mut hits: Vec<SymbolRecord> = self
+            .symbols
+            .values()
+            .filter(|s| s.name == symbol || s.fqname == symbol)
+            .cloned()
+            .collect();
+        hits.sort_by(|a, b| a.file_path.cmp(&b.file_path).then_with(|| a.id.cmp(&b.id)));
+        hits
+    }
+
     /// Resolve all symbols belonging to `rel_path` from the already-loaded snapshot.
     pub fn symbols_in_file(&self, rel_path: &str) -> Vec<SymbolRecord> {
         let mut hits: Vec<SymbolRecord> = self

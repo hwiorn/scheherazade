@@ -107,6 +107,10 @@ enum QueryKind {
         query: String,
         #[arg(long)]
         exact: bool,
+        #[arg(long)]
+        regex: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     Docs {
         query: String,
@@ -259,12 +263,31 @@ async fn main() -> Result<()> {
                     }
                     json!({ "freshness": f, "stats": stats, "savings": savings })
                 }
-                QueryKind::Symbol { query, exact } => {
+                QueryKind::Symbol {
+                    query,
+                    exact,
+                    regex,
+                    limit,
+                } => {
                     let (symbols, snap_stale) = store.with_read_snapshot(|s| {
                         if exact {
-                            s.get_symbols_by_exact_name(&query, 20)
+                            s.get_symbols_by_exact_name(&query, limit)
+                        } else if regex {
+                            let re = regex::Regex::new(&query)?;
+                            let mut hits: Vec<_> = s
+                                .all_symbols()?
+                                .into_iter()
+                                .filter(|sym| {
+                                    re.is_match(&sym.name)
+                                        || re.is_match(&sym.fqname)
+                                        || re.is_match(&sym.signature)
+                                })
+                                .take(limit)
+                                .collect();
+                            hits.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+                            Ok(hits)
                         } else {
-                            s.search_symbols(&query, 20)
+                            s.search_symbols(&query, limit)
                         }
                     })?;
                     let mut f = freshness;
@@ -341,7 +364,7 @@ async fn main() -> Result<()> {
                             f.stale_files.push("<indexing_in_progress>".to_string());
                         }
                     }
-                    let targets = eng.search_symbols_in_snapshot(&symbol, 20);
+                    let targets = eng.exact_symbols_in_snapshot(&symbol);
                     let mut seen = std::collections::HashSet::new();
                     let mut refs = Vec::new();
                     for t in &targets {

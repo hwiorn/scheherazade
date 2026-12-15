@@ -212,7 +212,7 @@ pub fn list_installed_grammars(dir: &Path) -> Result<Vec<GrammarStatus>> {
 pub fn remove_grammar(dir: &Path, lang: &str) -> Result<bool> {
     let fname = grammar_filename(lang)?;
     fs::create_dir_all(dir)?;
-    let _lock = acquire_named_lock("treesit", dir)?;
+    let _lock = acquire_named_lock(&format!("treesit-{lang}"), dir)?;
     let target = dir.join(&fname);
     if !target.exists() {
         return Ok(false);
@@ -225,7 +225,6 @@ pub fn remove_grammar(dir: &Path, lang: &str) -> Result<bool> {
 pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<GrammarStatus> {
     let fname = grammar_filename(lang)?;
     fs::create_dir_all(dir)?;
-    let _lock = acquire_named_lock("treesit", dir)?;
     let dest = dir.join(&fname);
     if !force_rebuild && dest.is_file() {
         let meta = fs::metadata(&dest)?;
@@ -244,6 +243,8 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
         )
     })?;
 
+    // Clone and compile in an isolated temp directory WITHOUT holding any directory-wide lock
+    // so concurrent grammar queries or removals of other languages are never blocked.
     let tmp_work = tempfile::tempdir_in(dir)
         .or_else(|_| tempfile::tempdir())
         .context("failed to create temp build directory for tree-sitter grammar")?;
@@ -273,20 +274,22 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
     let scanner_c = src_dir.join("scanner.c");
     let scanner_cc = src_dir.join("scanner.cc");
 
-    let tmp_lib = dir.join(format!(".{fname}.tmp-{}", std::process::id()));
-    let compile_res = compile_grammar_shared_lib(
+    let staged_lib = tmp_work.path().join(&fname);
+    compile_grammar_shared_lib(
+        tmp_work.path(),
         &src_dir,
         &parser_c,
         scanner_c.is_file().then_some(scanner_c.as_path()),
         scanner_cc.is_file().then_some(scanner_cc.as_path()),
-        &tmp_lib,
-    );
-    if let Err(e) = compile_res {
-        let _ = fs::remove_file(&tmp_lib);
-        return Err(e);
-    }
-    fs::rename(&tmp_lib, &dest).with_context(|| {
-        let _ = fs::remove_file(&tmp_lib);
+        &staged_lib,
+    )?;
+
+    // Acquire narrow per-language lock ONLY for the final atomic install rename
+    let _lock = acquire_named_lock(&format!("treesit-{lang}"), dir)?;
+    let tmp_dest = dir.join(format!(".{fname}.tmp-{}", std::process::id()));
+    fs::copy(&staged_lib, &tmp_dest)?;
+    fs::rename(&tmp_dest, &dest).with_context(|| {
+        let _ = fs::remove_file(&tmp_dest);
         format!("failed to move compiled grammar into '{}'", dest.display())
     })?;
 
@@ -299,38 +302,92 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
 }
 
 fn compile_grammar_shared_lib(
+    work_dir: &Path,
     src_dir: &Path,
     parser_c: &Path,
     scanner_c: Option<&Path>,
     scanner_cc: Option<&Path>,
     output_lib: &Path,
 ) -> Result<()> {
-    let compiler = if scanner_cc.is_some() {
-        std::env::var("CXX").unwrap_or_else(|_| "c++".to_string())
-    } else {
-        std::env::var("CC").unwrap_or_else(|_| "cc".to_string())
-    };
-    let mut cmd = Command::new(&compiler);
-    #[cfg(target_os = "macos")]
-    cmd.args(["-shared", "-fPIC", "-O2", "-dynamiclib"]);
-    #[cfg(not(target_os = "macos"))]
-    cmd.args(["-shared", "-fPIC", "-O2"]);
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".to_string());
 
-    cmd.arg("-I").arg(src_dir);
-    cmd.arg(parser_c);
-    if let Some(sc) = scanner_c {
-        cmd.arg(sc);
-    } else if let Some(scc) = scanner_cc {
-        cmd.arg(scc);
-    }
-    cmd.arg("-o").arg(output_lib);
-
-    let out = cmd
+    // 1. Always compile parser.c with the C compiler (never C++, even when scanner.cc is present)
+    let parser_obj = work_dir.join("parser.o");
+    let out = Command::new(&cc)
+        .args(["-c", "-fPIC", "-O2", "-I"])
+        .arg(src_dir)
+        .arg(parser_c)
+        .arg("-o")
+        .arg(&parser_obj)
         .output()
-        .with_context(|| format!("failed to invoke C/C++ compiler '{compiler}'"))?;
+        .with_context(|| format!("failed to invoke C compiler '{cc}'"))?;
     if !out.status.success() {
         bail!(
-            "grammar compilation failed ({compiler}): {}",
+            "parser.c compilation failed ({cc}): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let mut objs = vec![parser_obj];
+    let mut use_cxx_linker = false;
+
+    // 2. Compile optional scanner.c (C) or scanner.cc (C++) separately
+    if let Some(sc) = scanner_c {
+        let scan_obj = work_dir.join("scanner.o");
+        let out = Command::new(&cc)
+            .args(["-c", "-fPIC", "-O2", "-I"])
+            .arg(src_dir)
+            .arg(sc)
+            .arg("-o")
+            .arg(&scan_obj)
+            .output()
+            .with_context(|| format!("failed to invoke C compiler '{cc}' for scanner.c"))?;
+        if !out.status.success() {
+            bail!(
+                "scanner.c compilation failed ({cc}): {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        objs.push(scan_obj);
+    } else if let Some(scc) = scanner_cc {
+        use_cxx_linker = true;
+        let scan_obj = work_dir.join("scanner.o");
+        let out = Command::new(&cxx)
+            .args(["-c", "-fPIC", "-O2", "-I"])
+            .arg(src_dir)
+            .arg(scc)
+            .arg("-o")
+            .arg(&scan_obj)
+            .output()
+            .with_context(|| format!("failed to invoke C++ compiler '{cxx}' for scanner.cc"))?;
+        if !out.status.success() {
+            bail!(
+                "scanner.cc compilation failed ({cxx}): {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        objs.push(scan_obj);
+    }
+
+    // 3. Link compiled object(s) into the shared grammar library
+    let linker = if use_cxx_linker { &cxx } else { &cc };
+    let mut link = Command::new(linker);
+    #[cfg(target_os = "macos")]
+    link.args(["-shared", "-dynamiclib"]);
+    #[cfg(not(target_os = "macos"))]
+    link.arg("-shared");
+    for obj in &objs {
+        link.arg(obj);
+    }
+    link.arg("-o").arg(output_lib);
+
+    let out = link
+        .output()
+        .with_context(|| format!("failed to invoke linker '{linker}'"))?;
+    if !out.status.success() {
+        bail!(
+            "grammar link failed ({linker}): {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }

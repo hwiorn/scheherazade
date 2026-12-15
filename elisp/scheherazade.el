@@ -583,9 +583,9 @@ When FORCE is nil, skips redundant identical payloads."
             refs)))
 
 (cl-defmethod xref-backend-apropos ((_backend (eql scheherazade)) pattern)
-  "Search project-wide Tree-sitter symbols matching PATTERN without LSP."
+  "Search project-wide Tree-sitter symbols matching regex PATTERN without LSP."
   (let* ((root (scheherazade--project-root))
-         (res (scheherazade--cli-json "query" "symbol" pattern))
+         (res (scheherazade--cli-json "query" "symbol" "--regex" "--limit" "200" pattern))
          (syms (plist-get res :symbols)))
     (mapcar (lambda (s)
               (xref-make
