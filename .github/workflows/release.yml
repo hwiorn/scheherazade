@@ -60,13 +60,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin scheherazade
-      - name: Stage bare binary (Unix)
+      - name: Stage and strip bare binary (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/scheherazade" "dist/scheherazade-${{ matrix.target }}"
-          chmod +x "dist/scheherazade-${{ matrix.target }}"
+          OUT="dist/scheherazade-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/scheherazade" "$OUT"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            strip -x "$OUT"
+          else
+            strip --strip-all --remove-section=.comment --remove-section=.note "$OUT"
+          fi
+          chmod +x "$OUT"
+          ls -lh "$OUT"
       - name: Stage bare binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
