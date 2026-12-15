@@ -284,20 +284,22 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
         &staged_lib,
     )?;
 
-    // Acquire narrow per-language lock ONLY for the final atomic install rename
-    let _lock = acquire_named_lock(&format!("treesit-{lang}"), dir)?;
+    // Stage into target dir before locking, then hold per-language lock ONLY for the atomic rename
     let tmp_dest = dir.join(format!(".{fname}.tmp-{}", std::process::id()));
     fs::copy(&staged_lib, &tmp_dest)?;
-    fs::rename(&tmp_dest, &dest).with_context(|| {
-        let _ = fs::remove_file(&tmp_dest);
-        format!("failed to move compiled grammar into '{}'", dest.display())
-    })?;
+    let size_bytes = fs::metadata(&tmp_dest)?.len();
+    {
+        let _lock = acquire_named_lock(&format!("treesit-{lang}"), dir)?;
+        fs::rename(&tmp_dest, &dest).with_context(|| {
+            let _ = fs::remove_file(&tmp_dest);
+            format!("failed to move compiled grammar into '{}'", dest.display())
+        })?;
+    }
 
-    let meta = fs::metadata(&dest)?;
     Ok(GrammarStatus {
         lang: lang.to_string(),
         path: dest.to_string_lossy().into_owned(),
-        size_bytes: meta.len(),
+        size_bytes,
     })
 }
 
