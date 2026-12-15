@@ -288,12 +288,14 @@ pub fn ensure_grammar(dir: &Path, lang: &str, force_rebuild: bool) -> Result<Gra
     let tmp_dest = dir.join(format!(".{fname}.tmp-{}", std::process::id()));
     fs::copy(&staged_lib, &tmp_dest)?;
     let size_bytes = fs::metadata(&tmp_dest)?.len();
-    {
+    let rename_res = {
         let _lock = acquire_named_lock(&format!("treesit-{lang}"), dir)?;
-        fs::rename(&tmp_dest, &dest).with_context(|| {
-            let _ = fs::remove_file(&tmp_dest);
-            format!("failed to move compiled grammar into '{}'", dest.display())
-        })?;
+        fs::rename(&tmp_dest, &dest)
+    };
+    if let Err(e) = rename_res {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(e)
+            .with_context(|| format!("failed to move compiled grammar into '{}'", dest.display()));
     }
 
     Ok(GrammarStatus {
