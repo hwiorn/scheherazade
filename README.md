@@ -43,7 +43,10 @@ cargo build --release
 
 ```elisp
 (use-package scheherazade
-  :ensure (:host github :repo "hwiorn/scheherazade" :files ("elisp/*.el"))
+  :ensure (:host github :repo "hwiorn/scheherazade" :files ("elisp/*.el")
+           :post-build (progn (add-to-list 'load-path default-directory)
+                              (require 'scheherazade)
+                              (scheherazade-ensure-binary-async)))
   :commands (scheherazade-mode scheherazade-menu scheherazade-lsp-gateway-contact
              scheherazade-mason-ensure-async scheherazade-treesit-status
              scheherazade-treesit-ensure-async scheherazade-treesit-ensure-all-async)
@@ -51,7 +54,7 @@ cargo build --release
   (add-hook 'after-init-hook #'scheherazade-mode))
 ```
 
-Run `M-x scheherazade-install-binary` to download the matching platform binary automatically.
+The matching platform binary is downloaded and upgraded automatically at install/update time (and on first use if missing or outdated).
 
 ### 3. AI Skill
 

@@ -1,7 +1,7 @@
 ;;; scheherazade.el --- Bidirectional Emacs bridge for Scheherazade MCP -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.2.2
+;; Version: 0.2.3
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, lsp, mcp, ediff, magit, xref
 
@@ -70,6 +70,18 @@
   "Directory where `scheherazade-install-binary' installs the executable."
   :type 'directory
   :group 'scheherazade)
+
+(defcustom scheherazade-auto-upgrade t
+  "When non-nil, automatically download/upgrade when binary is older than required."
+  :type 'boolean
+  :group 'scheherazade)
+
+;;;###autoload
+(defconst scheherazade-required-version "0.2.3"
+  "Minimum `scheherazade' CLI version required by this Elisp package.")
+
+(defvar scheherazade--verified-bin-stamp nil
+  "Cons (TRUENAME . MTIME) of the last verified `scheherazade' binary.")
 
 (defcustom scheherazade-idle-delay 0.3
   "Seconds of Emacs idle time before pushing context updates to Scheherazade."
@@ -167,7 +179,7 @@
 
 (defun scheherazade--http-get-string (url)
   "Fetch URL synchronously and return the HTTP response body as a string."
-  (let* ((url-user-agent "scheherazade-elisp/0.1.1")
+  (let* ((url-user-agent (format "scheherazade-elisp/%s" scheherazade-required-version))
          (buf (url-retrieve-synchronously url t t 30)))
     (unless buf
       (error "Scheherazade: failed to fetch %s" url))
@@ -243,19 +255,21 @@ without extracting an archive, updates `scheherazade-binary', and adds
           (make-directory scheherazade-install-dir t)
           (copy-file tmp-file dest-bin t)
           (set-file-modes dest-bin #o755)
-          (setq scheherazade-binary dest-bin)
+          (setq scheherazade-binary dest-bin
+                scheherazade--verified-bin-stamp nil)
           (add-to-list 'exec-path scheherazade-install-dir)
           (message "Scheherazade %s installed to %s" tag dest-bin)
           dest-bin)
       (when (file-exists-p tmp-file)
         (delete-file tmp-file)))))
 
-;;;###autoload
-(defconst scheherazade-required-version "0.2.1"
-  "Minimum `scheherazade' CLI version required by this Elisp package.")
-
-(defvar scheherazade--verified-bin-stamp nil
-  "Cons (TRUENAME . MTIME) of the last verified `scheherazade' binary.")
+(defun scheherazade--local-bin-path ()
+  "Return the default installed binary path inside `scheherazade-install-dir'."
+  (expand-file-name
+   (if (memq system-type '(windows-nt ms-dos cygwin))
+       "scheherazade.exe"
+     "scheherazade")
+   scheherazade-install-dir))
 
 (defun scheherazade--binary-version-ok-p (bin)
   "Return non-nil if BIN reports semver >= `scheherazade-required-version'.
@@ -275,11 +289,13 @@ Rejects prerelease versions (e.g. `0.2.0-rc.1') before the required release."
             (version< scheherazade-required-version base)
           (version<= scheherazade-required-version base))))))
 
+;;;###autoload
 (defun scheherazade-ensure-binary ()
-  "Ensure `scheherazade' binary exists and meets `scheherazade-required-version'."
+  "Ensure `scheherazade' binary exists and meets `scheherazade-required-version'.
+Downloads when missing and upgrades when `scheherazade-auto-upgrade' is set."
   (interactive)
   (let* ((bin (or (executable-find scheherazade-binary)
-                  (let ((local-bin (expand-file-name "scheherazade" scheherazade-install-dir)))
+                  (let ((local-bin (scheherazade--local-bin-path)))
                     (when (file-executable-p local-bin)
                       (setq scheherazade-binary local-bin)
                       local-bin))
@@ -290,10 +306,74 @@ Rejects prerelease versions (e.g. `0.2.0-rc.1') before the required release."
     (unless (equal stamp scheherazade--verified-bin-stamp)
       (if (scheherazade--binary-version-ok-p bin)
           (setq scheherazade--verified-bin-stamp stamp)
-        (user-error
-         "Scheherazade binary %s is older than %s; run M-x scheherazade-install-binary to upgrade"
-         bin scheherazade-required-version)))
+        (if scheherazade-auto-upgrade
+            (progn
+              (message "Scheherazade: upgrading binary %s to >= %s..."
+                       bin scheherazade-required-version)
+              (setq bin (scheherazade-install-binary)
+                    real-bin (file-truename bin)
+                    stamp (cons real-bin
+                                (file-attribute-modification-time (file-attributes real-bin))))
+              (if (scheherazade--binary-version-ok-p bin)
+                  (setq scheherazade--verified-bin-stamp stamp)
+                (user-error
+                 "Scheherazade binary %s is still older than %s after upgrade"
+                 bin scheherazade-required-version)))
+          (user-error
+           "Scheherazade binary %s is older than %s; run M-x scheherazade-install-binary to upgrade"
+           bin scheherazade-required-version))))
     bin))
+
+;;;###autoload
+(defun scheherazade-ensure-binary-async (&optional callback)
+  "Asynchronously ensure `scheherazade' binary is installed and up to date.
+Intended for Elpaca `:post-build' or startup hooks so downloads never block.
+Calls CALLBACK with non-nil on success."
+  (interactive)
+  (let* ((existing (or (executable-find scheherazade-binary)
+                       (let ((local-bin (scheherazade--local-bin-path)))
+                         (when (file-executable-p local-bin) local-bin)))))
+    (if (and existing (scheherazade--binary-version-ok-p existing))
+        (progn
+          (setq scheherazade-binary existing)
+          (when (functionp callback) (funcall callback t)))
+      (let* ((emacs-bin (expand-file-name invocation-name invocation-directory))
+             (lib-file (or (locate-library "scheherazade")
+                           (symbol-file 'scheherazade-ensure-binary)))
+             (lib-dir (and lib-file (file-name-directory lib-file)))
+             (eval-expr (format
+                         "(progn (setq scheherazade-github-repo %S scheherazade-install-dir %S scheherazade-auto-upgrade t) (scheherazade-ensure-binary))"
+                         scheherazade-github-repo
+                         scheherazade-install-dir))
+             (buf (get-buffer-create " *scheherazade-binary-install*")))
+        (if (not (and lib-dir (file-executable-p emacs-bin)))
+            (let ((ok (ignore-errors (scheherazade-ensure-binary) t)))
+              (when (functionp callback) (funcall callback ok)))
+          (message "Scheherazade: installing/upgrading binary (>= %s) in background..."
+                   scheherazade-required-version)
+          (make-process
+           :name "scheherazade-install-binary"
+           :buffer buf
+           :command (list emacs-bin "--batch" "-Q"
+                          "-L" lib-dir
+                          "-l" "scheherazade"
+                          "--eval" eval-expr)
+           :noquery t
+           :sentinel
+           (lambda (proc _event)
+             (when (memq (process-status proc) '(exit signal))
+               (let ((ok (and (eq (process-status proc) 'exit)
+                              (zerop (process-exit-status proc)))))
+                 (when ok
+                   (let ((dest (scheherazade--local-bin-path)))
+                     (when (file-executable-p dest)
+                       (setq scheherazade-binary dest
+                             scheherazade--verified-bin-stamp nil)
+                       (add-to-list 'exec-path scheherazade-install-dir))))
+                 (message "Scheherazade binary %s"
+                          (if ok "ready" "install failed (see *scheherazade-binary-install*)"))
+                 (when (functionp callback)
+                   (funcall callback ok)))))))))))
 
 ;;; ============================================================================
 ;;; 2. Project & CLI-JSON Helpers
