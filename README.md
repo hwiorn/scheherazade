@@ -11,6 +11,10 @@
   Token-minimal code intelligence, 75+ language Tree-sitter manager, dynamic AST indexing, and unified LSP multiplexing.
 </p>
 
+<p align="center">
+  <img src="resources/demo.gif" alt="Scheherazade live demo" width="840" />
+</p>
+
 ---
 
 ## Highlights
