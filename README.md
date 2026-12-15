@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="resources/scheherazade-logo-dark-mode.svg" alt="Scheherazade" width="520" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/scheherazade-logo-dark-mode.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/scheherazade-logo.svg" />
+    <img src="assets/scheherazade-logo-dark-mode.svg" alt="Scheherazade" width="520" />
+  </picture>
 </p>
 
 <p align="center">
@@ -12,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="resources/demo.gif" alt="Scheherazade live demo" width="840" />
+  <img src="assets/demo.gif" alt="Scheherazade live demo" width="840" />
 </p>
 
 ---
