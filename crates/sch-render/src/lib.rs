@@ -1,16 +1,26 @@
 use serde::{Deserialize, Serialize};
 
 mod dashboard;
+mod layout;
 
-pub use dashboard::{render_dashboard_html, render_dashboard_html_with_data};
+pub use dashboard::{LARGE_GRAPH_NODES, render_dashboard_html, render_dashboard_html_with_data};
+pub use layout::{
+    MAX_RENDER_EDGES, MAX_RENDER_NODES, apply_layout_for_scale, cluster_of, packed_layout,
+    select_for_render,
+};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RenderNode {
     pub id: i64,
     pub label: String,
     pub file_path: String,
     pub line: u32,
     pub degree: usize,
+    /// Precomputed world position; present only for graphs too large for the page's force layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +74,10 @@ fn shows_label(degree: usize, max_degree: usize) -> bool {
 pub fn assign_degrees(nodes: &mut [RenderNode], edges: &[RenderEdge]) {
     let known: std::collections::HashSet<i64> = nodes.iter().map(|n| n.id).collect();
     let mut degree: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
-    for e in edges.iter().filter(|e| known.contains(&e.src) && known.contains(&e.dst)) {
+    for e in edges
+        .iter()
+        .filter(|e| known.contains(&e.src) && known.contains(&e.dst))
+    {
         *degree.entry(e.src).or_default() += 1;
         *degree.entry(e.dst).or_default() += 1;
     }
@@ -187,6 +200,7 @@ mod tests {
             file_path: "src/main.rs".into(),
             line: 10,
             degree: 2,
+            ..Default::default()
         }];
         let svg = render_graph_svg("Call Graph", &nodes, &[]);
         assert!(svg.contains("<svg") && svg.contains("main"));
@@ -206,6 +220,7 @@ mod tests {
             file_path: format!("crates/{label}/src/lib.rs"),
             line: 1,
             degree,
+            ..Default::default()
         }
     }
 
@@ -243,10 +258,22 @@ mod tests {
     #[test]
     fn dashed_edges_are_fainter_and_name_their_provenance() {
         let nodes = vec![node(1, "a", 1), node(2, "b", 1)];
-        let svg = render_graph_svg("t", &nodes, &[edge(1, 2, "EXTRACTED"), edge(1, 2, "INFERRED")]);
+        let svg = render_graph_svg(
+            "t",
+            &nodes,
+            &[edge(1, 2, "EXTRACTED"), edge(1, 2, "INFERRED")],
+        );
         let lines = line_elements(&svg);
-        assert!(lines[0].contains(r#"stroke-opacity="0.75""#), "{}", lines[0]);
-        assert!(lines[1].contains(r#"stroke-opacity="0.35""#), "{}", lines[1]);
+        assert!(
+            lines[0].contains(r#"stroke-opacity="0.75""#),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(r#"stroke-opacity="0.35""#),
+            "{}",
+            lines[1]
+        );
         assert!(lines[1].contains("<title>calls [INFERRED 1.00]</title>"));
     }
 
@@ -263,7 +290,15 @@ mod tests {
     fn node_labels(svg: &str) -> Vec<String> {
         svg.lines()
             .filter(|l| l.contains("text-anchor=\"middle\""))
-            .map(|l| l.split('>').nth(1).unwrap().split('<').next().unwrap().to_string())
+            .map(|l| {
+                l.split('>')
+                    .nth(1)
+                    .unwrap()
+                    .split('<')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
             .collect()
     }
 
@@ -294,7 +329,11 @@ mod tests {
     #[test]
     fn assign_degrees_counts_both_endpoints_of_every_edge() {
         let mut nodes = vec![node(1, "a", 0), node(2, "b", 0), node(3, "c", 0)];
-        let edges = vec![edge(1, 2, "EXTRACTED"), edge(1, 3, "INFERRED"), edge(1, 9, "EXTRACTED")];
+        let edges = vec![
+            edge(1, 2, "EXTRACTED"),
+            edge(1, 3, "INFERRED"),
+            edge(1, 9, "EXTRACTED"),
+        ];
         assign_degrees(&mut nodes, &edges);
         assert_eq!(
             nodes.iter().map(|n| n.degree).collect::<Vec<_>>(),

@@ -202,11 +202,12 @@ async function loadAll() {
   }
   clusters = new Map();
   let cIdx = 0;
+  const prePlaced = (gr.nodes || []).length > 0 && gr.nodes.every(n => Number.isFinite(n.x) && Number.isFinite(n.y));
   maxDegree = (gr.nodes || []).reduce((m, n) => Math.max(m, n.degree || 0), 1);
   nodes = (gr.nodes || []).map(n => {
     const c = clusterOf(n.file_path);
     if (!clusters.has(c)) { clusters.set(c, PALETTE[cIdx++ % PALETTE.length]); }
-    return { ...n, cluster: c, color: clusters.get(c), x: 0, y: 0, r: nodeRadius(n) };
+    return { x: 0, y: 0, ...n, cluster: c, color: clusters.get(c), r: nodeRadius(n) };
   });
   edges = gr.edges || [];
   byId = new Map(nodes.map(n => [n.id, n]));
@@ -217,7 +218,8 @@ async function loadAll() {
     adjOut.get(e.src).push(e.dst);
     adjIn.get(e.dst).push(e.src);
   }
-  runClusterForceLayout();
+  // The server packs big graphs itself; only unplaced graphs pay for the force simulation.
+  if (!prePlaced) runClusterForceLayout();
   renderLegend();
   fitToView();
 }

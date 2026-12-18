@@ -22,6 +22,7 @@ fn node(id: i64, label: &str, file: &str, degree: usize) -> RenderNode {
         file_path: file.into(),
         line: 1,
         degree,
+        ..Default::default()
     }
 }
 
@@ -51,7 +52,10 @@ fn run_scenarios(
     std::fs::create_dir_all(&dir).unwrap();
     let page = dir.join("page.html");
     std::fs::write(&page, html).unwrap();
-    let harness = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/harness/dashboard_harness.js");
+    let harness = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/harness/dashboard_harness.js"
+    );
     let mut child = Command::new("node")
         .arg(harness)
         .arg(&page)
@@ -108,12 +112,7 @@ fn dashboard_strokes_unverified_edges_dashed_and_verified_edges_solid() {
         edge(2, 1, "AMBIGUOUS"),
         edge(2, 1, "INFERRED"),
     ];
-    let Some(out) = run_scenarios(
-        "dashed",
-        &nodes,
-        &edges,
-        json!([{ "name": "overview" }]),
-    ) else {
+    let Some(out) = run_scenarios("dashed", &nodes, &edges, json!([{ "name": "overview" }])) else {
         return;
     };
     assert_eq!(out[0]["solidSegments"], 2, "{}", out[0]);
@@ -144,7 +143,10 @@ fn dashboard_labels_only_high_degree_nodes_and_sizes_by_degree() {
         .map(|t| t.as_str().unwrap())
         .collect();
     assert!(texts.contains(&"hubnode"), "{texts:?}");
-    assert!(!texts.contains(&"belowthreshold") && !texts.contains(&"leafnode"), "{texts:?}");
+    assert!(
+        !texts.contains(&"belowthreshold") && !texts.contains(&"leafnode"),
+        "{texts:?}"
+    );
     assert_eq!(
         out[0]["probe"][1],
         json!(["hubnode", "atthreshold"]),
@@ -166,17 +168,35 @@ fn clustered_graph(clusters: usize, per: usize) -> (Vec<RenderNode>, Vec<RenderE
     for c in 0..clusters {
         for i in 0..per {
             let id = (c * per + i) as i64;
-            nodes.push(node(id, &format!("sym{c}_{i}"), &format!("crates/c{c}/src/lib.rs"), 0));
+            nodes.push(node(
+                id,
+                &format!("sym{c}_{i}"),
+                &format!("crates/c{c}/src/lib.rs"),
+                0,
+            ));
             if i > 0 {
                 edges.push(edge(id - 1, id, "EXTRACTED"));
             }
         }
         if clusters > 1 {
-            edges.push(edge((c * per) as i64, (((c + 1) % clusters) * per) as i64, "EXTRACTED"));
+            edges.push(edge(
+                (c * per) as i64,
+                (((c + 1) % clusters) * per) as i64,
+                "EXTRACTED",
+            ));
         }
     }
     sch_render::assign_degrees(&mut nodes, &edges);
     (nodes, edges)
+}
+
+fn coords(pairs: &Value) -> Vec<f64> {
+    pairs
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()))
+        .collect()
 }
 
 fn texts(v: &Value) -> Vec<String> {
@@ -216,14 +236,24 @@ fn large_graph_overview_shows_cluster_labels_and_cross_cluster_edges_only() {
     let overview = texts(&out[0]);
     assert!(overview.iter().all(|t| is_cluster_name(t)), "{overview:?}");
     assert_eq!(overview.len(), 3);
-    assert_eq!(segments(&out[0]), cross, "only cross-cluster edges at low zoom");
+    assert_eq!(
+        segments(&out[0]),
+        cross,
+        "only cross-cluster edges at low zoom"
+    );
 
     let zoomed = texts(&out[1]);
-    assert!(zoomed.iter().any(|t| !is_cluster_name(t)), "node labels appear: {zoomed:?}");
+    assert!(
+        zoomed.iter().any(|t| !is_cluster_name(t)),
+        "node labels appear: {zoomed:?}"
+    );
     assert_eq!(segments(&out[1]), all, "every edge once zoomed in");
 
     let small = texts(&out[2]);
-    assert!(small.iter().any(|t| !is_cluster_name(t)), "small graphs are never gated: {small:?}");
+    assert!(
+        small.iter().any(|t| !is_cluster_name(t)),
+        "small graphs are never gated: {small:?}"
+    );
     assert_eq!(segments(&out[2]), all);
 }
 
@@ -271,7 +301,8 @@ fn edge_labels_appear_only_for_the_focused_node_and_only_when_zoomed_in() {
 #[test]
 fn hiding_a_cluster_removes_its_nodes_edges_labels_and_hit_targets_and_dims_its_legend_entry() {
     let (nodes, edges) = clustered_graph(3, 20);
-    let legend = "[...document.getElementById('legend').children].map(c => [c.className, c.style.opacity])";
+    let legend =
+        "[...document.getElementById('legend').children].map(c => [c.className, c.style.opacity])";
     let Some(out) = run_scenarios(
         "legend-hide",
         &nodes,
@@ -289,12 +320,68 @@ fn hiding_a_cluster_removes_its_nodes_edges_labels_and_hit_targets_and_dims_its_
     // 60 node circles + 3 halos, then 40 + 2 once the 20-node cluster is hidden
     assert_eq!((arcs(0), arcs(1), arcs(2)), (63, 42, 63));
     // chains of the two visible clusters plus the one ring edge between them
-    assert_eq!((segments(&out[0]), segments(&out[1]), segments(&out[2])), (60, 39, 60));
+    assert_eq!(
+        (segments(&out[0]), segments(&out[1]), segments(&out[2])),
+        (60, 39, 60)
+    );
     let hidden_texts = texts(&out[1]);
-    assert!(!hidden_texts.iter().any(|t| t == "crates/c1" || t.starts_with("sym1_")), "{hidden_texts:?}");
+    assert!(
+        !hidden_texts
+            .iter()
+            .any(|t| t == "crates/c1" || t.starts_with("sym1_")),
+        "{hidden_texts:?}"
+    );
     assert_eq!(out[1]["probe"][0], true, "hidden nodes cannot be picked");
     // legend: [show-all toggle, c0, c1, c2]; only c1 is dimmed and struck through
     assert_eq!(out[1]["probe"][1][2], json!(["leg-item dimmed", "0.35"]));
     assert_eq!(out[1]["probe"][1][1], json!(["leg-item", "1"]));
     assert_eq!(out[0]["probe"][2], json!(["leg-item", "1"]));
+}
+
+#[test]
+fn server_positions_are_used_instead_of_running_the_force_layout() {
+    let mut nodes = vec![
+        node(1, "a", "crates/a/src/lib.rs", 1),
+        node(2, "b", "crates/b/src/lib.rs", 1),
+    ];
+    nodes[0].x = Some(111.0);
+    nodes[0].y = Some(222.0);
+    nodes[1].x = Some(-30.5);
+    nodes[1].y = Some(40.25);
+    let Some(out) = run_scenarios(
+        "placed",
+        &nodes,
+        &[edge(1, 2, "EXTRACTED")],
+        json!([{ "name": "load", "probe": "nodes.map(n => [n.x, n.y])" }]),
+    ) else {
+        return;
+    };
+    assert_eq!(coords(&out[0]["probe"]), vec![111.0, 222.0, -30.5, 40.25]);
+}
+
+#[test]
+fn graphs_above_the_large_threshold_arrive_packed_and_stay_where_the_server_put_them() {
+    let (nodes, edges) = clustered_graph(30, sch_render::LARGE_GRAPH_NODES / 30 + 1);
+    assert!(nodes.len() > sch_render::LARGE_GRAPH_NODES);
+    let mut expected = nodes.clone();
+    sch_render::apply_layout_for_scale(&mut expected);
+    let Some(out) = run_scenarios(
+        "packed",
+        &nodes,
+        &edges,
+        json!([{ "name": "load", "probe": "nodes.map(n => [n.x, n.y])" }]),
+    ) else {
+        return;
+    };
+    let want: Vec<f64> = expected
+        .iter()
+        .flat_map(|n| [n.x.unwrap(), n.y.unwrap()])
+        .collect();
+    let got = coords(&out[0]["probe"]);
+    assert_eq!(got.len(), want.len());
+    // serde_json's default float parser can be one ulp off, so compare with a tolerance
+    assert!(
+        got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-9),
+        "page positions differ from the server layout"
+    );
 }

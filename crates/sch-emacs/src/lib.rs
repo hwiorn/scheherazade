@@ -454,19 +454,18 @@ async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
                 let nodes: Vec<RenderNode> = snap
                     .symbols
                     .into_iter()
-                    .take(300)
                     .map(|s| RenderNode {
                         id: s.id,
                         label: s.name,
                         file_path: s.file_path,
                         line: s.start_line,
                         degree: deg.get(&s.id).copied().unwrap_or(0),
+                        ..Default::default()
                     })
                     .collect();
                 let redges: Vec<RenderEdge> = snap
                     .edges
                     .into_iter()
-                    .take(600)
                     .map(|e| RenderEdge {
                         src: e.src_id,
                         dst: e.dst_id,
@@ -475,6 +474,8 @@ async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
                         confidence: e.confidence as f32,
                     })
                     .collect();
+                let (mut nodes, redges) = sch_render::select_for_render(nodes, redges);
+                sch_render::apply_layout_for_scale(&mut nodes);
                 Json(json!({ "nodes": nodes, "edges": redges, "stale": stale }))
             }
             Err(err) => Json(json!({ "error": format!("graph snapshot failed: {err}") })),

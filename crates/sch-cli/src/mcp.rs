@@ -758,6 +758,7 @@ impl McpServer {
                             file_path: s.file_path,
                             line: s.start_line,
                             degree: 1,
+                            ..Default::default()
                         })
                         .collect();
                     let redges: Vec<RenderEdge> = edges

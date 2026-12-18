@@ -1,6 +1,6 @@
 use crate::{
     DASH_OFF, DASH_ON, LABEL_DEGREE_FRACTION, NODE_SIZE_BASE, NODE_SIZE_SPAN, RenderEdge,
-    RenderNode, SOLID_PROVENANCES, escape_html,
+    RenderNode, SOLID_PROVENANCES, apply_layout_for_scale, escape_html,
 };
 
 /// Maps Graphify's 10..40 node size onto canvas units (radius 4..16, the range the dashboard used).
@@ -65,6 +65,8 @@ pub fn render_dashboard_html_with_data(
     nodes: &[RenderNode],
     edges: &[RenderEdge],
 ) -> Result<String, serde_json::Error> {
+    let mut nodes = nodes.to_vec();
+    apply_layout_for_scale(&mut nodes);
     let payload = serde_json::to_string(&serde_json::json!({ "nodes": nodes, "edges": edges }))?;
     Ok(assemble(project_name, &script_safe(&payload)))
 }
