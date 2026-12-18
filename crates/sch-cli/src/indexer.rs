@@ -299,6 +299,13 @@ fn run_sync(
     opts: SyncOptions,
     scope: Option<&[String]>,
 ) -> Result<FreshnessEnvelope> {
+    // A healthy watcher keeps the index current, so a request needs no walk.
+    if !opts.bypass_ttl
+        && scope.is_none()
+        && let Some(fresh) = crate::watcher::trusted_freshness(&config.project_root)
+    {
+        return Ok(fresh);
+    }
     // Fast lock-free TTL skip for read queries within `SCHEHERAZADE_SYNC_TTL_SECS` (default 5s)
     if !opts.bypass_ttl && is_index_fresh_within_ttl(store) {
         return Ok(FreshnessEnvelope::default());
@@ -740,9 +747,13 @@ fn run_sync(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "sync finished"
     );
+    crate::watcher::sync_completed(&config.project_root, scope, started);
+    let (pending_edits, pending_count) = crate::watcher::pending_edits(&config.project_root);
     Ok(FreshnessEnvelope {
-        stale: !all_clean,
+        stale: !all_clean || pending_count > 0,
         stale_files,
+        pending_edits,
+        pending_count,
         synced_files: parsed,
         extract_failed,
         extract_failed_count,

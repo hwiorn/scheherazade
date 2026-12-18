@@ -4,6 +4,7 @@ mod scan;
 mod text;
 mod tools;
 mod treesit;
+mod watcher;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -215,6 +216,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Mcp { enable_basic_tools } => {
             config.enable_basic_tools = enable_basic_tools;
+            let _watch = watcher::spawn(&config, watcher::WatchOptions::from_env());
             let srv = mcp::McpServer::new(config).await?;
             srv.serve_stdio().await?;
         }
