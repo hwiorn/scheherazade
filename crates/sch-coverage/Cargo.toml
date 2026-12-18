@@ -1,0 +1,17 @@
+[package]
+name = "sch-coverage"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Per-test coverage store and test-impact selection (which tests a change needs)"
+
+[dependencies]
+anyhow.workspace = true
+quick-xml.workspace = true
+rusqlite.workspace = true
+sch-core = { path = "../sch-core" }
+sch-store = { path = "../sch-store" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

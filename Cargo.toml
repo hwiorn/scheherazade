@@ -11,6 +11,7 @@ members = [
     "crates/sch-emacs",
     "crates/sch-render",
     "crates/sch-cli",
+    "crates/sch-coverage",
 ]
 
 [workspace.package]

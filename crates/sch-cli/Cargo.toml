@@ -19,6 +19,7 @@ rayon.workspace = true
 regex.workspace = true
 sch-ast = { path = "../sch-ast" }
 sch-core = { path = "../sch-core" }
+sch-coverage = { path = "../sch-coverage" }
 sch-docs = { path = "../sch-docs" }
 sch-emacs = { path = "../sch-emacs" }
 sch-graph = { path = "../sch-graph" }
@@ -33,3 +34,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
