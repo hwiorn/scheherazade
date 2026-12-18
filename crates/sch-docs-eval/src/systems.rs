@@ -33,8 +33,14 @@ impl Index {
             Tok::Unicode61 => "unicode61",
             Tok::Trigram => "trigram",
         };
-        let cols = if variant.heading_weight.is_some() { "heading, body" } else { "body" };
-        conn.execute_batch(&format!("CREATE VIRTUAL TABLE docs USING fts5({cols}, tokenize='{tok}');"))?;
+        let cols = if variant.heading_weight.is_some() {
+            "heading, body"
+        } else {
+            "body"
+        };
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE docs USING fts5({cols}, tokenize='{tok}');"
+        ))?;
         for (id, heading, body) in rows {
             let (h, b) = if variant.expand {
                 (expand_identifiers(heading), expand_identifiers(body))
@@ -42,28 +48,47 @@ impl Index {
                 (heading.clone(), body.clone())
             };
             if variant.heading_weight.is_some() {
-                conn.execute("INSERT INTO docs(rowid, heading, body) VALUES (?1, ?2, ?3)", params![id, h, b])?;
+                conn.execute(
+                    "INSERT INTO docs(rowid, heading, body) VALUES (?1, ?2, ?3)",
+                    params![id, h, b],
+                )?;
             } else {
-                conn.execute("INSERT INTO docs(rowid, body) VALUES (?1, ?2)", params![id, format!("{h}\n{b}")])?;
+                conn.execute(
+                    "INSERT INTO docs(rowid, body) VALUES (?1, ?2)",
+                    params![id, format!("{h}\n{b}")],
+                )?;
             }
         }
         Ok(Self { conn, variant })
     }
 
     pub fn search(&self, query: &str, depth: usize) -> Result<Vec<i64>> {
-        let min_chars = if self.variant.tok == Tok::Trigram { 3 } else { 1 };
-        let q = if self.variant.expand { query.to_string() } else { query.to_lowercase() };
-        let Some(m) = fts_match_query(&q, min_chars, self.variant.prefix.filter(|_| self.variant.tok == Tok::Unicode61))
-        else {
+        let min_chars = if self.variant.tok == Tok::Trigram {
+            3
+        } else {
+            1
+        };
+        let q = if self.variant.expand {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        let Some(m) = fts_match_query(
+            &q,
+            min_chars,
+            self.variant
+                .prefix
+                .filter(|_| self.variant.tok == Tok::Unicode61),
+        ) else {
             return Ok(Vec::new());
         };
         let order = match self.variant.heading_weight {
             Some(w) => format!("bm25(docs, {w}, 1.0)"),
             None => "rank".to_string(),
         };
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT rowid FROM docs WHERE docs MATCH ?1 ORDER BY {order} LIMIT ?2"))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT rowid FROM docs WHERE docs MATCH ?1 ORDER BY {order} LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(params![m, depth as i64], |r| r.get::<_, i64>(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -80,7 +105,12 @@ mod tests {
         ]
     }
 
-    const V: Variant = Variant { tok: Tok::Unicode61, heading_weight: None, prefix: None, expand: true };
+    const V: Variant = Variant {
+        tok: Tok::Unicode61,
+        heading_weight: None,
+        prefix: None,
+        expand: true,
+    };
 
     #[test]
     fn identifier_parts_match_the_expanded_token() {
@@ -92,9 +122,23 @@ mod tests {
     fn trigram_matches_korean_substrings_that_unicode61_misses() {
         let uni = Index::build(&rows(), V).unwrap();
         assert!(uni.search("검색", 10).unwrap().is_empty());
-        let tri = Index::build(&rows(), Variant { tok: Tok::Trigram, ..V }).unwrap();
+        let tri = Index::build(
+            &rows(),
+            Variant {
+                tok: Tok::Trigram,
+                ..V
+            },
+        )
+        .unwrap();
         assert_eq!(tri.search("검색을", 10).unwrap(), vec![2]);
-        let pre = Index::build(&rows(), Variant { prefix: Some(1), ..V }).unwrap();
+        let pre = Index::build(
+            &rows(),
+            Variant {
+                prefix: Some(1),
+                ..V
+            },
+        )
+        .unwrap();
         assert_eq!(pre.search("검색", 10).unwrap(), vec![2]);
     }
 
@@ -104,7 +148,14 @@ mod tests {
             (1, "Other".into(), "indexer indexer indexer".into()),
             (2, "Indexer".into(), "short".into()),
         ];
-        let w = Index::build(&r, Variant { heading_weight: Some(20.0), ..V }).unwrap();
+        let w = Index::build(
+            &r,
+            Variant {
+                heading_weight: Some(20.0),
+                ..V
+            },
+        )
+        .unwrap();
         assert_eq!(w.search("indexer", 10).unwrap()[0], 2);
     }
 }

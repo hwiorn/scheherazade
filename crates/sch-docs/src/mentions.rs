@@ -45,7 +45,9 @@ const CODE_EXTENSIONS: &[&str] = &[
     "fish", "pl", "pm", "ex", "exs", "erl", "hs", "ml", "clj", "dart", "r", "jl", "zig", "sql",
     "vue", "svelte", "el",
 ];
-const DOC_EXTENSIONS: &[&str] = &["md", "mdx", "markdown", "org", "rst", "txt", "qmd", "pdf", "docx"];
+const DOC_EXTENSIONS: &[&str] = &[
+    "md", "mdx", "markdown", "org", "rst", "txt", "qmd", "pdf", "docx",
+];
 
 fn is_code_ext(ext: &str) -> bool {
     CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
@@ -56,7 +58,8 @@ pub fn is_doc_ext(ext: &str) -> bool {
 }
 
 static PATH_MENTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(?:\(\))?$").unwrap()
+    Regex::new(r"^([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(?:\(\))?$")
+        .unwrap()
 });
 static FILE_SPAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_./\-]+\.([A-Za-z0-9]+))$").unwrap());
@@ -66,19 +69,20 @@ static NS_MENTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*(?:(?:::|\\)[A-Za-z_]\w*)+(?:\(\))?$").unwrap());
 static NS_NON_SYMBOL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:class|[A-Z][A-Z0-9_]*)$").unwrap());
-static INLINE_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[[^\]]*\]\(\s*(?:<([^<>\n]+)>|([^)\s>]+))").unwrap()
-});
+static INLINE_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]]*\]\(\s*(?:<([^<>\n]+)>|([^)\s>]+))").unwrap());
 static WIKILINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\[([^\]|#]+?)(?:\\?\|[^\]]*|#[^\]]*)?\]\]").unwrap());
-static REF_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\[([^\]]*)\]").unwrap());
+static REF_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\[([^\]]*)\]").unwrap());
 static REF_DEF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s{0,3}\[([^\]]+)\]:\s*(?:<([^<>\n]+)>|<?([^\s>]+)>?)").unwrap()
 });
 static ORG_LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\[([^\]]+)\](?:\[[^\]]*\])?\]").unwrap());
 static ORG_VERBATIM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s(\[{'\x22])[=~]([^\s=~](?:[^=~]*[^\s=~])?)[=~](?:[\s.,;:!?)\]}'\x22]|$)").unwrap()
+    Regex::new(r"(?:^|[\s(\[{'\x22])[=~]([^\s=~](?:[^=~]*[^\s=~])?)[=~](?:[\s.,;:!?)\]}'\x22]|$)")
+        .unwrap()
 });
 
 /// Inline code spans (single or multi-backtick delimited), CommonMark-style: a run of N backticks
@@ -138,7 +142,12 @@ pub fn classify_span(span: &str, line: u32) -> Option<Mention> {
         return None;
     }
     let call = text.ends_with("()");
-    let mention = |path: Option<String>, names: Vec<String>| Mention { path, names, call, line };
+    let mention = |path: Option<String>, names: Vec<String>| Mention {
+        path,
+        names,
+        call,
+        line,
+    };
     if let Some(m) = PATH_MENTION.captures(text) {
         return Some(mention(
             Some(m[1].to_string()),
@@ -172,7 +181,10 @@ pub fn classify_span(span: &str, line: u32) -> Option<Mention> {
         if !call && body.ends_with(&format!("::{last}")) && NS_NON_SYMBOL.is_match(last) {
             return None;
         }
-        return Some(mention(None, parts.into_iter().map(str::to_string).collect()));
+        return Some(mention(
+            None,
+            parts.into_iter().map(str::to_string).collect(),
+        ));
     }
     None
 }
@@ -183,7 +195,8 @@ pub fn markdown_ref_defs(lines: &[&str]) -> HashMap<String, String> {
     for line in lines {
         if let Some(c) = REF_DEF.captures(line) {
             let target = c.get(2).or_else(|| c.get(3)).map_or("", |m| m.as_str());
-            defs.entry(c[1].to_lowercase()).or_insert_with(|| target.to_string());
+            defs.entry(c[1].to_lowercase())
+                .or_insert_with(|| target.to_string());
         }
     }
     defs
@@ -202,7 +215,11 @@ pub fn markdown_links(line: &str, defs: &HashMap<String, String>, line_no: u32) 
         if target.is_empty() || target.starts_with('#') || is_external(target) {
             return;
         }
-        out.push(LinkTarget { target: target.to_string(), wikilink, line: line_no });
+        out.push(LinkTarget {
+            target: target.to_string(),
+            wikilink,
+            line: line_no,
+        });
     };
     for c in INLINE_LINK.captures_iter(line) {
         let whole = c.get(0).unwrap();
@@ -245,7 +262,11 @@ pub fn org_links(line: &str, line_no: u32) -> Vec<LinkTarget> {
             if target.is_empty() || target.starts_with(['#', '*']) || is_external(target) {
                 return None;
             }
-            Some(LinkTarget { target: target.to_string(), wikilink: false, line: line_no })
+            Some(LinkTarget {
+                target: target.to_string(),
+                wikilink: false,
+                line: line_no,
+            })
         })
         .collect()
 }
@@ -273,7 +294,10 @@ mod tests {
 
     #[test]
     fn code_spans_match_backtick_runs_of_equal_length() {
-        assert_eq!(markdown_code_spans("use `Widget` and ``a ` b`` here"), vec!["Widget", "a ` b"]);
+        assert_eq!(
+            markdown_code_spans("use `Widget` and ``a ` b`` here"),
+            vec!["Widget", "a ` b"]
+        );
         assert_eq!(markdown_code_spans("no span ` here"), Vec::<&str>::new());
         assert_eq!(markdown_code_spans("``` not a `span"), Vec::<&str>::new());
     }
@@ -282,16 +306,26 @@ mod tests {
     fn path_qualified_and_bare_and_dotted_mentions() {
         assert_eq!(
             m("src/mod.py::Widget::render"),
-            Some((Some("src/mod.py".into()), names(&["Widget", "render"]), false))
+            Some((
+                Some("src/mod.py".into()),
+                names(&["Widget", "render"]),
+                false
+            ))
         );
         assert_eq!(m("render()"), Some((None, names(&["render"]), true)));
-        assert_eq!(m("pkg.Widget"), Some((None, names(&["pkg", "Widget"]), false)));
+        assert_eq!(
+            m("pkg.Widget"),
+            Some((None, names(&["pkg", "Widget"]), false))
+        );
         assert_eq!(m("Widget"), Some((None, names(&["Widget"]), false)));
     }
 
     #[test]
     fn file_citations_document_names_and_prose_are_distinguished() {
-        assert_eq!(m("crates/sch-store/src/lib.rs"), Some((Some("crates/sch-store/src/lib.rs".into()), vec![], false)));
+        assert_eq!(
+            m("crates/sch-store/src/lib.rs"),
+            Some((Some("crates/sch-store/src/lib.rs".into()), vec![], false))
+        );
         assert_eq!(m("README.md"), None);
         assert_eq!(m("two words"), None);
         assert_eq!(m("--flag"), None);
@@ -300,8 +334,14 @@ mod tests {
 
     #[test]
     fn namespace_chains_drop_constants_and_class_keyword() {
-        assert_eq!(m("Mailer::send()"), Some((None, names(&["Mailer", "send"]), true)));
-        assert_eq!(m("App\\Services\\Mailer"), Some((None, names(&["App", "Services", "Mailer"]), false)));
+        assert_eq!(
+            m("Mailer::send()"),
+            Some((None, names(&["Mailer", "send"]), true))
+        );
+        assert_eq!(
+            m("App\\Services\\Mailer"),
+            Some((None, names(&["App", "Services", "Mailer"]), false))
+        );
         assert_eq!(m("Foo::CONST"), None);
         assert_eq!(m("Foo::class"), None);
     }
@@ -318,17 +358,36 @@ mod tests {
     fn markdown_links_skip_images_urls_and_anchors_and_resolve_reference_style() {
         let defs = markdown_ref_defs(&["[ref]: other.md", "[x]: <spaced name.md>"]);
         assert_eq!(defs["ref"], "other.md");
-        let l = markdown_links("[a](b.md) ![img](p.png) [u](https://x.io) [h](#sec) [t][ref] [[Note|alias]] [[Page#h]]", &defs, 7);
-        let targets: Vec<(&str, bool)> = l.iter().map(|x| (x.target.as_str(), x.wikilink)).collect();
-        assert_eq!(targets, vec![("b.md", false), ("other.md", false), ("Note", true), ("Page", true)]);
+        let l = markdown_links(
+            "[a](b.md) ![img](p.png) [u](https://x.io) [h](#sec) [t][ref] [[Note|alias]] [[Page#h]]",
+            &defs,
+            7,
+        );
+        let targets: Vec<(&str, bool)> =
+            l.iter().map(|x| (x.target.as_str(), x.wikilink)).collect();
+        assert_eq!(
+            targets,
+            vec![
+                ("b.md", false),
+                ("other.md", false),
+                ("Note", true),
+                ("Page", true)
+            ]
+        );
         assert!(l.iter().all(|x| x.line == 7));
     }
 
     #[test]
     fn org_links_and_verbatim_spans() {
-        let l = org_links("see [[file:other.org::*Head][Other]] and [[https://x.io]] [[*local]] [[./a.org]]", 3);
+        let l = org_links(
+            "see [[file:other.org::*Head][Other]] and [[https://x.io]] [[*local]] [[./a.org]]",
+            3,
+        );
         let t: Vec<&str> = l.iter().map(|x| x.target.as_str()).collect();
         assert_eq!(t, vec!["other.org", "./a.org"]);
-        assert_eq!(org_code_spans("call ~Widget~ and =run()= but 2*3*4"), vec!["Widget", "run()"]);
+        assert_eq!(
+            org_code_spans("call ~Widget~ and =run()= but 2*3*4"),
+            vec!["Widget", "run()"]
+        );
     }
 }

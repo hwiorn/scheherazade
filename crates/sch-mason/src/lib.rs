@@ -147,10 +147,26 @@ async fn terminate_installer(child: &mut tokio::process::Child) {
 pub(crate) const DEFAULT_LSPS: [(&str, &str, &str); 14] = [
     ("rust", "rust-analyzer", "rust-analyzer"),
     ("python", "pyright", "pyright-langserver"),
-    ("typescript", "typescript-language-server", "typescript-language-server"),
-    ("tsx", "typescript-language-server", "typescript-language-server"),
-    ("javascript", "typescript-language-server", "typescript-language-server"),
-    ("jsx", "typescript-language-server", "typescript-language-server"),
+    (
+        "typescript",
+        "typescript-language-server",
+        "typescript-language-server",
+    ),
+    (
+        "tsx",
+        "typescript-language-server",
+        "typescript-language-server",
+    ),
+    (
+        "javascript",
+        "typescript-language-server",
+        "typescript-language-server",
+    ),
+    (
+        "jsx",
+        "typescript-language-server",
+        "typescript-language-server",
+    ),
     ("go", "gopls", "gopls"),
     ("c", "clangd", "clangd"),
     ("cpp", "clangd", "clangd"),
@@ -206,9 +222,9 @@ fn is_rustup_proxy(path: &Path) -> bool {
 /// First `dir/exe` that is a file and, when it is a rustup proxy, actually runs: `~/.cargo/bin/rust-analyzer`
 /// exists even when the component is not installed, and must not stop the mason install from triggering.
 fn find_in_dirs(exe: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    dirs.into_iter()
-        .map(|dir| dir.join(exe))
-        .find(|candidate| candidate.is_file() && (!is_rustup_proxy(candidate) || binary_runs(candidate)))
+    dirs.into_iter().map(|dir| dir.join(exe)).find(|candidate| {
+        candidate.is_file() && (!is_rustup_proxy(candidate) || binary_runs(candidate))
+    })
 }
 
 /// Actionable text for registry sources the installer cannot fetch itself (source types without an
@@ -224,11 +240,15 @@ fn unsupported_source_hint(pkg_name: &str, purl: &str) -> String {
 
 impl MasonManager {
     pub fn new(root: PathBuf) -> Self {
-        let install_timeout = parse_install_timeout(std::env::var(INSTALL_TIMEOUT_ENV).ok().as_deref())
-            .unwrap_or_else(|e| {
-                warn!("{e:#}; using the default of {}s", DEFAULT_INSTALL_TIMEOUT.as_secs());
-                DEFAULT_INSTALL_TIMEOUT
-            });
+        let install_timeout =
+            parse_install_timeout(std::env::var(INSTALL_TIMEOUT_ENV).ok().as_deref())
+                .unwrap_or_else(|e| {
+                    warn!(
+                        "{e:#}; using the default of {}s",
+                        DEFAULT_INSTALL_TIMEOUT.as_secs()
+                    );
+                    DEFAULT_INSTALL_TIMEOUT
+                });
         Self {
             root,
             install_timeout,
@@ -479,7 +499,11 @@ impl MasonManager {
 
     /// [`Self::install_package`] with the host serving GitHub release downloads made explicit (tests point it
     /// at a local server).
-    async fn install_package_from(&self, pkg_name: &str, github_base: &str) -> Result<InstalledPackageInfo> {
+    async fn install_package_from(
+        &self,
+        pkg_name: &str,
+        github_base: &str,
+    ) -> Result<InstalledPackageInfo> {
         let budget = InstallBudget {
             package: pkg_name,
             limit: self.install_timeout,
@@ -536,7 +560,13 @@ impl MasonManager {
                 Ok(parsed) => {
                     match tokio::time::timeout_at(
                         budget.deadline,
-                        github_asset::install_asset(github_base, &parsed, asset, &entry.bin, &stage_dir),
+                        github_asset::install_asset(
+                            github_base,
+                            &parsed,
+                            asset,
+                            &entry.bin,
+                            &stage_dir,
+                        ),
                     )
                     .await
                     {
@@ -579,7 +609,7 @@ impl MasonManager {
             let stage_s = stage_dir.to_string_lossy().to_string();
             if version != "latest" {
                 self.run_isolated_cmd(
-                &budget,
+                    &budget,
                     &self.tool_program(Toolchain::Cargo),
                     &[
                         "install",
@@ -594,7 +624,7 @@ impl MasonManager {
                 .await
             } else {
                 self.run_isolated_cmd(
-                &budget,
+                    &budget,
                     &self.tool_program(Toolchain::Cargo),
                     &["install", "--root", &stage_s, crate_name],
                     &[],
@@ -1210,9 +1240,16 @@ mod tests {
         let _spawn = script_spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let healthy = script(dir.path(), "healthy-lsp", "exit 0");
-        let broken = script(dir.path(), "broken-proxy", "echo 'component not installed' >&2; exit 1");
+        let broken = script(
+            dir.path(),
+            "broken-proxy",
+            "echo 'component not installed' >&2; exit 1",
+        );
         assert!(binary_runs(&healthy));
-        assert!(!binary_runs(&broken), "a rustup-style proxy without its component must not count as installed");
+        assert!(
+            !binary_runs(&broken),
+            "a rustup-style proxy without its component must not count as installed"
+        );
     }
 
     #[cfg(unix)]
@@ -1242,11 +1279,17 @@ mod tests {
     #[test]
     fn unsupported_source_hint_names_a_working_install_route() {
         let hint = unsupported_source_hint("rust-analyzer", "pkg:github/rust-lang/rust-analyzer@1");
-        assert!(hint.contains("rustup component add rust-analyzer"), "{hint}");
+        assert!(
+            hint.contains("rustup component add rust-analyzer"),
+            "{hint}"
+        );
         let other = unsupported_source_hint("terraform-ls", "pkg:generic/hashicorp/terraform-ls@1");
         assert!(other.contains("PATH"), "{other}");
         assert!(!other.contains("rustup"), "{other}");
-        assert!(!other.contains("does not download yet"), "stale wording: {other}");
+        assert!(
+            !other.contains("does not download yet"),
+            "stale wording: {other}"
+        );
     }
 
     #[cfg(unix)]
@@ -1259,7 +1302,11 @@ mod tests {
         let rustup = script(&bin, "rustup", "echo 'component not installed' >&2; exit 1");
         let proxy = bin.join("rust-analyzer");
         std::os::unix::fs::symlink(&rustup, &proxy).unwrap();
-        assert_eq!(find_in_dirs("rust-analyzer", [bin.clone()]), None, "a dead proxy must not count as installed");
+        assert_eq!(
+            find_in_dirs("rust-analyzer", [bin.clone()]),
+            None,
+            "a dead proxy must not count as installed"
+        );
 
         let real = dir.path().join("real");
         fs::create_dir_all(&real).unwrap();
@@ -1274,7 +1321,10 @@ mod tests {
     }
 
     fn host_label() -> String {
-        github_asset::HostTarget::current().unwrap().candidates().remove(0)
+        github_asset::HostTarget::current()
+            .unwrap()
+            .candidates()
+            .remove(0)
     }
 
     #[tokio::test]
@@ -1282,7 +1332,10 @@ mod tests {
         let base = test_support::serve(vec![(
             "/LuaLS/lua-language-server/releases/download/3.19.4/lls-3.19.4.tar.gz".into(),
             200,
-            test_support::tar_gz(&[("bin/lls", b"#!/bin/sh\necho lls\n", 0o644), ("main.lua", b"x", 0o644)]),
+            test_support::tar_gz(&[
+                ("bin/lls", b"#!/bin/sh\necho lls\n", 0o644),
+                ("main.lua", b"x", 0o644),
+            ]),
         )])
         .await;
         let dir = tempfile::tempdir().unwrap();
@@ -1299,19 +1352,32 @@ mod tests {
             }]),
         );
 
-        let info = mgr.install_package_from("lua-language-server", &base).await.unwrap();
+        let info = mgr
+            .install_package_from("lua-language-server", &base)
+            .await
+            .unwrap();
         assert_eq!(info.version, "3.19.4");
-        assert_eq!(info.bins.get("lua-language-server").map(String::as_str), Some("libexec/bin/lls"));
+        assert_eq!(
+            info.bins.get("lua-language-server").map(String::as_str),
+            Some("libexec/bin/lls")
+        );
         let link = mgr.bin_dir().join("lua-language-server");
         assert!(link.exists(), "bin link missing");
-        assert_eq!(fs::canonicalize(&link).unwrap(), fs::canonicalize(info.install_dir.join("libexec/bin/lls")).unwrap());
+        assert_eq!(
+            fs::canonicalize(&link).unwrap(),
+            fs::canonicalize(info.install_dir.join("libexec/bin/lls")).unwrap()
+        );
         assert!(info.install_dir.join("mason-receipt.json").exists());
         assert!(mgr.read_installed_package("lua-language-server").is_some());
         assert!(
             mgr.ensure_package("lua-language-server").await.is_ok(),
             "an installed github package must verify as installed"
         );
-        assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0, "staging must be empty after promote");
+        assert_eq!(
+            fs::read_dir(mgr.staging_dir()).unwrap().count(),
+            0,
+            "staging must be empty after promote"
+        );
     }
 
     #[tokio::test]
@@ -1328,8 +1394,14 @@ mod tests {
                 "bin": {"clangd": "{{source.asset.bin}}"}
             }]),
         );
-        let err = format!("{:#}", mgr.install_package_from("clangd", &base).await.unwrap_err());
-        assert!(err.contains("clangd-23.1.0.zip") && err.contains("404"), "{err}");
+        let err = format!(
+            "{:#}",
+            mgr.install_package_from("clangd", &base).await.unwrap_err()
+        );
+        assert!(
+            err.contains("clangd-23.1.0.zip") && err.contains("404"),
+            "{err}"
+        );
         assert!(!mgr.packages_dir().join("clangd").exists());
         assert!(!mgr.bin_dir().join("clangd").exists());
         assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0);
@@ -1348,10 +1420,23 @@ mod tests {
                 "bin": {"winonly": "{{source.asset.bin}}"}
             }]),
         );
-        let err = format!("{:#}", mgr.install_package_from("winonly", "http://127.0.0.1:1").await.unwrap_err());
+        let err = format!(
+            "{:#}",
+            mgr.install_package_from("winonly", "http://127.0.0.1:1")
+                .await
+                .unwrap_err()
+        );
         assert!(err.contains("win_arm64"), "{err}");
-        assert!(err.contains(&host_label()) || err.contains("host target"), "{err}");
-        assert_eq!(fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0), 0);
+        assert!(
+            err.contains(&host_label()) || err.contains("host target"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_dir(mgr.staging_dir())
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0
+        );
     }
 
     #[tokio::test]
@@ -1366,18 +1451,28 @@ mod tests {
             ]),
         );
         for pkg in ["gemtool", "built-from-source"] {
-            let err = mgr.install_package_from(pkg, "http://127.0.0.1:1").await.unwrap_err().to_string();
+            let err = mgr
+                .install_package_from(pkg, "http://127.0.0.1:1")
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("PATH"), "{pkg}: {err}");
             assert!(!err.contains("does not download yet"), "{pkg}: {err}");
         }
-        assert_eq!(fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0), 0);
+        assert_eq!(
+            fs::read_dir(mgr.staging_dir())
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0
+        );
     }
 
     #[tokio::test]
     async fn missing_toolchain_fails_before_staging_with_a_typed_actionable_error() {
         let dir = tempfile::tempdir().unwrap();
         let no_tools = tempfile::tempdir().unwrap();
-        let mgr = MasonManager::new(dir.path().to_path_buf()).with_search_path(vec![no_tools.path().to_path_buf()]);
+        let mgr = MasonManager::new(dir.path().to_path_buf())
+            .with_search_path(vec![no_tools.path().to_path_buf()]);
         registry_with(
             &mgr,
             serde_json::json!([
@@ -1387,10 +1482,19 @@ mod tests {
                 {"name": "ruff", "source": {"id": "pkg:cargo/ruff@1.0.0"}, "bin": {"ruff": "cargo:ruff"}}
             ]),
         );
-        for (pkg, tool) in [("npm-lsp", "npm"), ("pyright", "python3"), ("gopls", "go"), ("ruff", "cargo")] {
+        for (pkg, tool) in [
+            ("npm-lsp", "npm"),
+            ("pyright", "python3"),
+            ("gopls", "go"),
+            ("ruff", "cargo"),
+        ] {
             let err = mgr.install_package(pkg).await.unwrap_err();
             match err.downcast_ref::<MasonError>() {
-                Some(MasonError::MissingToolchain { package, tool: missing, hint }) => {
+                Some(MasonError::MissingToolchain {
+                    package,
+                    tool: missing,
+                    hint,
+                }) => {
                     assert_eq!(package, pkg);
                     assert_eq!(*missing, tool, "{pkg}");
                     assert!(!hint.is_empty());
@@ -1399,7 +1503,10 @@ mod tests {
             }
         }
         assert!(
-            fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0) == 0,
+            fs::read_dir(mgr.staging_dir())
+                .map(|d| d.count())
+                .unwrap_or(0)
+                == 0,
             "a failed preflight must not stage anything"
         );
     }
@@ -1414,7 +1521,8 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         let no_tools = tempfile::tempdir().unwrap();
-        let mgr = MasonManager::new(dir.path().to_path_buf()).with_search_path(vec![no_tools.path().to_path_buf()]);
+        let mgr = MasonManager::new(dir.path().to_path_buf())
+            .with_search_path(vec![no_tools.path().to_path_buf()]);
         registry_with(
             &mgr,
             serde_json::json!([{
@@ -1428,11 +1536,20 @@ mod tests {
 
     #[test]
     fn install_timeout_setting_defaults_to_ten_minutes_and_rejects_nonsense() {
-        assert_eq!(parse_install_timeout(None).unwrap(), Duration::from_secs(600));
-        assert_eq!(parse_install_timeout(Some(" 2 ")).unwrap(), Duration::from_secs(2));
+        assert_eq!(
+            parse_install_timeout(None).unwrap(),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            parse_install_timeout(Some(" 2 ")).unwrap(),
+            Duration::from_secs(2)
+        );
         for bad in ["0", "-5", "abc", "", "1.5"] {
             let err = parse_install_timeout(Some(bad)).unwrap_err().to_string();
-            assert!(err.contains("SCHEHERAZADE_INSTALL_TIMEOUT_SECS"), "{bad}: {err}");
+            assert!(
+                err.contains("SCHEHERAZADE_INSTALL_TIMEOUT_SECS"),
+                "{bad}: {err}"
+            );
         }
     }
 
@@ -1455,9 +1572,16 @@ mod tests {
             "npm",
             &format!("sleep 300 &\necho $! > {p}\nwait", p = pids.display()),
         );
-        let bystander = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        let bystander = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap();
         let mgr = MasonManager::new(dir.path().join("mason"))
-            .with_search_path(vec![fake.path().to_path_buf(), "/usr/bin".into(), "/bin".into()])
+            .with_search_path(vec![
+                fake.path().to_path_buf(),
+                "/usr/bin".into(),
+                "/bin".into(),
+            ])
             .with_install_timeout(Duration::from_secs(1));
         registry_with(
             &mgr,
@@ -1474,8 +1598,15 @@ mod tests {
             }
             other => panic!("expected InstallTimeout, got {other:?} / {err:#}"),
         }
-        assert!(elapsed < Duration::from_secs(8), "timeout did not fire promptly: {elapsed:?}");
-        assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0, "staging dir must be removed");
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "timeout did not fire promptly: {elapsed:?}"
+        );
+        assert_eq!(
+            fs::read_dir(mgr.staging_dir()).unwrap().count(),
+            0,
+            "staging dir must be removed"
+        );
         assert!(!mgr.packages_dir().join("slow-lsp").exists());
 
         let grandchild: u32 = fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
@@ -1487,7 +1618,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(gone, "the installer's child process {grandchild} survived the timeout");
+        assert!(
+            gone,
+            "the installer's child process {grandchild} survived the timeout"
+        );
         assert!(pid_alive(bystander.id()), "an unrelated process was killed");
         let mut bystander = bystander;
         bystander.kill().unwrap();
@@ -1505,7 +1639,8 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let mgr = MasonManager::new(dir.path().to_path_buf()).with_install_timeout(Duration::from_secs(1));
+        let mgr = MasonManager::new(dir.path().to_path_buf())
+            .with_install_timeout(Duration::from_secs(1));
         registry_with(
             &mgr,
             serde_json::json!([{
@@ -1515,8 +1650,17 @@ mod tests {
             }]),
         );
         let started = std::time::Instant::now();
-        let err = mgr.install_package_from("stalled", &base).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<MasonError>(), Some(MasonError::InstallTimeout { .. })), "{err:#}");
+        let err = mgr
+            .install_package_from("stalled", &base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<MasonError>(),
+                Some(MasonError::InstallTimeout { .. })
+            ),
+            "{err:#}"
+        );
         assert!(started.elapsed() < Duration::from_secs(8));
         assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0);
     }
@@ -1525,7 +1669,8 @@ mod tests {
     async fn preflight_package_checks_the_toolchain_without_installing() {
         let dir = tempfile::tempdir().unwrap();
         let no_tools = tempfile::tempdir().unwrap();
-        let mgr = MasonManager::new(dir.path().to_path_buf()).with_search_path(vec![no_tools.path().to_path_buf()]);
+        let mgr = MasonManager::new(dir.path().to_path_buf())
+            .with_search_path(vec![no_tools.path().to_path_buf()]);
         registry_with(
             &mgr,
             serde_json::json!([
@@ -1534,10 +1679,19 @@ mod tests {
             ]),
         );
         let err = mgr.preflight_package("npm-lsp").await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<MasonError>(), Some(MasonError::MissingToolchain { tool: "npm", .. })), "{err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<MasonError>(),
+                Some(MasonError::MissingToolchain { tool: "npm", .. })
+            ),
+            "{err:#}"
+        );
         mgr.preflight_package("clangd").await.unwrap();
         let unknown = mgr.preflight_package("nope").await.unwrap_err().to_string();
         assert!(unknown.contains("not found in mason-registry"), "{unknown}");
-        assert!(!mgr.staging_dir().exists(), "preflight must not stage anything");
+        assert!(
+            !mgr.staging_dir().exists(),
+            "preflight must not stage anything"
+        );
     }
 }

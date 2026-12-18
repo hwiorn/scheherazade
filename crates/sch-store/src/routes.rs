@@ -85,7 +85,8 @@ pub(super) const ROUTES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS routes (
     CREATE INDEX IF NOT EXISTS idx_routes_path ON routes(path);
     PRAGMA user_version = 4;";
 
-const SELECT_ROUTES: &str = "SELECT r.symbol_id, r.method, r.path, r.framework, f.path, s.start_line,
+const SELECT_ROUTES: &str =
+    "SELECT r.symbol_id, r.method, r.path, r.framework, f.path, s.start_line,
         r.handler_ref, r.handler_symbol_id, h.name, hf.path, h.start_line, r.status, r.reason
     FROM routes r
     JOIN symbols s ON s.id = r.symbol_id
@@ -213,9 +214,9 @@ impl Store {
         url: &str,
         limit: usize,
     ) -> Result<Vec<RouteRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("{SELECT_ROUTES} ORDER BY r.path, r.method, r.symbol_id"))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "{SELECT_ROUTES} ORDER BY r.path, r.method, r.symbol_id"
+        ))?;
         let rows = stmt.query_map([], map_route)?;
         let mut out = Vec::new();
         for row in rows {
@@ -393,10 +394,23 @@ mod tests {
         let hit = store.routes_for_url(Some("get"), "/users/42", 10).unwrap();
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].symbol_id, r1);
-        assert!(store.routes_for_url(Some("POST"), "/users/42", 10).unwrap().is_empty());
-        let any = store.routes_for_url(Some("DELETE"), "/users/7/posts", 10).unwrap();
+        assert!(
+            store
+                .routes_for_url(Some("POST"), "/users/42", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let any = store
+            .routes_for_url(Some("DELETE"), "/users/7/posts", 10)
+            .unwrap();
         assert_eq!(any[0].symbol_id, r2);
-        assert_eq!(store.routes_for_url(None, "/users/7/posts", 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .routes_for_url(None, "/users/7/posts", 10)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(store.routes_for_url(None, "/users", 10).unwrap().is_empty());
     }
 

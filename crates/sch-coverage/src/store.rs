@@ -51,8 +51,10 @@ pub fn resolve_path(raw: &str, repo_root: &Path, known: &HashSet<String>) -> Opt
     if known.contains(&p) {
         return Some(p);
     }
-    let reported_is_longer: Vec<&String> =
-        known.iter().filter(|k| p.ends_with(&format!("/{k}"))).collect();
+    let reported_is_longer: Vec<&String> = known
+        .iter()
+        .filter(|k| p.ends_with(&format!("/{k}")))
+        .collect();
     if let Some(best) = reported_is_longer.iter().max_by_key(|k| k.len()) {
         return Some((*best).clone());
     }
@@ -92,10 +94,18 @@ pub fn ingest(
     let mut spans: BTreeMap<String, Vec<SymbolRecord>> = BTreeMap::new();
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let conn = store.connection();
-    let tx = conn.unchecked_transaction().context("begin test_cover transaction")?;
-    let mut report = IngestReport { tests: tests.len(), ..IngestReport::default() };
+    let tx = conn
+        .unchecked_transaction()
+        .context("begin test_cover transaction")?;
+    let mut report = IngestReport {
+        tests: tests.len(),
+        ..IngestReport::default()
+    };
     for t in tests {
-        tx.execute("DELETE FROM test_cover WHERE test_id = ?1", params![t.test_id])?;
+        tx.execute(
+            "DELETE FROM test_cover WHERE test_id = ?1",
+            params![t.test_id],
+        )?;
         let mut merged: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         for (raw, lines) in &t.files {
             match resolve_path(raw, repo_root, &known) {
@@ -179,8 +189,7 @@ fn collect_tests(
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-const SELECT_TESTS: &str =
-    "SELECT test_id, test_file, granularity, collected_rev FROM test_cover";
+const SELECT_TESTS: &str = "SELECT test_id, test_file, granularity, collected_rev FROM test_cover";
 
 /// Tests that ran the function `file::name` (any of its lines).
 pub fn tests_covering_symbol(store: &Store, file: &str, name: &str) -> Result<Vec<CoveringTest>> {
@@ -226,7 +235,11 @@ pub fn tests_in_test_file(store: &Store, test_file: &str) -> Result<Vec<Covering
 
 /// Every test whose test file lives under `dir` (`""` = anywhere).
 pub fn tests_under_dir(store: &Store, dir: &str) -> Result<Vec<CoveringTest>> {
-    let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir.trim_end_matches('/')) };
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", dir.trim_end_matches('/'))
+    };
     let all = collect_tests(
         store,
         &format!("{SELECT_TESTS} WHERE test_file IS NOT NULL GROUP BY test_id ORDER BY test_id"),
@@ -234,14 +247,19 @@ pub fn tests_under_dir(store: &Store, dir: &str) -> Result<Vec<CoveringTest>> {
     )?;
     Ok(all
         .into_iter()
-        .filter(|t| t.test_file.as_deref().is_some_and(|f| f.starts_with(&prefix)))
+        .filter(|t| {
+            t.test_file
+                .as_deref()
+                .is_some_and(|f| f.starts_with(&prefix))
+        })
         .collect())
 }
 
 /// Distinct revs coverage was collected at (None = recorded without a known rev).
 pub fn collected_revs(store: &Store) -> Result<Vec<Option<String>>> {
-    let mut stmt =
-        store.connection().prepare("SELECT DISTINCT collected_rev FROM test_cover ORDER BY 1")?;
+    let mut stmt = store
+        .connection()
+        .prepare("SELECT DISTINCT collected_rev FROM test_cover ORDER BY 1")?;
     let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
@@ -271,8 +289,15 @@ pub(crate) mod fixtures {
     }
 
     pub fn put(store: &mut Store, file: &str, syms: Vec<SymbolRecord>) {
-        let stat = FileStat { size: 1, mtime_ns: 1, ctime_ns: 1, inode: 1 };
-        store.commit_code_file(file, "python", &stat, "h", "r", &syms, &[]).unwrap();
+        let stat = FileStat {
+            size: 1,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 1,
+        };
+        store
+            .commit_code_file(file, "python", &stat, "h", "r", &syms, &[])
+            .unwrap();
     }
 
     pub fn id(store: &Store, file: &str, name: &str) -> i64 {
@@ -301,9 +326,24 @@ pub(crate) mod fixtures {
     /// app.py: run(1-4) calls add; tests/test_calc.py: test_add(1-3), test_sub(5-7)
     pub fn project() -> Store {
         let mut s = Store::open_in_memory().unwrap();
-        put(&mut s, "src/calc.py", vec![sym("src/calc.py", "add", 3, 5), sym("src/calc.py", "sub", 8, 10), sym("src/calc.py", "mul", 13, 15)]);
+        put(
+            &mut s,
+            "src/calc.py",
+            vec![
+                sym("src/calc.py", "add", 3, 5),
+                sym("src/calc.py", "sub", 8, 10),
+                sym("src/calc.py", "mul", 13, 15),
+            ],
+        );
         put(&mut s, "src/app.py", vec![sym("src/app.py", "run", 1, 4)]);
-        put(&mut s, "tests/test_calc.py", vec![sym("tests/test_calc.py", "test_add", 1, 3), sym("tests/test_calc.py", "test_sub", 5, 7)]);
+        put(
+            &mut s,
+            "tests/test_calc.py",
+            vec![
+                sym("tests/test_calc.py", "test_add", 1, 3),
+                sym("tests/test_calc.py", "test_sub", 5, 7),
+            ],
+        );
         let (run, add) = (id(&s, "src/app.py", "run"), id(&s, "src/calc.py", "add"));
         calls(&mut s, run, add);
         s
@@ -316,16 +356,29 @@ mod tests {
     use super::*;
     use crate::model::FileCoverage;
 
-    fn cov(test: &str, tfile: Option<&str>, g: Granularity, files: &[(&str, &[u32])]) -> TestCoverage {
+    fn cov(
+        test: &str,
+        tfile: Option<&str>,
+        g: Granularity,
+        files: &[(&str, &[u32])],
+    ) -> TestCoverage {
         let mut fc = FileCoverage::new();
         for (p, ls) in files {
             fc.insert(p.to_string(), ls.iter().copied().collect());
         }
-        TestCoverage { test_id: test.into(), test_file: tfile.map(str::to_string), granularity: g, files: fc }
+        TestCoverage {
+            test_id: test.into(),
+            test_file: tfile.map(str::to_string),
+            granularity: g,
+            files: fc,
+        }
     }
 
     fn meta(rev: &str) -> IngestMeta {
-        IngestMeta { rev: Some(rev.into()), at: 100 }
+        IngestMeta {
+            rev: Some(rev.into()),
+            at: 100,
+        }
     }
 
     #[test]
@@ -343,7 +396,17 @@ mod tests {
             .unwrap()
             .collect::<std::result::Result<_, _>>()
             .unwrap();
-        for c in ["test_id", "test_file", "source_file", "symbol_id", "line_start", "line_end", "granularity", "collected_rev", "collected_at"] {
+        for c in [
+            "test_id",
+            "test_file",
+            "source_file",
+            "symbol_id",
+            "line_start",
+            "line_end",
+            "granularity",
+            "collected_rev",
+            "collected_at",
+        ] {
             assert!(cols.iter().any(|x| x == c), "missing column {c}: {cols:?}");
         }
     }
@@ -351,20 +414,42 @@ mod tests {
     #[test]
     fn lines_map_to_innermost_symbol_and_outside_lines_to_null() {
         let s = project();
-        let t = cov("tests/test_calc.py::test_add", Some("tests/test_calc.py"), Granularity::Test,
-            &[("src/calc.py", &[1, 3, 4, 9])]);
+        let t = cov(
+            "tests/test_calc.py::test_add",
+            Some("tests/test_calc.py"),
+            Granularity::Test,
+            &[("src/calc.py", &[1, 3, 4, 9])],
+        );
         let r = ingest(&s, &[t], Path::new("/w"), &meta("abc")).unwrap();
         assert_eq!(r.rows, 3);
         let add = tests_covering_symbol(&s, "src/calc.py", "add").unwrap();
         assert_eq!(add.len(), 1);
         assert_eq!(add[0].test_id, "tests/test_calc.py::test_add");
         assert_eq!(add[0].collected_rev.as_deref(), Some("abc"));
-        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "sub").unwrap().len(), 1, "line 9 is in sub");
-        assert!(tests_covering_symbol(&s, "src/calc.py", "mul").unwrap().is_empty());
-        let (sid, fq): (Option<i64>, Option<String>) = s.connection()
-            .query_row("SELECT symbol_id, symbol_fq FROM test_cover WHERE line_start = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        assert_eq!(
+            tests_covering_symbol(&s, "src/calc.py", "sub")
+                .unwrap()
+                .len(),
+            1,
+            "line 9 is in sub"
+        );
+        assert!(
+            tests_covering_symbol(&s, "src/calc.py", "mul")
+                .unwrap()
+                .is_empty()
+        );
+        let (sid, fq): (Option<i64>, Option<String>) = s
+            .connection()
+            .query_row(
+                "SELECT symbol_id, symbol_fq FROM test_cover WHERE line_start = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
-        assert!(sid.is_none() && fq.is_none(), "line 1 is outside any function");
+        assert!(
+            sid.is_none() && fq.is_none(),
+            "line 1 is outside any function"
+        );
     }
 
     #[test]
@@ -372,18 +457,43 @@ mod tests {
         let s = project();
         let t = cov("t", None, Granularity::Test, &[("src/calc.py", &[5, 8])]);
         ingest(&s, &[t], Path::new("/w"), &meta("r")).unwrap();
-        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "add").unwrap().len(), 1, "line 5 is add's last line");
-        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "sub").unwrap().len(), 1, "line 8 is sub's first line");
+        assert_eq!(
+            tests_covering_symbol(&s, "src/calc.py", "add")
+                .unwrap()
+                .len(),
+            1,
+            "line 5 is add's last line"
+        );
+        assert_eq!(
+            tests_covering_symbol(&s, "src/calc.py", "sub")
+                .unwrap()
+                .len(),
+            1,
+            "line 8 is sub's first line"
+        );
     }
 
     #[test]
     fn nested_function_takes_innermost() {
         let mut s = Store::open_in_memory().unwrap();
-        put(&mut s, "a.py", vec![sym("a.py", "outer", 1, 10), sym("a.py", "inner", 3, 5)]);
-        ingest(&s, &[cov("t", None, Granularity::Test, &[("a.py", &[4, 8])])], Path::new("/w"), &meta("r")).unwrap();
+        put(
+            &mut s,
+            "a.py",
+            vec![sym("a.py", "outer", 1, 10), sym("a.py", "inner", 3, 5)],
+        );
+        ingest(
+            &s,
+            &[cov("t", None, Granularity::Test, &[("a.py", &[4, 8])])],
+            Path::new("/w"),
+            &meta("r"),
+        )
+        .unwrap();
         assert_eq!(tests_covering_symbol(&s, "a.py", "inner").unwrap().len(), 1);
         assert_eq!(tests_covering_symbol(&s, "a.py", "outer").unwrap().len(), 1);
-        let rows: i64 = s.connection().query_row("SELECT COUNT(*) FROM test_cover", [], |r| r.get(0)).unwrap();
+        let rows: i64 = s
+            .connection()
+            .query_row("SELECT COUNT(*) FROM test_cover", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(rows, 2, "line 4 -> inner only, line 8 -> outer only");
     }
 
@@ -393,21 +503,54 @@ mod tests {
         let a = cov("a", None, Granularity::Test, &[("src/calc.py", &[3])]);
         let b = cov("b", None, Granularity::Test, &[("src/calc.py", &[3])]);
         ingest(&s, &[a, b], Path::new("/w"), &meta("r1")).unwrap();
-        ingest(&s, &[cov("a", None, Granularity::Test, &[("src/calc.py", &[9])])], Path::new("/w"), &meta("r2")).unwrap();
-        let add: Vec<_> = tests_covering_symbol(&s, "src/calc.py", "add").unwrap().into_iter().map(|t| t.test_id).collect();
+        ingest(
+            &s,
+            &[cov("a", None, Granularity::Test, &[("src/calc.py", &[9])])],
+            Path::new("/w"),
+            &meta("r2"),
+        )
+        .unwrap();
+        let add: Vec<_> = tests_covering_symbol(&s, "src/calc.py", "add")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.test_id)
+            .collect();
         assert_eq!(add, vec!["b"]);
-        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "sub").unwrap()[0].test_id, "a");
-        assert_eq!(collected_revs(&s).unwrap(), vec![Some("r1".into()), Some("r2".into())]);
+        assert_eq!(
+            tests_covering_symbol(&s, "src/calc.py", "sub").unwrap()[0].test_id,
+            "a"
+        );
+        assert_eq!(
+            collected_revs(&s).unwrap(),
+            vec![Some("r1".into()), Some("r2".into())]
+        );
     }
 
     #[test]
     fn unindexed_files_are_reported_not_stored_and_paths_resolve() {
         let s = project();
-        let t = cov("t", None, Granularity::File, &[("/w/src/calc.py", &[3]), ("vendor/x.py", &[1]), ("example.com/m/src/app.py", &[1])]);
+        let t = cov(
+            "t",
+            None,
+            Granularity::File,
+            &[
+                ("/w/src/calc.py", &[3]),
+                ("vendor/x.py", &[1]),
+                ("example.com/m/src/app.py", &[1]),
+            ],
+        );
         let r = ingest(&s, &[t], Path::new("/w"), &meta("r")).unwrap();
         assert_eq!(r.skipped_files, vec!["vendor/x.py"]);
-        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "add").unwrap()[0].granularity, Granularity::File);
-        assert_eq!(tests_covering_symbol(&s, "src/app.py", "run").unwrap().len(), 1);
+        assert_eq!(
+            tests_covering_symbol(&s, "src/calc.py", "add").unwrap()[0].granularity,
+            Granularity::File
+        );
+        assert_eq!(
+            tests_covering_symbol(&s, "src/app.py", "run")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -418,11 +561,23 @@ mod tests {
 
     #[test]
     fn resolve_path_rules() {
-        let known: HashSet<String> = ["src/a.py", "pkg/src/a.py", "calc/calc.go"].iter().map(|s| s.to_string()).collect();
+        let known: HashSet<String> = ["src/a.py", "pkg/src/a.py", "calc/calc.go"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let r = Path::new("/w");
-        assert_eq!(resolve_path("./src/a.py", r, &known).as_deref(), Some("src/a.py"));
-        assert_eq!(resolve_path("/w/src/a.py", r, &known).as_deref(), Some("src/a.py"));
-        assert_eq!(resolve_path("mod/calc/calc.go", r, &known).as_deref(), Some("calc/calc.go"));
+        assert_eq!(
+            resolve_path("./src/a.py", r, &known).as_deref(),
+            Some("src/a.py")
+        );
+        assert_eq!(
+            resolve_path("/w/src/a.py", r, &known).as_deref(),
+            Some("src/a.py")
+        );
+        assert_eq!(
+            resolve_path("mod/calc/calc.go", r, &known).as_deref(),
+            Some("calc/calc.go")
+        );
         assert_eq!(resolve_path("a.py", r, &known), None, "ambiguous suffix");
         assert_eq!(resolve_path("/elsewhere/z.py", r, &known), None);
     }
@@ -430,11 +585,30 @@ mod tests {
     #[test]
     fn folder_and_file_queries() {
         let s = project();
-        ingest(&s, &[
-            cov("tests/test_calc.py::test_add", Some("tests/test_calc.py"), Granularity::Test, &[("src/calc.py", &[3])]),
-            cov("tests/sub/test_x.py::test_x", Some("tests/sub/test_x.py"), Granularity::Test, &[("src/app.py", &[2])]),
-        ], Path::new("/w"), &meta("r")).unwrap();
-        assert_eq!(tests_in_test_file(&s, "tests/test_calc.py").unwrap().len(), 1);
+        ingest(
+            &s,
+            &[
+                cov(
+                    "tests/test_calc.py::test_add",
+                    Some("tests/test_calc.py"),
+                    Granularity::Test,
+                    &[("src/calc.py", &[3])],
+                ),
+                cov(
+                    "tests/sub/test_x.py::test_x",
+                    Some("tests/sub/test_x.py"),
+                    Granularity::Test,
+                    &[("src/app.py", &[2])],
+                ),
+            ],
+            Path::new("/w"),
+            &meta("r"),
+        )
+        .unwrap();
+        assert_eq!(
+            tests_in_test_file(&s, "tests/test_calc.py").unwrap().len(),
+            1
+        );
         assert_eq!(tests_under_dir(&s, "tests/sub").unwrap().len(), 1);
         assert_eq!(tests_under_dir(&s, "tests").unwrap().len(), 2);
         assert_eq!(tests_under_dir(&s, "").unwrap().len(), 2);

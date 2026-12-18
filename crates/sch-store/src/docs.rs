@@ -110,7 +110,10 @@ impl DocCitation {
     /// One line for a caller listing where a symbol is documented:
     /// `path:line (heading path)`, with `(stale: ...)` appended when `stale` is not empty.
     pub fn display(&self, stale: &[String]) -> String {
-        let mut out = format!("{}:{} ({})", self.section.file_path, self.line, self.section.heading_path);
+        let mut out = format!(
+            "{}:{} ({})",
+            self.section.file_path, self.line, self.section.heading_path
+        );
         if !stale.is_empty() {
             out.push_str(&format!(" (stale: {})", stale.join("; ")));
         }
@@ -274,7 +277,11 @@ impl Store {
                 heading_path: r.get(3)?,
                 line_start,
                 line_end: r.get::<_, i64>(5)? as u32,
-                hit_line: if contiguous { line_start + idx as u32 } else { line_start },
+                hit_line: if contiguous {
+                    line_start + idx as u32
+                } else {
+                    line_start
+                },
                 snippet: truncate_chars(line.trim(), SNIPPET_CHARS),
                 score: -r.get::<_, f64>(8)?,
             })
@@ -354,7 +361,13 @@ impl Store {
         let Some(top) = scored.iter().map(|(s, _)| *s).reduce(f64::max) else {
             return Ok(None);
         };
-        Ok(Some(scored.into_iter().filter(|(s, _)| *s == top).map(|(_, r)| r).collect()))
+        Ok(Some(
+            scored
+                .into_iter()
+                .filter(|(s, _)| *s == top)
+                .map(|(_, r)| r)
+                .collect(),
+        ))
     }
 
     pub fn section_ref(&self, id: i64) -> Result<Option<DocSectionRef>> {
@@ -398,9 +411,10 @@ impl Store {
              WHERE file_id = ?1 AND line_start >= ?2 AND line_start <= ?3
              ORDER BY line_start, ordinal",
         )?;
-        let parts = stmt.query_map(params![file_id, section.line_start as i64, subtree_end], |r| {
-            r.get::<_, String>(0)
-        })?;
+        let parts = stmt.query_map(
+            params![file_id, section.line_start as i64, subtree_end],
+            |r| r.get::<_, String>(0),
+        )?;
         let mut text = String::new();
         let mut truncated = false;
         for part in parts {
@@ -496,7 +510,10 @@ mod tests {
         put_doc(&mut s, "docs/guide.md", GUIDE);
         let by_words = s.search_doc_sections("user name", 5).unwrap();
         assert_eq!(by_words[0].heading_path, "Setup");
-        assert_eq!((by_words[0].file_path.as_str(), by_words[0].hit_line), ("docs/guide.md", 3));
+        assert_eq!(
+            (by_words[0].file_path.as_str(), by_words[0].hit_line),
+            ("docs/guide.md", 3)
+        );
         assert!(by_words[0].snippet.contains("getUserName"));
         let by_file = s.search_doc_sections("read file sync", 5).unwrap();
         assert_eq!(by_file[0].heading_path, "Setup > Config");
@@ -517,7 +534,11 @@ mod tests {
     #[test]
     fn bm25_ranks_the_section_that_mentions_the_term_more_ahead() {
         let mut s = store();
-        put_doc(&mut s, "a.md", "# One\nindexer\n# Two\nindexer indexer indexer indexer\n");
+        put_doc(
+            &mut s,
+            "a.md",
+            "# One\nindexer\n# Two\nindexer indexer indexer indexer\n",
+        );
         let hits = s.search_doc_sections("indexer", 5).unwrap();
         assert_eq!(hits[0].title, "Two");
     }
@@ -526,9 +547,22 @@ mod tests {
     fn re_extraction_replaces_sections_and_leaves_no_fts_rows_behind() {
         let mut s = store();
         put_doc(&mut s, "a.md", "# Old\nalphaword\n# Second\nx\n");
-        assert_eq!((s.doc_section_count().unwrap(), s.doc_fts_row_count().unwrap()), (2, 2));
-        s.commit_file_batch(&[], &[doc_item("a.md", "# New\nbetaword\n")]).unwrap();
-        assert_eq!((s.doc_section_count().unwrap(), s.doc_fts_row_count().unwrap()), (1, 1));
+        assert_eq!(
+            (
+                s.doc_section_count().unwrap(),
+                s.doc_fts_row_count().unwrap()
+            ),
+            (2, 2)
+        );
+        s.commit_file_batch(&[], &[doc_item("a.md", "# New\nbetaword\n")])
+            .unwrap();
+        assert_eq!(
+            (
+                s.doc_section_count().unwrap(),
+                s.doc_fts_row_count().unwrap()
+            ),
+            (1, 1)
+        );
         assert!(s.search_doc_sections("alphaword", 5).unwrap().is_empty());
         assert_eq!(s.search_doc_sections("betaword", 5).unwrap().len(), 1);
     }
@@ -537,9 +571,18 @@ mod tests {
     fn deleting_the_file_cascades_to_sections_fts_mentions_and_links() {
         let mut s = store();
         put_doc(&mut s, "a.md", "# T\ncall `Widget` see [b](b.md)\n");
-        s.prune_missing_files(&std::collections::HashSet::new()).unwrap();
-        for table in ["doc_sections", "fts_doc_sections", "doc_mentions", "doc_links"] {
-            let n: i64 = s.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        s.prune_missing_files(&std::collections::HashSet::new())
+            .unwrap();
+        for table in [
+            "doc_sections",
+            "fts_doc_sections",
+            "doc_mentions",
+            "doc_links",
+        ] {
+            let n: i64 = s
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
             assert_eq!(n, 0, "{table}");
         }
     }
@@ -547,50 +590,86 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_leaves_user_version_alone() {
         let s = store();
-        let before: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let before: i64 = s
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         s.migrate_doc_sections().unwrap();
         s.migrate().unwrap();
-        let after: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let after: i64 = s
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(before, after);
     }
 
     #[test]
     fn get_section_returns_the_subtree_capped_and_refuses_ties() {
         let mut s = store();
-        put_doc(&mut s, "docs/a.md", "# Top\ntop body\n## Sub\nsub body\n# Other\nother body\n");
+        put_doc(
+            &mut s,
+            "docs/a.md",
+            "# Top\ntop body\n## Sub\nsub body\n# Other\nother body\n",
+        );
         put_doc(&mut s, "docs/b.md", "# Other\nsecond other\n");
-        let SectionLookup::Found(top) = s.get_doc_section("Top", 2000).unwrap() else { panic!("not found") };
+        let SectionLookup::Found(top) = s.get_doc_section("Top", 2000).unwrap() else {
+            panic!("not found")
+        };
         assert_eq!(top.text, "# Top\ntop body\n## Sub\nsub body");
         assert_eq!((top.section.line_start, top.subtree_end), (1, 4));
         assert!(!top.truncated);
-        let SectionLookup::Found(cut) = s.get_doc_section("Top > Sub", 6).unwrap() else { panic!("not found") };
+        let SectionLookup::Found(cut) = s.get_doc_section("Top > Sub", 6).unwrap() else {
+            panic!("not found")
+        };
         assert_eq!(cut.text, "## Sub");
         assert!(cut.truncated);
-        assert!(matches!(s.get_doc_section("Other", 100).unwrap(), SectionLookup::Ambiguous(v) if v.len() == 2));
-        let SectionLookup::Found(scoped) = s.get_doc_section("docs/b.md::Other", 100).unwrap() else { panic!("not found") };
+        assert!(
+            matches!(s.get_doc_section("Other", 100).unwrap(), SectionLookup::Ambiguous(v) if v.len() == 2)
+        );
+        let SectionLookup::Found(scoped) = s.get_doc_section("docs/b.md::Other", 100).unwrap()
+        else {
+            panic!("not found")
+        };
         assert_eq!(scoped.text, "# Other\nsecond other");
         let id = top.section.section_id.to_string();
-        assert!(matches!(s.get_doc_section(&id, 100).unwrap(), SectionLookup::Found(_)));
-        assert!(matches!(s.get_doc_section("nope", 100).unwrap(), SectionLookup::NotFound));
+        assert!(matches!(
+            s.get_doc_section(&id, 100).unwrap(),
+            SectionLookup::Found(_)
+        ));
+        assert!(matches!(
+            s.get_doc_section("nope", 100).unwrap(),
+            SectionLookup::NotFound
+        ));
     }
 
     #[test]
     fn a_citation_displays_as_a_file_line_with_stale_reasons() {
         let c = DocCitation {
-            section: DocSectionRef { section_id: 1, file_path: "d.md".into(), heading_path: "A > B".into(), line_start: 3, line_end: 5 },
+            section: DocSectionRef {
+                section_id: 1,
+                file_path: "d.md".into(),
+                heading_path: "A > B".into(),
+                line_start: 3,
+                line_end: 5,
+            },
             confidence: 1.0,
             provenance: "EXTRACTED".into(),
             line: 4,
         };
         assert_eq!(c.display(&[]), "d.md:4 (A > B)");
-        assert_eq!(c.display(&["cites X".into(), "w.rs changed".into()]), "d.md:4 (A > B) (stale: cites X; w.rs changed)");
+        assert_eq!(
+            c.display(&["cites X".into(), "w.rs changed".into()]),
+            "d.md:4 (A > B) (stale: cites X; w.rs changed)"
+        );
     }
 
     #[test]
     fn the_exact_title_outranks_a_longer_title_that_merely_contains_it() {
         let mut s = store();
         put_doc(&mut s, "a.md", "# Setup guide\nx\n# Setup\ny\n");
-        let SectionLookup::Found(f) = s.get_doc_section("setup", 100).unwrap() else { panic!("not found") };
+        let SectionLookup::Found(f) = s.get_doc_section("setup", 100).unwrap() else {
+            panic!("not found")
+        };
         assert_eq!(f.section.heading_path, "Setup");
     }
 }

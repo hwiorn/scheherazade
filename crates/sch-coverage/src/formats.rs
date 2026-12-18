@@ -26,7 +26,8 @@ pub fn sniff(text: &str) -> Option<Format> {
         return Some(Format::GoCover);
     }
     if trimmed.starts_with("<?xml") || trimmed.starts_with('<') {
-        if head.contains("<report") && head.contains("jacoco") || head.contains("<!DOCTYPE report") {
+        if head.contains("<report") && head.contains("jacoco") || head.contains("<!DOCTYPE report")
+        {
             return Some(Format::Jacoco);
         }
         if head.contains("<coverage") {
@@ -45,8 +46,7 @@ pub fn sniff(text: &str) -> Option<Format> {
     None
 }
 
-const UNRECOGNIZED: &str =
-    "unrecognized coverage file (expected LCOV, Cobertura XML, JaCoCo XML, istanbul JSON or a Go coverprofile)";
+const UNRECOGNIZED: &str = "unrecognized coverage file (expected LCOV, Cobertura XML, JaCoCo XML, istanbul JSON or a Go coverprofile)";
 
 /// Parses one coverage file of any supported format into executed lines per source file.
 pub fn parse_auto(text: &str) -> Result<FileCoverage> {
@@ -104,10 +104,10 @@ fn lcov_records(text: &str) -> Vec<(Option<String>, FileCoverage)> {
     let mut fn_hit: Vec<String> = Vec::new();
     let mut cur = FileCoverage::new();
     let flush = |path: &mut Option<String>,
-                     lines: &mut LineSet,
-                     fn_lines: &mut BTreeMap<String, u32>,
-                     fn_hit: &mut Vec<String>,
-                     cur: &mut FileCoverage| {
+                 lines: &mut LineSet,
+                 fn_lines: &mut BTreeMap<String, u32>,
+                 fn_hit: &mut Vec<String>,
+                 cur: &mut FileCoverage| {
         if let Some(p) = path.take() {
             for name in fn_hit.drain(..) {
                 if let Some(l) = fn_lines.get(&name) {
@@ -168,7 +168,9 @@ fn parse_hits(s: &str) -> Option<u64> {
     if s == "-" {
         return Some(0);
     }
-    s.parse::<f64>().ok().map(|v| if v > 0.0 { v as u64 } else { 0 })
+    s.parse::<f64>()
+        .ok()
+        .map(|v| if v > 0.0 { v as u64 } else { 0 })
 }
 
 fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
@@ -188,10 +190,15 @@ pub fn parse_cobertura(text: &str) -> Result<FileCoverage> {
     let mut out = FileCoverage::new();
     let mut classes: Vec<(String, LineSet)> = Vec::new();
     loop {
-        match reader.read_event().map_err(|e| anyhow!("malformed Cobertura XML: {e}"))? {
+        match reader
+            .read_event()
+            .map_err(|e| anyhow!("malformed Cobertura XML: {e}"))?
+        {
             Event::Start(e) if e.name().as_ref() == b"source" => in_source = true,
             Event::Text(t) if in_source => {
-                let v = t.unescape().map_err(|e| anyhow!("malformed Cobertura XML: {e}"))?;
+                let v = t
+                    .unescape()
+                    .map_err(|e| anyhow!("malformed Cobertura XML: {e}"))?;
                 let v = v.trim();
                 if !v.is_empty() {
                     sources.push(v.to_string());
@@ -239,7 +246,10 @@ pub fn parse_jacoco(text: &str) -> Result<FileCoverage> {
     let mut lines = LineSet::new();
     let mut out = FileCoverage::new();
     loop {
-        match reader.read_event().map_err(|e| anyhow!("malformed JaCoCo XML: {e}"))? {
+        match reader
+            .read_event()
+            .map_err(|e| anyhow!("malformed JaCoCo XML: {e}"))?
+        {
             Event::Start(e) if e.name().as_ref() == b"package" => {
                 package = attr(&e, "name").unwrap_or_default();
             }
@@ -257,7 +267,11 @@ pub fn parse_jacoco(text: &str) -> Result<FileCoverage> {
             }
             Event::End(e) if e.name().as_ref() == b"sourcefile" => {
                 if let Some(name) = sourcefile.take() {
-                    let path = if package.is_empty() { name } else { format!("{package}/{name}") };
+                    let path = if package.is_empty() {
+                        name
+                    } else {
+                        format!("{package}/{name}")
+                    };
                     add_lines(&mut out, &path, std::mem::take(&mut lines));
                 }
             }
@@ -273,7 +287,9 @@ pub fn parse_jacoco(text: &str) -> Result<FileCoverage> {
 pub fn parse_istanbul(text: &str) -> Result<FileCoverage> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| anyhow!("malformed istanbul JSON: {e}"))?;
-    let obj = v.as_object().ok_or_else(|| anyhow!("istanbul JSON must be an object of files"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("istanbul JSON must be an object of files"))?;
     let mut out = FileCoverage::new();
     for (key, file) in obj {
         let path = file.get("path").and_then(|p| p.as_str()).unwrap_or(key);
@@ -291,7 +307,10 @@ pub fn parse_istanbul(text: &str) -> Result<FileCoverage> {
         ) {
             for (id, loc) in map {
                 if counts.get(id).and_then(|c| c.as_u64()).unwrap_or(0) > 0
-                    && let Some(l) = loc.get("start").and_then(|s| s.get("line")).and_then(|l| l.as_u64())
+                    && let Some(l) = loc
+                        .get("start")
+                        .and_then(|s| s.get("line"))
+                        .and_then(|l| l.as_u64())
                 {
                     lines.insert(l as u32);
                 }
@@ -304,8 +323,20 @@ pub fn parse_istanbul(text: &str) -> Result<FileCoverage> {
             for (id, decl) in map {
                 if counts.get(id).and_then(|c| c.as_u64()).unwrap_or(0) > 0 {
                     let l = line_of(decl, "decl", "start")
-                        .or_else(|| decl.get("decl").and_then(|d| d.get("start")).and_then(|s| s.get("line")).and_then(|x| x.as_u64()).map(|x| x as u32))
-                        .or_else(|| decl.get("loc").and_then(|d| d.get("start")).and_then(|s| s.get("line")).and_then(|x| x.as_u64()).map(|x| x as u32));
+                        .or_else(|| {
+                            decl.get("decl")
+                                .and_then(|d| d.get("start"))
+                                .and_then(|s| s.get("line"))
+                                .and_then(|x| x.as_u64())
+                                .map(|x| x as u32)
+                        })
+                        .or_else(|| {
+                            decl.get("loc")
+                                .and_then(|d| d.get("start"))
+                                .and_then(|s| s.get("line"))
+                                .and_then(|x| x.as_u64())
+                                .map(|x| x as u32)
+                        });
                     if let Some(l) = l {
                         lines.insert(l);
                     }
@@ -326,12 +357,16 @@ pub fn parse_go_cover(text: &str) -> Result<FileCoverage> {
         if line.is_empty() || line.starts_with("mode:") {
             continue;
         }
-        let Some((file, rest)) = line.rsplit_once(':') else { continue };
+        let Some((file, rest)) = line.rsplit_once(':') else {
+            continue;
+        };
         let mut it = rest.split_whitespace();
         let (Some(span), Some(_stmts), Some(count)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
-        let Some((start, end)) = span.split_once(',') else { continue };
+        let Some((start, end)) = span.split_once(',') else {
+            continue;
+        };
         let line_of = |p: &str| p.split('.').next().and_then(|n| n.parse::<u32>().ok());
         let (Some(s), Some(e), Ok(c)) = (line_of(start), line_of(end), count.parse::<u64>()) else {
             continue;
@@ -367,7 +402,11 @@ pub fn parse_pytest_contexts(text: &str) -> Result<BTreeMap<String, FileCoverage
                 if test.is_empty() {
                     continue;
                 }
-                add_lines(out.entry(test.to_string()).or_default(), &path.replace('\\', "/"), [line]);
+                add_lines(
+                    out.entry(test.to_string()).or_default(),
+                    &path.replace('\\', "/"),
+                    [line],
+                );
             }
         }
     }
@@ -379,7 +418,9 @@ mod tests {
     use super::*;
 
     fn lines(fc: &FileCoverage, p: &str) -> Vec<u32> {
-        fc.get(p).map(|s| s.iter().copied().collect()).unwrap_or_default()
+        fc.get(p)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     const LCOV: &str = "TN:\nSF:/work/app/src/calc.py\nFN:3,add\nFN:9,sub\nFNDA:4,add\nFNDA:0,sub\nFNF:2\nFNH:1\nDA:3,4\nDA:4,4\nDA:9,0\nDA:10,0\nDA:12,2,abc123\nLF:5\nLH:3\nend_of_record\nTN:\nSF:src/other.py\nDA:1,1\nend_of_record\n";
@@ -416,7 +457,10 @@ mod tests {
     #[test]
     fn lcov_by_test_refuses_unnamed_records() {
         let e = parse_lcov_by_test("TN:\nSF:s.py\nDA:1,1\nend_of_record\n").unwrap_err();
-        assert!(e.to_string().contains("1 LCOV records carry no test name"), "{e}");
+        assert!(
+            e.to_string().contains("1 LCOV records carry no test name"),
+            "{e}"
+        );
     }
 
     const COBERTURA: &str = r#"<?xml version="1.0" ?>
@@ -487,7 +531,12 @@ mod tests {
         assert_eq!(sniff(ISTANBUL), Some(Format::Istanbul));
         assert_eq!(sniff("mode: atomic\n"), Some(Format::GoCover));
         assert_eq!(sniff("hello"), None);
-        assert!(parse_auto("hello").unwrap_err().to_string().contains("unrecognized coverage file"));
+        assert!(
+            parse_auto("hello")
+                .unwrap_err()
+                .to_string()
+                .contains("unrecognized coverage file")
+        );
     }
 
     #[test]
@@ -497,8 +546,14 @@ mod tests {
  "3":["tests/test_calc.py::test_add|run","tests/test_calc.py::test_both|run"],
  "4":["tests/test_calc.py::test_both|setup"]}}}}"#;
         let m = parse_pytest_contexts(j).unwrap();
-        assert_eq!(lines(&m["tests/test_calc.py::test_add"], "src/calc.py"), vec![1, 3]);
-        assert_eq!(lines(&m["tests/test_calc.py::test_both"], "src/calc.py"), vec![3, 4]);
+        assert_eq!(
+            lines(&m["tests/test_calc.py::test_add"], "src/calc.py"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            lines(&m["tests/test_calc.py::test_both"], "src/calc.py"),
+            vec![3, 4]
+        );
         assert_eq!(m.len(), 2, "the empty import-time context is not a test");
     }
 

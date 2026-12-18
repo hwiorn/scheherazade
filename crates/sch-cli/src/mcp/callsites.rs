@@ -44,8 +44,12 @@ impl Span {
 fn family(path: &str) -> &'static [&'static str] {
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
     match ext {
-        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ino" => &["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "ino"],
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
+            &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+        }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ino" => {
+            &["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "ino"]
+        }
         "py" | "pyi" => &["py", "pyi"],
         "kt" | "kts" => &["kt", "kts"],
         "ex" | "exs" => &["ex", "exs"],
@@ -112,7 +116,9 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
             continue;
         }
         let abs = root.join(rel);
-        let Ok(meta) = std::fs::metadata(&abs) else { continue };
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
         if meta.len() > MAX_SCAN_FILE_BYTES {
             continue;
         }
@@ -121,7 +127,9 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
             break;
         }
         read += meta.len();
-        let Ok(content) = std::fs::read_to_string(&abs) else { continue };
+        let Ok(content) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
         for (idx, line) in content.lines().enumerate() {
             for (target, rx) in &wanted {
                 let Some(found) = rx.find(line) else { continue };
@@ -131,10 +139,17 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
                 let hits = scan.by_name.entry(target.name.clone()).or_default();
                 let line_no = idx as u32 + 1;
                 // Two same-named definitions are two targets over the same files.
-                if hits.last().is_some_and(|h| h.path == *rel && h.line == line_no) {
+                if hits
+                    .last()
+                    .is_some_and(|h| h.path == *rel && h.line == line_no)
+                {
                     continue;
                 }
-                hits.push(Hit { path: rel.clone(), line: line_no, text: line.trim().to_string() });
+                hits.push(Hit {
+                    path: rel.clone(),
+                    line: line_no,
+                    text: line.trim().to_string(),
+                });
             }
         }
     }
@@ -160,7 +175,10 @@ fn is_quoted_or_commented(line: &str, at: usize) -> bool {
 /// A comment line is not a call (Graphify's `rg` pass has no such filter; scanning without a
 /// parser makes prose mentions the commonest false alarm).
 fn is_comment(text: &str) -> bool {
-    text.starts_with("//") || text.starts_with('*') || text.starts_with("/*") || text.starts_with("# ")
+    text.starts_with("//")
+        || text.starts_with('*')
+        || text.starts_with("/*")
+        || text.starts_with("# ")
 }
 
 /// The declaration keywords of terse.py:493, plus the Rust ones its list lacks.
@@ -174,7 +192,10 @@ fn is_definition_line(text: &str, name: &str) -> bool {
 
 /// Lines of `hits` that fall inside `span`, the call sites of one graph caller.
 pub fn sites_in(hits: &[Hit], span: &Span) -> Vec<u32> {
-    hits.iter().filter(|h| span.contains(h) && !is_comment(&h.text)).map(|h| h.line).collect()
+    hits.iter()
+        .filter(|h| span.contains(h) && !is_comment(&h.text))
+        .map(|h| h.line)
+        .collect()
 }
 
 /// Hits no graph caller accounts for: not inside a linked span, not on a definition line, not a
@@ -197,7 +218,11 @@ pub fn render_sites(lines: &[u32]) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    let shown: Vec<String> = lines.iter().take(MAX_SITES_PER_CALLER).map(u32::to_string).collect();
+    let shown: Vec<String> = lines
+        .iter()
+        .take(MAX_SITES_PER_CALLER)
+        .map(u32::to_string)
+        .collect();
     let more = lines.len().saturating_sub(MAX_SITES_PER_CALLER);
     let mut out = shown.join(",");
     if more > 0 {
@@ -227,7 +252,10 @@ mod tests {
     }
 
     fn target() -> Vec<Target> {
-        vec![Target { name: "validate_args".into(), defined_in: "src/lib.rs".into() }]
+        vec![Target {
+            name: "validate_args".into(),
+            defined_in: "src/lib.rs".into(),
+        }]
     }
 
     #[test]
@@ -236,7 +264,11 @@ mod tests {
         let files = vec!["src/lib.rs".to_string(), "notes.py".to_string()];
         let scan = scan_calls(dir.path(), &files, &target());
         let lines: Vec<u32> = scan.hits("validate_args").iter().map(|h| h.line).collect();
-        assert_eq!(lines, [1, 3, 6], "def line and two calls; not the // comment, validate_args_more or the .py file");
+        assert_eq!(
+            lines,
+            [1, 3, 6],
+            "def line and two calls; not the // comment, validate_args_more or the .py file"
+        );
         assert!(!scan.partial);
     }
 
@@ -252,7 +284,14 @@ mod tests {
              let e = \"escaped \\\" \" + validate_args(5);\n",
         )
         .unwrap();
-        let scan = scan_calls(dir.path(), &["a.rs".to_string()], &[Target { name: "validate_args".into(), defined_in: "a.rs".into() }]);
+        let scan = scan_calls(
+            dir.path(),
+            &["a.rs".to_string()],
+            &[Target {
+                name: "validate_args".into(),
+                defined_in: "a.rs".into(),
+            }],
+        );
         let lines: Vec<u32> = scan.hits("validate_args").iter().map(|h| h.line).collect();
         assert_eq!(lines, [3, 4, 5]);
     }
@@ -263,8 +302,16 @@ mod tests {
         let files = vec!["src/lib.rs".to_string()];
         let scan = scan_calls(dir.path(), &files, &target());
         let hits = scan.hits("validate_args");
-        let linked = [Span { path: "src/lib.rs".into(), start: 2, end: 4 }];
-        let own = [Span { path: "src/lib.rs".into(), start: 1, end: 1 }];
+        let linked = [Span {
+            path: "src/lib.rs".into(),
+            start: 2,
+            end: 4,
+        }];
+        let own = [Span {
+            path: "src/lib.rs".into(),
+            start: 1,
+            end: 1,
+        }];
         let miss = unlinked(hits, "validate_args", &linked, &own);
         assert_eq!(miss.iter().map(|h| h.line).collect::<Vec<_>>(), [6]);
         assert_eq!(sites_in(hits, &linked[0]), [3]);
@@ -274,7 +321,11 @@ mod tests {
     fn oversized_files_are_skipped_and_the_byte_budget_marks_the_scan_partial() {
         let dir = project();
         let big = "x".repeat(MAX_SCAN_FILE_BYTES as usize + 1);
-        std::fs::write(dir.path().join("src/big.rs"), format!("validate_args(1)\n{big}")).unwrap();
+        std::fs::write(
+            dir.path().join("src/big.rs"),
+            format!("validate_args(1)\n{big}"),
+        )
+        .unwrap();
         let scan = scan_calls(dir.path(), &["src/big.rs".to_string()], &target());
         assert!(scan.hits("validate_args").is_empty());
     }
@@ -283,6 +334,9 @@ mod tests {
     fn sites_render_a_short_list_with_a_remainder() {
         assert_eq!(render_sites(&[]), None);
         assert_eq!(render_sites(&[5]).as_deref(), Some("5"));
-        assert_eq!(render_sites(&[5, 9, 12, 20, 30]).as_deref(), Some("5,9,12 +2"));
+        assert_eq!(
+            render_sites(&[5, 9, 12, 20, 30]).as_deref(),
+            Some("5,9,12 +2")
+        );
     }
 }

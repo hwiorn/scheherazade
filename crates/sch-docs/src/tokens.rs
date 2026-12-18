@@ -28,7 +28,10 @@ fn is_word_char(c: char) -> bool {
 
 fn split_words(token: &str) -> Vec<String> {
     let mut words = Vec::new();
-    for segment in token.split(|c: char| !is_word_char(c)).filter(|s| !s.is_empty()) {
+    for segment in token
+        .split(|c: char| !is_word_char(c))
+        .filter(|s| !s.is_empty())
+    {
         split_segment(segment, &mut words);
     }
     words
@@ -68,7 +71,11 @@ pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
 
 /// An FTS5 MATCH expression OR-ing the quoted query terms; terms of at least `prefix_min_chars`
 /// characters (when given) also match as prefixes (`"term"*`). `None` when no term survives.
-pub fn fts_match_query(text: &str, min_chars: usize, prefix_min_chars: Option<usize>) -> Option<String> {
+pub fn fts_match_query(
+    text: &str,
+    min_chars: usize,
+    prefix_min_chars: Option<usize>,
+) -> Option<String> {
     let terms = query_terms(text, min_chars);
     if terms.is_empty() {
         return None;
@@ -91,9 +98,15 @@ mod tests {
 
     #[test]
     fn camel_acronym_snake_kebab_and_paths_split_and_keep_the_original() {
-        assert_eq!(expand_identifiers("getUserName"), "getUserName get user name");
+        assert_eq!(
+            expand_identifiers("getUserName"),
+            "getUserName get user name"
+        );
         assert_eq!(expand_identifiers("HTTPServer"), "HTTPServer http server");
-        assert_eq!(expand_identifiers("read_file_sync"), "read_file_sync read file sync");
+        assert_eq!(
+            expand_identifiers("read_file_sync"),
+            "read_file_sync read file sync"
+        );
         assert_eq!(expand_identifiers("fts5-index"), "fts5-index fts 5 index");
         assert_eq!(
             expand_identifiers("crates/sch-store/src/lib.rs"),
@@ -113,16 +126,25 @@ mod tests {
 
     #[test]
     fn query_terms_are_lowercase_unique_and_length_bounded() {
-        assert_eq!(query_terms("parseConfig parse", 1), vec!["parseconfig", "parse", "config"]);
+        assert_eq!(
+            query_terms("parseConfig parse", 1),
+            vec!["parseconfig", "parse", "config"]
+        );
         assert_eq!(query_terms("a bc def", 3), vec!["def"]);
         assert!(query_terms("  ?! ", 1).is_empty());
     }
 
     #[test]
     fn match_query_quotes_terms_and_optionally_prefixes() {
-        assert_eq!(fts_match_query("doc_lines", 1, None).unwrap(), "\"doc\" OR \"lines\"");
+        assert_eq!(
+            fts_match_query("doc_lines", 1, None).unwrap(),
+            "\"doc\" OR \"lines\""
+        );
         assert_eq!(fts_match_query("검색", 1, Some(2)).unwrap(), "\"검색\"*");
         assert_eq!(fts_match_query("\"*()", 1, None), None);
-        assert_eq!(fts_match_query("a 검색", 1, Some(2)).unwrap(), "\"a\" OR \"검색\"*");
+        assert_eq!(
+            fts_match_query("a 검색", 1, Some(2)).unwrap(),
+            "\"a\" OR \"검색\"*"
+        );
     }
 }

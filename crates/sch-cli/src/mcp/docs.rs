@@ -23,9 +23,14 @@ fn section_label(s: &DocSectionRef) -> String {
 /// `section=` mode: the text of one heading section with its subsections.
 fn section_answer(store: &Store, key: &str, max_chars: usize) -> Result<DocsAnswer> {
     let body = match store.get_doc_section(key, max_chars)? {
-        SectionLookup::NotFound => format!("no section matches {key:?}; search_documents lists heading paths\n"),
+        SectionLookup::NotFound => {
+            format!("no section matches {key:?}; search_documents lists heading paths\n")
+        }
         SectionLookup::Ambiguous(found) => {
-            let mut out = format!("ambiguous: {} sections match {key:?}; use path::Heading\n", found.len());
+            let mut out = format!(
+                "ambiguous: {} sections match {key:?}; use path::Heading\n",
+                found.len()
+            );
             for s in &found {
                 out.push_str(&format!("{}\n", section_label(s)));
             }
@@ -34,7 +39,10 @@ fn section_answer(store: &Store, key: &str, max_chars: usize) -> Result<DocsAnsw
         SectionLookup::Found(sec) => {
             let mut out = format!(
                 "Section: {}  [{}:L{}-L{}]\n",
-                sec.section.heading_path, sec.section.file_path, sec.section.line_start, sec.subtree_end
+                sec.section.heading_path,
+                sec.section.file_path,
+                sec.section.line_start,
+                sec.subtree_end
             );
             if sec.truncated {
                 out.push_str(&format!(
@@ -45,9 +53,13 @@ fn section_answer(store: &Store, key: &str, max_chars: usize) -> Result<DocsAnsw
             out.push('\n');
             out.push_str(&sec.text);
             out.push('\n');
-            let symbols = store.symbols_for_section(sec.section.section_id, LINKED_SYMBOLS_SHOWN + 1)?;
+            let symbols =
+                store.symbols_for_section(sec.section.section_id, LINKED_SYMBOLS_SHOWN + 1)?;
             for sym in symbols.iter().take(LINKED_SYMBOLS_SHOWN) {
-                out.push_str(&format!("-> {} {}:{}\n", sym.name, sym.file_path, sym.start_line));
+                out.push_str(&format!(
+                    "-> {} {}:{}\n",
+                    sym.name, sym.file_path, sym.start_line
+                ));
             }
             if symbols.len() > LINKED_SYMBOLS_SHOWN {
                 out.push_str("-> (more)\n");
@@ -55,7 +67,10 @@ fn section_answer(store: &Store, key: &str, max_chars: usize) -> Result<DocsAnsw
             out
         }
     };
-    Ok(DocsAnswer { body, truncated: None })
+    Ok(DocsAnswer {
+        body,
+        truncated: None,
+    })
 }
 
 fn hit_rows(store: &Store, hits: &[DocSectionHit]) -> Result<String> {
@@ -63,14 +78,20 @@ fn hit_rows(store: &Store, hits: &[DocSectionHit]) -> Result<String> {
     let stale = store.doc_stale_reasons(&ids)?;
     let mut out = String::new();
     for hit in hits {
-        out.push_str(&format!("{}:{} ({}) {}", hit.file_path, hit.hit_line, hit.heading_path, hit.snippet));
+        out.push_str(&format!(
+            "{}:{} ({}) {}",
+            hit.file_path, hit.hit_line, hit.heading_path, hit.snippet
+        ));
         if let Some(reasons) = stale.get(&hit.section_id) {
             out.push_str(&format!(" (stale: {})", reasons.join("; ")));
         }
         out.push('\n');
         let symbols = store.symbols_for_section(hit.section_id, LINKED_SYMBOLS_SHOWN + 1)?;
         for sym in symbols.iter().take(LINKED_SYMBOLS_SHOWN) {
-            out.push_str(&format!("  -> {} {}:{}\n", sym.name, sym.file_path, sym.start_line));
+            out.push_str(&format!(
+                "  -> {} {}:{}\n",
+                sym.name, sym.file_path, sym.start_line
+            ));
         }
         if symbols.len() > LINKED_SYMBOLS_SHOWN {
             out.push_str("  -> (more)\n");
@@ -99,7 +120,11 @@ fn query_answer(store: &Store, query: &str, limit: usize) -> Result<DocsAnswer> 
     let lines = store.search_doc_lines(query, probe)?;
     let mut body = String::new();
     for hit in lines.iter().take(limit) {
-        let section = if hit.section_path.is_empty() { &hit.page_or_sheet } else { &hit.section_path };
+        let section = if hit.section_path.is_empty() {
+            &hit.page_or_sheet
+        } else {
+            &hit.section_path
+        };
         body.push_str(&format!("{}:{}", hit.file_path, hit.line_no));
         if !section.is_empty() {
             body.push_str(&format!(" ({section})"));
@@ -122,7 +147,9 @@ fn query_answer(store: &Store, query: &str, limit: usize) -> Result<DocsAnswer> 
 /// The `search_documents` answer for `args` (`query`, `max_results`, `section`, `max_chars`).
 pub fn search_documents(store: &Store, args: &Value, limit: usize) -> Result<DocsAnswer> {
     if let Some(key) = args["section"].as_str().filter(|k| !k.trim().is_empty()) {
-        let max_chars = args["max_chars"].as_u64().map_or(DEFAULT_SECTION_CHARS, |n| (n as usize).max(1));
+        let max_chars = args["max_chars"]
+            .as_u64()
+            .map_or(DEFAULT_SECTION_CHARS, |n| (n as usize).max(1));
         return section_answer(store, key, max_chars);
     }
     let query = args["query"].as_str().unwrap_or("");
@@ -140,7 +167,12 @@ mod tests {
     use serde_json::json;
 
     fn stat(mtime_s: i64) -> FileStat {
-        FileStat { size: 1, mtime_ns: mtime_s * 1_000_000_000, ctime_ns: 1, inode: 1 }
+        FileStat {
+            size: 1,
+            mtime_ns: mtime_s * 1_000_000_000,
+            ctime_ns: 1,
+            inode: 1,
+        }
     }
 
     fn code(path: &str, name: &str, kind: &str, line: u32) -> CodeFileBatchItem {
@@ -207,7 +239,10 @@ mod tests {
         let s = fixture();
         let a = ask(&s, json!({"query": "paints pixels"}));
         let lines: Vec<&str> = a.body.lines().collect();
-        assert_eq!(lines[0], "docs/guide.md:2 (Rendering) The `Widget` paints pixels. (stale: cites Vanished)");
+        assert_eq!(
+            lines[0],
+            "docs/guide.md:2 (Rendering) The `Widget` paints pixels. (stale: cites Vanished)"
+        );
         assert_eq!(lines[1], "  -> Widget src/widget.rs:7");
         assert_eq!(lines.last().unwrap(), &SNAPSHOT_CAVEAT.trim_end());
         assert!(a.truncated.is_none());
@@ -216,12 +251,21 @@ mod tests {
     #[test]
     fn linked_symbols_per_hit_are_bounded() {
         let mut s = Store::open_in_memory().unwrap();
-        let items: Vec<_> = (0..6).map(|i| code(&format!("src/m{i}.rs"), &format!("Item{i}"), "struct", 1)).collect();
+        let items: Vec<_> = (0..6)
+            .map(|i| code(&format!("src/m{i}.rs"), &format!("Item{i}"), "struct", 1))
+            .collect();
         let list: String = (0..6).map(|i| format!("`Item{i}` ")).collect();
-        s.commit_file_batch(&items, &[doc("d.md", &format!("# H\n{list}pixels\n"))]).unwrap();
+        s.commit_file_batch(&items, &[doc("d.md", &format!("# H\n{list}pixels\n"))])
+            .unwrap();
         s.resolve_doc_refs().unwrap();
         let a = ask(&s, json!({"query": "pixels"}));
-        assert_eq!(a.body.lines().filter(|l| l.starts_with("  -> Item")).count(), LINKED_SYMBOLS_SHOWN);
+        assert_eq!(
+            a.body
+                .lines()
+                .filter(|l| l.starts_with("  -> Item"))
+                .count(),
+            LINKED_SYMBOLS_SHOWN
+        );
         assert!(a.body.contains("  -> (more)"), "{}", a.body);
     }
 
@@ -238,21 +282,40 @@ mod tests {
     fn section_mode_returns_the_text_a_heading_header_the_cap_and_the_linked_symbols() {
         let s = fixture();
         let a = ask(&s, json!({"section": "Rendering"}));
-        assert!(a.body.starts_with("Section: Rendering  [docs/guide.md:L1-L5]\n\n# Rendering\n"), "{}", a.body);
+        assert!(
+            a.body
+                .starts_with("Section: Rendering  [docs/guide.md:L1-L5]\n\n# Rendering\n"),
+            "{}",
+            a.body
+        );
         assert!(a.body.contains("## Deep\nunrelated"));
         assert!(a.body.contains("-> Widget src/widget.rs:7"));
         let cut = ask(&s, json!({"section": "Rendering", "max_chars": 12}));
-        assert!(cut.body.contains("Note: truncated at 12 chars; read_ranges docs/guide.md 1-5"), "{}", cut.body);
+        assert!(
+            cut.body
+                .contains("Note: truncated at 12 chars; read_ranges docs/guide.md 1-5"),
+            "{}",
+            cut.body
+        );
         assert!(!cut.body.contains("paints"), "{}", cut.body);
-        assert!(ask(&s, json!({"section": "Nope"})).body.starts_with("no section matches"));
+        assert!(
+            ask(&s, json!({"section": "Nope"}))
+                .body
+                .starts_with("no section matches")
+        );
     }
 
     #[test]
     fn an_ambiguous_section_lists_candidates_and_a_request_with_neither_query_nor_section_errors() {
         let mut s = fixture();
-        s.commit_file_batch(&[], &[doc("docs/b.md", "# Rendering\nother\n")]).unwrap();
+        s.commit_file_batch(&[], &[doc("docs/b.md", "# Rendering\nother\n")])
+            .unwrap();
         let a = ask(&s, json!({"section": "Rendering"}));
-        assert!(a.body.starts_with("ambiguous: 2 sections match"), "{}", a.body);
+        assert!(
+            a.body.starts_with("ambiguous: 2 sections match"),
+            "{}",
+            a.body
+        );
         assert!(a.body.contains("docs/b.md:1 (Rendering)"));
         let err = search_documents(&s, &json!({}), 20).err().unwrap();
         assert!(err.to_string().contains("query"), "{err}");
@@ -265,6 +328,10 @@ mod tests {
         s.commit_file_batch(&[], &[doc("d.md", &md)]).unwrap();
         let a = search_documents(&s, &json!({"query": "needle"}), 2).unwrap();
         assert_eq!(a.body.lines().filter(|l| l.starts_with("d.md:")).count(), 2);
-        assert!(a.truncated.unwrap().starts_with("[!] TRUNCATED: showing 2 of 5 sections"));
+        assert!(
+            a.truncated
+                .unwrap()
+                .starts_with("[!] TRUNCATED: showing 2 of 5 sections")
+        );
     }
 }

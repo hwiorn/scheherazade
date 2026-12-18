@@ -79,8 +79,10 @@ fn parse_args<'t>(args: Option<Node<'t>>, src: &[u8]) -> Args<'t> {
                 out.arrow = Some((path, value));
             }
         } else {
-            out.pairs
-                .push((node_text(key, src).trim_start_matches(':').to_string(), value));
+            out.pairs.push((
+                node_text(key, src).trim_start_matches(':').to_string(),
+                value,
+            ));
         }
     }
     out
@@ -249,11 +251,7 @@ fn handle_call(call: Node<'_>, src: &[u8], ctx: &Ctx, out: &mut Vec<RouteHit>) {
 }
 
 fn root(call: Node<'_>, src: &[u8], ctx: &Ctx, args: &Args<'_>, out: &mut Vec<RouteHit>) {
-    let target = args
-        .positional
-        .first()
-        .copied()
-        .or_else(|| args.pair("to"));
+    let target = args.positional.first().copied().or_else(|| args.pair("to"));
     let handler = target.and_then(|n| handler_from_target(n, src, &ctx.module));
     out.push(hit_at(
         call,
@@ -272,7 +270,10 @@ fn handler_from_target(n: Node<'_>, src: &[u8], module: &str) -> Option<HandlerR
     if controller.is_empty() || action.is_empty() {
         return None;
     }
-    Some(HandlerRef::qualified(format!("{module}{controller}"), action))
+    Some(HandlerRef::qualified(
+        format!("{module}{controller}"),
+        action,
+    ))
 }
 
 fn resources(
@@ -381,14 +382,19 @@ fn verb(
         .as_ref()
         .map(|(_, v)| *v)
         .or_else(|| args.pair("to"));
-    let bare_action = rel_path.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let bare_action = rel_path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     let (path, handler) = if let Some(t) = target {
         let base = match (ctx.kind, &ctx.resource) {
             (FrameKind::Member, Some(r)) => r.member.clone(),
             (FrameKind::Collection, Some(r)) => r.collection.clone(),
             _ => ctx.path.clone(),
         };
-        (join_path(&base, &rel_path), handler_from_target(t, src, &ctx.module))
+        (
+            join_path(&base, &rel_path),
+            handler_from_target(t, src, &ctx.module),
+        )
     } else if let (Some(res), true) = (&ctx.resource, bare_action) {
         // `get :preview` inside `resources`: a member action, or a collection one inside
         // `collection do`.
@@ -475,7 +481,9 @@ mod tests {
 
     #[test]
     fn singular_resource_has_no_index_and_pluralizes_the_controller() {
-        let got = draw("  resource :profile, only: [:show, :update]\n  resource :category, only: [:show]");
+        let got = draw(
+            "  resource :profile, only: [:show, :update]\n  resource :category, only: [:show]",
+        );
         assert_eq!(
             got,
             vec![
@@ -488,7 +496,9 @@ mod tests {
 
     #[test]
     fn namespace_prefixes_path_and_controller_module_and_honors_path_option() {
-        let got = draw("  namespace :admin do\n    resources :users, only: [:index]\n    get 'stats', to: 'dashboard#stats'\n  end\n  namespace :api, path: 'v2' do\n    get 'ping', to: 'health#ping'\n  end");
+        let got = draw(
+            "  namespace :admin do\n    resources :users, only: [:index]\n    get 'stats', to: 'dashboard#stats'\n  end\n  namespace :api, path: 'v2' do\n    get 'ping', to: 'health#ping'\n  end",
+        );
         assert_eq!(
             got,
             vec![
@@ -501,7 +511,9 @@ mod tests {
 
     #[test]
     fn nested_resources_member_and_collection_blocks() {
-        let got = draw("  resources :users, only: [:show] do\n    resources :posts, only: [:index]\n    member do\n      get :preview\n    end\n    collection do\n      get :search\n    end\n    get :stats\n  end");
+        let got = draw(
+            "  resources :users, only: [:show] do\n    resources :posts, only: [:index]\n    member do\n      get :preview\n    end\n    collection do\n      get :search\n    end\n    get :stats\n  end",
+        );
         assert_eq!(
             got,
             vec![
@@ -516,23 +528,23 @@ mod tests {
 
     #[test]
     fn scope_path_and_module_apply() {
-        let got = draw("  scope '/api', module: 'v1' do\n    get '/ping', to: 'health#ping'\n  end");
+        let got =
+            draw("  scope '/api', module: 'v1' do\n    get '/ping', to: 'health#ping'\n  end");
         assert_eq!(got, vec![t("GET", "/api/ping", Some("v1/health#ping"))]);
     }
 
     #[test]
     fn other_blocks_are_transparent_and_match_is_any() {
-        let got = draw("  constraints(subdomain: 'api') do\n    match '/hook', to: 'hooks#recv', via: [:get, :post]\n  end");
+        let got = draw(
+            "  constraints(subdomain: 'api') do\n    match '/hook', to: 'hooks#recv', via: [:get, :post]\n  end",
+        );
         assert_eq!(got, vec![t("ANY", "/hook", Some("hooks#recv"))]);
     }
 
     #[test]
     fn non_string_target_has_no_handler() {
         let got = draw("  get '/old', to: redirect('/new')\n  get '/bare'");
-        assert_eq!(
-            got,
-            vec![t("GET", "/old", None), t("GET", "/bare", None)]
-        );
+        assert_eq!(got, vec![t("GET", "/old", None), t("GET", "/bare", None)]);
     }
 
     #[test]

@@ -950,7 +950,8 @@ impl Store {
                 sql_placeholders(chunk.len())
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_symbol)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_symbol)?;
             for row in rows {
                 out.push(row?);
             }
@@ -978,8 +979,10 @@ impl Store {
                 sql_placeholders(chunk.len())
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows =
-                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_edge_hint)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter()),
+                Self::map_edge_hint,
+            )?;
             for row in rows {
                 out.push(row?);
             }
@@ -1001,8 +1004,10 @@ impl Store {
                 sql_placeholders(chunk.len())
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows =
-                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_edge_hint)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter()),
+                Self::map_edge_hint,
+            )?;
             for row in rows {
                 out.push(row?);
             }
@@ -1027,7 +1032,11 @@ impl Store {
 
     /// Replace the extracted edges that start at `src_ids` with `edges` and mark the graph
     /// consistent again, in one IMMEDIATE transaction. Communities are left alone.
-    pub fn replace_extracted_edges_from(&mut self, src_ids: &[i64], edges: &[EdgeRecord]) -> Result<()> {
+    pub fn replace_extracted_edges_from(
+        &mut self,
+        src_ids: &[i64],
+        edges: &[EdgeRecord],
+    ) -> Result<()> {
         retry_busy(|| {
             let tx = self
                 .conn

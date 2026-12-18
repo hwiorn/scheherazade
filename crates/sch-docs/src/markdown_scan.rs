@@ -10,7 +10,10 @@ pub enum LineKind {
     /// The line opening or closing a fenced block.
     Fence,
     Code,
-    Heading { level: usize, title: String },
+    Heading {
+        level: usize,
+        title: String,
+    },
     Body,
 }
 
@@ -113,7 +116,10 @@ mod tests {
     }
 
     fn heading(level: usize, title: &str) -> LineKind {
-        LineKind::Heading { level, title: title.into() }
+        LineKind::Heading {
+            level,
+            title: title.into(),
+        }
     }
 
     #[test]

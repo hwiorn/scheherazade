@@ -43,7 +43,14 @@ struct Builder {
 }
 
 impl Builder {
-    fn open(&mut self, parent: Option<usize>, level: u8, title: String, path: String, line: u32) -> usize {
+    fn open(
+        &mut self,
+        parent: Option<usize>,
+        level: u8,
+        title: String,
+        path: String,
+        line: u32,
+    ) -> usize {
         let ordinal = self.sections.len();
         self.sections.push(DocSection {
             ordinal,
@@ -85,7 +92,11 @@ impl Builder {
     }
 
     fn add_mention(&mut self, ordinal: usize, mention: Mention) {
-        if self.seen_mentions[ordinal].insert((mention.path.clone(), mention.names.clone(), mention.call)) {
+        if self.seen_mentions[ordinal].insert((
+            mention.path.clone(),
+            mention.names.clone(),
+            mention.call,
+        )) {
             self.sections[ordinal].mentions.push(mention);
         }
     }
@@ -110,7 +121,8 @@ impl Builder {
                 cur = self.sections[c].parent;
             }
         }
-        let keep = |s: &DocSection| s.level > 0 || !s.text.trim().is_empty() || !s.heading_path.is_empty();
+        let keep =
+            |s: &DocSection| s.level > 0 || !s.text.trim().is_empty() || !s.heading_path.is_empty();
         let mut remap = vec![None; self.sections.len()];
         let mut next = 0;
         for (i, s) in self.sections.iter().enumerate() {
@@ -157,7 +169,10 @@ fn org_kinds(lines: &[&str]) -> Vec<LineKind> {
             }
             let stars = l.chars().take_while(|&c| c == '*').count();
             if stars > 0 && l[stars..].starts_with(' ') && !l[stars..].trim().is_empty() {
-                return LineKind::Heading { level: stars, title: l[stars..].trim().to_string() };
+                return LineKind::Heading {
+                    level: stars,
+                    title: l[stars..].trim().to_string(),
+                };
             }
             LineKind::Body
         })
@@ -166,10 +181,21 @@ fn org_kinds(lines: &[&str]) -> Vec<LineKind> {
 
 fn heading_sections(lines: &[DocLine], org: bool) -> Vec<DocSection> {
     let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-    let kinds = if org { org_kinds(&texts) } else { classify_markdown(&texts) };
-    let defs = if org { Default::default() } else { markdown_ref_defs(&texts) };
+    let kinds = if org {
+        org_kinds(&texts)
+    } else {
+        classify_markdown(&texts)
+    };
+    let defs = if org {
+        Default::default()
+    } else {
+        markdown_ref_defs(&texts)
+    };
     let sep = if org { " / " } else { " > " };
-    let mut b = Builder { sections: Vec::new(), seen_mentions: Vec::new() };
+    let mut b = Builder {
+        sections: Vec::new(),
+        seen_mentions: Vec::new(),
+    };
     let mut stack: Vec<(usize, usize, String)> = Vec::new(); // (level, ordinal, title)
     let mut current = b.open(None, 0, String::new(), String::new(), lines[0].line_no);
     for (i, line) in lines.iter().enumerate() {
@@ -180,7 +206,13 @@ fn heading_sections(lines: &[DocLine], org: bool) -> Vec<DocSection> {
             let parent = stack.last().map(|(_, o, _)| *o);
             let mut path: Vec<&str> = stack.iter().map(|(_, _, t)| t.as_str()).collect();
             path.push(title);
-            current = b.open(parent, (*level).min(255) as u8, title.clone(), path.join(sep), line.line_no);
+            current = b.open(
+                parent,
+                (*level).min(255) as u8,
+                title.clone(),
+                path.join(sep),
+                line.line_no,
+            );
             stack.push((*level, current, title.clone()));
         }
         b.push_line(current, line.line_no, &line.text);
@@ -207,7 +239,10 @@ fn heading_sections(lines: &[DocLine], org: bool) -> Vec<DocSection> {
 }
 
 fn flat_sections(lines: &[DocLine]) -> Vec<DocSection> {
-    let mut b = Builder { sections: Vec::new(), seen_mentions: Vec::new() };
+    let mut b = Builder {
+        sections: Vec::new(),
+        seen_mentions: Vec::new(),
+    };
     let mut current: Option<(usize, String, String)> = None; // ordinal, page, section_path
     for line in lines {
         let same = current
@@ -222,7 +257,11 @@ fn flat_sections(lines: &[DocLine]) -> Vec<DocSection> {
                 line.page_or_sheet.clone()
             };
             let ordinal = b.open(None, 1, path.clone(), path, line.line_no);
-            current = Some((ordinal, line.page_or_sheet.clone(), line.section_path.clone()));
+            current = Some((
+                ordinal,
+                line.page_or_sheet.clone(),
+                line.section_path.clone(),
+            ));
         }
         if let Some((ordinal, _, _)) = &current {
             b.push_line(*ordinal, line.line_no, &line.text);
@@ -243,8 +282,14 @@ mod tests {
         let s = build_sections(&extract_markdown(MD).unwrap());
         let paths: Vec<&str> = s.iter().map(|x| x.heading_path.as_str()).collect();
         assert_eq!(paths, vec!["", "Alpha", "Alpha > Beta", "Gamma"]);
-        assert_eq!((s[1].line_start, s[1].line_end, s[1].subtree_end), (2, 3, 8));
-        assert_eq!((s[2].line_start, s[2].line_end, s[2].subtree_end), (4, 8, 8));
+        assert_eq!(
+            (s[1].line_start, s[1].line_end, s[1].subtree_end),
+            (2, 3, 8)
+        );
+        assert_eq!(
+            (s[2].line_start, s[2].line_end, s[2].subtree_end),
+            (4, 8, 8)
+        );
         assert_eq!(s[2].parent, Some(1));
         assert_eq!(s[3].parent, None);
         assert_eq!(s[1].level, 1);
@@ -271,7 +316,12 @@ mod tests {
 
     #[test]
     fn org_headings_nest_and_skip_source_blocks() {
-        let s = build_sections(&extract_org("* Top\n** Sub\n#+begin_src sh\n* not heading\n#+end_src\ncall ~Widget~\n").unwrap());
+        let s = build_sections(
+            &extract_org(
+                "* Top\n** Sub\n#+begin_src sh\n* not heading\n#+end_src\ncall ~Widget~\n",
+            )
+            .unwrap(),
+        );
         let paths: Vec<&str> = s.iter().map(|x| x.heading_path.as_str()).collect();
         assert_eq!(paths, vec!["Top", "Top / Sub"]);
         assert_eq!(s[1].mentions[0].names, vec!["Widget"]);
@@ -289,7 +339,12 @@ mod tests {
         more[0].page_or_sheet = "page 2".into();
         lines.extend(more);
         let s = build_sections(&lines);
-        assert_eq!(s.iter().map(|x| x.heading_path.as_str()).collect::<Vec<_>>(), vec!["page 1", "page 2"]);
+        assert_eq!(
+            s.iter()
+                .map(|x| x.heading_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page 1", "page 2"]
+        );
         assert_eq!((s[0].line_start, s[0].line_end), (1, 2));
         assert!(s[0].contiguous);
         assert_eq!(s[1].text, "c");

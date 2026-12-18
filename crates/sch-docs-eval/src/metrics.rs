@@ -17,7 +17,11 @@ pub fn ndcg_at_10(rank: Option<usize>) -> f64 {
 }
 
 pub fn mean(xs: &[f64]) -> f64 {
-    if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
+    if xs.is_empty() {
+        0.0
+    } else {
+        xs.iter().sum::<f64>() / xs.len() as f64
+    }
 }
 
 /// Mean of `b - a` over paired samples with a 95% bootstrap interval: `(mean, lo, hi)`.
@@ -27,12 +31,16 @@ pub fn bootstrap_mean_diff(a: &[f64], b: &[f64], iters: usize, seed: u64) -> (f6
     if diffs.is_empty() {
         return (0.0, 0.0, 0.0);
     }
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let mut means = Vec::with_capacity(iters);
     for _ in 0..iters {
         let mut sum = 0.0;
         for _ in 0..diffs.len() {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             sum += diffs[(state >> 33) as usize % diffs.len()];
         }
         means.push(sum / diffs.len() as f64);
@@ -65,7 +73,10 @@ mod tests {
         let (m, lo, hi) = bootstrap_mean_diff(&a, &b, 500, 7);
         assert_eq!((m, lo, hi), (1.0, 1.0, 1.0));
         let c: Vec<f64> = (0..40).map(|i| (i % 2) as f64).collect();
-        assert_eq!(bootstrap_mean_diff(&a, &c, 500, 7), bootstrap_mean_diff(&a, &c, 500, 7));
+        assert_eq!(
+            bootstrap_mean_diff(&a, &c, 500, 7),
+            bootstrap_mean_diff(&a, &c, 500, 7)
+        );
         let (m2, lo2, hi2) = bootstrap_mean_diff(&a, &c, 500, 7);
         assert!(lo2 < m2 && m2 < hi2);
     }

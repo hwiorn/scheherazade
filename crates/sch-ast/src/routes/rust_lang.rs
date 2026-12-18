@@ -97,14 +97,18 @@ fn actix_resource(call: Node<'_>, src: &[u8], out: &mut Vec<RouteHit>) {
         .parent()
         .filter(|p| p.kind() == "field_expression" && p.child_by_field_name("value") == Some(cur))
     {
-        let Some(outer) = field
-            .parent()
-            .filter(|p| p.kind() == "call_expression" && p.child_by_field_name("function") == Some(field))
-        else {
+        let Some(outer) = field.parent().filter(|p| {
+            p.kind() == "call_expression" && p.child_by_field_name("function") == Some(field)
+        }) else {
             break;
         };
-        let arg = outer.child_by_field_name("arguments").and_then(|a| a.named_child(0));
-        match field.child_by_field_name("field").map(|f| node_text(f, src)) {
+        let arg = outer
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0));
+        match field
+            .child_by_field_name("field")
+            .map(|f| node_text(f, src))
+        {
             Some("route") => {
                 if let Some(a) = arg {
                     method_router(a, src, &mut bindings);

@@ -2,8 +2,7 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 use sch_core::{
     Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileRecord, FileStat, FreshnessEnvelope,
-    SymbolRecord,
-    compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
+    SymbolRecord, compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
     try_acquire_named_lock,
 };
 use sch_graph::GraphEngine;
@@ -458,7 +457,11 @@ fn shrink_guard_reason(
     declared: bool,
     allow: bool,
 ) -> Option<String> {
-    if allow || declared || removed == 0 || indexed < SHRINK_GUARD_MIN_FILES || removed * 2 <= indexed
+    if allow
+        || declared
+        || removed == 0
+        || indexed < SHRINK_GUARD_MIN_FILES
+        || removed * 2 <= indexed
     {
         return None;
     }
@@ -493,7 +496,10 @@ pub fn sync_index_force(config: &Config, store: &mut Store) -> Result<FreshnessE
     run_sync(
         config,
         store,
-        SyncOptions { bypass_ttl: true, ..SyncOptions::default() },
+        SyncOptions {
+            bypass_ttl: true,
+            ..SyncOptions::default()
+        },
         None,
     )
 }
@@ -504,7 +510,11 @@ pub fn catch_up(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope>
     run_sync(
         config,
         store,
-        SyncOptions { bypass_ttl: true, defer_communities: true, ..SyncOptions::default() },
+        SyncOptions {
+            bypass_ttl: true,
+            defer_communities: true,
+            ..SyncOptions::default()
+        },
         None,
     )
 }
@@ -517,7 +527,11 @@ pub fn sync_index_allow_mass_delete(
     run_sync(
         config,
         store,
-        SyncOptions { bypass_ttl: true, allow_mass_delete: true, ..SyncOptions::default() },
+        SyncOptions {
+            bypass_ttl: true,
+            allow_mass_delete: true,
+            ..SyncOptions::default()
+        },
         None,
     )
 }
@@ -532,14 +546,20 @@ pub fn sync_paths(
     run_sync(
         config,
         store,
-        SyncOptions { bypass_ttl: true, ..SyncOptions::default() },
+        SyncOptions {
+            bypass_ttl: true,
+            ..SyncOptions::default()
+        },
         Some(paths),
     )
 }
 
 fn path_in_scope(path: &str, scope: &[String]) -> bool {
     scope.iter().any(|s| {
-        path == s || path.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('/'))
+        path == s
+            || path
+                .strip_prefix(s.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -865,7 +885,8 @@ fn run_sync(
             removed = store.prune_missing_files(&keep)?.len();
             code_changed = true;
         }
-        remaining_retry.retain(|p| live_paths.contains(p) || scope.is_some_and(|s| !path_in_scope(p, s)));
+        remaining_retry
+            .retain(|p| live_paths.contains(p) || scope.is_some_and(|s| !path_in_scope(p, s)));
     }
 
     if code_changed {
@@ -890,7 +911,11 @@ fn run_sync(
 
     if code_changed || docs_changed {
         let stats = store.resolve_doc_refs()?;
-        tracing::debug!(refs = stats.refs, links = stats.links_resolved, "doc references resolved");
+        tracing::debug!(
+            refs = stats.refs,
+            links = stats.links_resolved,
+            "doc references resolved"
+        );
     }
 
     // Atomically commit all end-of-sync metadata in ONE SQLite IMMEDIATE transaction
@@ -934,10 +959,7 @@ fn run_sync(
     store.set_meta_batch(&end_meta)?;
 
     let extract_failed_count = retry_list.len();
-    let extract_failed: Vec<String> = retry_list
-        .into_iter()
-        .take(MAX_REPORTED_FAILURES)
-        .collect();
+    let extract_failed: Vec<String> = retry_list.into_iter().take(MAX_REPORTED_FAILURES).collect();
     let stale_files = extract_failed
         .iter()
         .map(|p| format!("extract_failed:{p}"))
@@ -1078,7 +1100,10 @@ mod tests {
         std::fs::write(dir.path().join("src/m2.rs"), "pub fn changed() {}\n").unwrap();
         let f = catch_up(&cfg, &mut store).unwrap();
         assert_eq!(f.synced_files, 1);
-        assert_eq!(store.get_symbols_by_exact_name("changed", 5).unwrap().len(), 1);
+        assert_eq!(
+            store.get_symbols_by_exact_name("changed", 5).unwrap().len(),
+            1
+        );
         assert!(store.get_symbols_by_exact_name("f2", 5).unwrap().is_empty());
     }
 
@@ -1114,8 +1139,19 @@ mod tests {
         let mut reopened = Store::open(&cfg.db_path).unwrap();
         let f = catch_up(&cfg, &mut reopened).unwrap();
         assert_eq!(f.synced_files, 1);
-        assert_eq!(reopened.get_symbols_by_exact_name("edited_offline", 5).unwrap().len(), 1);
-        assert!(reopened.get_symbols_by_exact_name("f4", 5).unwrap().is_empty());
+        assert_eq!(
+            reopened
+                .get_symbols_by_exact_name("edited_offline", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            reopened
+                .get_symbols_by_exact_name("f4", 5)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             reopened.get_meta("communities_stale").unwrap().as_deref(),
             Some("1"),
@@ -1126,7 +1162,10 @@ mod tests {
 
     #[test]
     fn failed_reextraction_keeps_last_good_records_and_is_reported() {
-        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn good_fn() {}\n"), ("b.rs", "pub fn b() {}\n")]);
+        let (dir, cfg, mut store) = project(&[
+            ("a.rs", "pub fn good_fn() {}\n"),
+            ("b.rs", "pub fn b() {}\n"),
+        ]);
         catch_up(&cfg, &mut store).unwrap();
         std::fs::write(dir.path().join("a.rs"), [0xFF, 0xFE, 0x00, 0xFF]).unwrap();
         let f = catch_up(&cfg, &mut store).unwrap();
@@ -1143,15 +1182,24 @@ mod tests {
         let f = catch_up(&cfg, &mut store).unwrap();
         assert!(!f.stale, "{:?}", f.stale_files);
         assert!(f.extract_failed.is_empty());
-        assert_eq!(store.get_symbols_by_exact_name("healed", 5).unwrap().len(), 1);
+        assert_eq!(
+            store.get_symbols_by_exact_name("healed", 5).unwrap().len(),
+            1
+        );
     }
 
     #[test]
     fn shrink_guard_decision_needs_more_than_half_of_a_real_index() {
         assert!(shrink_guard_reason(20, 11, false, false).is_some());
         assert!(shrink_guard_reason(20, 10, false, false).is_none());
-        assert!(shrink_guard_reason(4, 4, false, false).is_none(), "tiny trees are exempt");
-        assert!(shrink_guard_reason(20, 15, true, false).is_none(), "declared deletions pass");
+        assert!(
+            shrink_guard_reason(4, 4, false, false).is_none(),
+            "tiny trees are exempt"
+        );
+        assert!(
+            shrink_guard_reason(20, 15, true, false).is_none(),
+            "declared deletions pass"
+        );
         assert!(shrink_guard_reason(20, 15, false, true).is_none(), "forced");
         assert!(shrink_guard_reason(20, 0, false, false).is_none());
     }
@@ -1186,8 +1234,19 @@ mod tests {
         std::fs::write(dir.path().join("src/m3.rs"), "pub fn not_listed() {}\n").unwrap();
         let f = sync_paths(&cfg, &mut store, &["src/m0.rs".to_string()]).unwrap();
         assert_eq!(f.synced_files, 1);
-        assert_eq!(store.get_symbols_by_exact_name("scoped_new", 5).unwrap().len(), 1);
-        assert!(store.get_symbols_by_exact_name("not_listed", 5).unwrap().is_empty());
+        assert_eq!(
+            store
+                .get_symbols_by_exact_name("scoped_new", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .get_symbols_by_exact_name("not_listed", 5)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1205,7 +1264,12 @@ mod tests {
     }
 
     fn section_titles(store: &Store, query: &str) -> Vec<String> {
-        store.search_doc_sections(query, 10).unwrap().into_iter().map(|h| h.heading_path).collect()
+        store
+            .search_doc_sections(query, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.heading_path)
+            .collect()
     }
 
     #[test]
@@ -1217,16 +1281,27 @@ mod tests {
         catch_up(&cfg, &mut store).unwrap();
         assert_eq!(section_titles(&store, "alphaword"), vec!["Intro"]);
 
-        std::fs::write(dir.path().join("docs/new.md"), "# Fresh\nbetaword there\n## Deep\ngammaword\n").unwrap();
+        std::fs::write(
+            dir.path().join("docs/new.md"),
+            "# Fresh\nbetaword there\n## Deep\ngammaword\n",
+        )
+        .unwrap();
         sync_paths(&cfg, &mut store, &["docs/new.md".to_string()]).unwrap();
         assert_eq!(section_titles(&store, "betaword"), vec!["Fresh"]);
         assert_eq!(section_titles(&store, "gammaword"), vec!["Fresh > Deep"]);
 
-        std::fs::write(dir.path().join("docs/guide.md"), "# Renamed\ndeltaword now\n").unwrap();
+        std::fs::write(
+            dir.path().join("docs/guide.md"),
+            "# Renamed\ndeltaword now\n",
+        )
+        .unwrap();
         sync_paths(&cfg, &mut store, &["docs/guide.md".to_string()]).unwrap();
         assert!(section_titles(&store, "alphaword").is_empty());
         assert_eq!(section_titles(&store, "deltaword"), vec!["Renamed"]);
-        assert_eq!(store.doc_section_count().unwrap(), store.doc_fts_row_count().unwrap());
+        assert_eq!(
+            store.doc_section_count().unwrap(),
+            store.doc_fts_row_count().unwrap()
+        );
 
         std::fs::remove_file(dir.path().join("docs/new.md")).unwrap();
         sync_paths(&cfg, &mut store, &["docs/new.md".to_string()]).unwrap();
@@ -1246,7 +1321,10 @@ mod tests {
         assert_eq!(widget.len(), 1);
         let cites = store.docs_for_symbol(widget[0].id, 5).unwrap();
         assert_eq!(cites.len(), 1);
-        assert_eq!((cites[0].section.file_path.as_str(), cites[0].line), ("docs/a.md", 2));
+        assert_eq!(
+            (cites[0].section.file_path.as_str(), cites[0].line),
+            ("docs/a.md", 2)
+        );
 
         // A second definition makes the bare name ambiguous: a guess is not an edge.
         std::fs::write(dir.path().join("src/other.rs"), "pub struct Widget;\n").unwrap();
@@ -1261,19 +1339,34 @@ mod tests {
         assert_eq!(store.docs_for_symbol(widget[0].id, 5).unwrap().len(), 1);
 
         // Editing the document to name the file makes the mention path-qualified.
-        std::fs::write(dir.path().join("docs/a.md"), "# Design\nThe `src/widget.rs::Widget` draws.\n").unwrap();
+        std::fs::write(
+            dir.path().join("docs/a.md"),
+            "# Design\nThe `src/widget.rs::Widget` draws.\n",
+        )
+        .unwrap();
         sync_paths(&cfg, &mut store, &["docs/a.md".to_string()]).unwrap();
         let cites = store.docs_for_symbol(widget[0].id, 5).unwrap();
-        assert_eq!((cites[0].confidence, cites[0].provenance.as_str()), (1.0, "EXTRACTED"));
+        assert_eq!(
+            (cites[0].confidence, cites[0].provenance.as_str()),
+            (1.0, "EXTRACTED")
+        );
     }
 
     #[test]
     fn scoped_sync_does_not_index_what_a_nested_gitignore_hides() {
-        let (dir, cfg, mut store) = project(&[("a/.gitignore", "hidden.rs\n"), ("a/ok.rs", "pub fn ok() {}\n")]);
+        let (dir, cfg, mut store) = project(&[
+            ("a/.gitignore", "hidden.rs\n"),
+            ("a/ok.rs", "pub fn ok() {}\n"),
+        ]);
         catch_up(&cfg, &mut store).unwrap();
         std::fs::write(dir.path().join("a/hidden.rs"), "pub fn hidden_fn() {}\n").unwrap();
         sync_paths(&cfg, &mut store, &["a/hidden.rs".to_string()]).unwrap();
-        assert!(store.get_symbols_by_exact_name("hidden_fn", 5).unwrap().is_empty());
+        assert!(
+            store
+                .get_symbols_by_exact_name("hidden_fn", 5)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Every extracted edge as `(src file::name, dst file::name, kind, confidence)`.
@@ -1302,7 +1395,11 @@ mod tests {
     /// The oracle of Auryn's ADR 0002: an incremental result must equal a full recompute.
     fn assert_matches_full_recompute(dir: &Path, store: &Store, step: &str) {
         let (_copy, fresh) = full_recompute(dir);
-        assert_eq!(edge_set(store), edge_set(&fresh), "edges diverge after: {step}");
+        assert_eq!(
+            edge_set(store),
+            edge_set(&fresh),
+            "edges diverge after: {step}"
+        );
     }
 
     fn full_recompute(dir: &Path) -> (tempfile::TempDir, Store) {
@@ -1324,13 +1421,19 @@ mod tests {
     #[test]
     fn scoped_re_resolution_equals_a_full_recompute() {
         let (dir, cfg, mut store) = project(&[
-            ("x.rs", "pub fn caller() { target_fn(); helper_two(); other::shared(); }\n"),
+            (
+                "x.rs",
+                "pub fn caller() { target_fn(); helper_two(); other::shared(); }\n",
+            ),
             ("y.rs", "pub fn target_fn() {}\n"),
             ("other.rs", "pub fn shared() {}\n"),
             ("m.rs", "pub fn unrelated() { target_fn(); }\n"),
         ]);
         catch_up(&cfg, &mut store).unwrap();
-        assert_eq!(store.get_meta("communities_stale").unwrap().as_deref(), Some("0"));
+        assert_eq!(
+            store.get_meta("communities_stale").unwrap().as_deref(),
+            Some("0")
+        );
         assert_matches_full_recompute(dir.path(), &store, "initial");
 
         let root = dir.path();
@@ -1342,7 +1445,9 @@ mod tests {
             ),
             (
                 "a rename drops the old callers' edges",
-                Box::new(|| std::fs::write(root.join("y.rs"), "pub fn target_fn_renamed() {}\n").unwrap()),
+                Box::new(|| {
+                    std::fs::write(root.join("y.rs"), "pub fn target_fn_renamed() {}\n").unwrap()
+                }),
                 vec!["y.rs"],
             ),
             (
@@ -1352,7 +1457,13 @@ mod tests {
             ),
             (
                 "an edited caller resolves again",
-                Box::new(|| std::fs::write(root.join("x.rs"), "pub fn caller() { target_fn_renamed(); }\n").unwrap()),
+                Box::new(|| {
+                    std::fs::write(
+                        root.join("x.rs"),
+                        "pub fn caller() { target_fn_renamed(); }\n",
+                    )
+                    .unwrap()
+                }),
                 vec!["x.rs"],
             ),
             (
@@ -1387,13 +1498,22 @@ mod tests {
 
     #[test]
     fn stale_communities_are_recomputed_on_request() {
-        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn a() { b(); }\n"), ("b.rs", "pub fn b() {}\n")]);
+        let (dir, cfg, mut store) = project(&[
+            ("a.rs", "pub fn a() { b(); }\n"),
+            ("b.rs", "pub fn b() {}\n"),
+        ]);
         catch_up(&cfg, &mut store).unwrap();
-        assert!(!refresh_communities(&cfg, &mut store).unwrap(), "nothing stale yet");
+        assert!(
+            !refresh_communities(&cfg, &mut store).unwrap(),
+            "nothing stale yet"
+        );
         std::fs::write(dir.path().join("b.rs"), "pub fn b() {}\npub fn c() {}\n").unwrap();
         sync_paths(&cfg, &mut store, &["b.rs".to_string()]).unwrap();
         assert!(refresh_communities(&cfg, &mut store).unwrap());
-        assert_eq!(store.get_meta("communities_stale").unwrap().as_deref(), Some("0"));
+        assert_eq!(
+            store.get_meta("communities_stale").unwrap().as_deref(),
+            Some("0")
+        );
         let (_copy, fresh) = full_recompute(dir.path());
         assert_eq!(
             store.get_stats().unwrap().communities,
@@ -1406,7 +1526,10 @@ mod tests {
         let granularity = STAT_TRUST_GRANULARITY_NS;
         let mtime = 100 * 1_000_000_000_i64;
         let indexed_at_secs = 100;
-        assert!(!stat_signature_trusted(indexed_at_secs, mtime), "indexed in the same tick");
+        assert!(
+            !stat_signature_trusted(indexed_at_secs, mtime),
+            "indexed in the same tick"
+        );
         let safe = (mtime + granularity) / 1_000_000_000 + 1;
         assert!(stat_signature_trusted(safe, mtime));
     }

@@ -95,9 +95,7 @@ impl ToolSpec {
                     .chain(op_required.iter().copied())
                     .collect::<Vec<_>>()
                     .join(", ");
-                anyhow::bail!(
-                    "{name}: op '{op}' needs argument '{key}'; expected: {wanted}"
-                );
+                anyhow::bail!("{name}: op '{op}' needs argument '{key}'; expected: {wanted}");
             }
         }
         Ok(())

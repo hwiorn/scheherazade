@@ -331,7 +331,9 @@ impl GraphEngine {
         });
         if rivals > 0 {
             EdgeConfidence::Ambiguous
-        } else if e.provenance == EdgeProvenance::LspResolved || e.confidence >= EXTRACTED_MIN_CONFIDENCE {
+        } else if e.provenance == EdgeProvenance::LspResolved
+            || e.confidence >= EXTRACTED_MIN_CONFIDENCE
+        {
             EdgeConfidence::Extracted
         } else {
             EdgeConfidence::Inferred
@@ -365,7 +367,10 @@ impl GraphEngine {
                             seen.direction = Direction::Both;
                         }
                     })
-                    .or_insert(RelatedNode { direction: dir, ..node });
+                    .or_insert(RelatedNode {
+                        direction: dir,
+                        ..node
+                    });
             }
         }
         let mut nodes: Vec<RelatedNode> = merged.into_values().collect();
@@ -378,10 +383,20 @@ impl GraphEngine {
         });
         let total = nodes.len();
         nodes.truncate(limit.max(1));
-        Some(Related { total, truncated: total > nodes.len(), nodes })
+        Some(Related {
+            total,
+            truncated: total > nodes.len(),
+            nodes,
+        })
     }
 
-    fn walk(&self, start_id: i64, forward: bool, kinds: &[EdgeKind], max_depth: usize) -> Vec<RelatedNode> {
+    fn walk(
+        &self,
+        start_id: i64,
+        forward: bool,
+        kinds: &[EdgeKind],
+        max_depth: usize,
+    ) -> Vec<RelatedNode> {
         let mut visited = HashSet::from([start_id]);
         let mut queue = VecDeque::from([(start_id, 0usize, EdgeConfidence::Extracted)]);
         let mut found = Vec::new();
@@ -389,8 +404,16 @@ impl GraphEngine {
             if depth >= max_depth {
                 continue;
             }
-            let adj = if forward { self.outgoing.get(&cur) } else { self.incoming.get(&cur) };
-            for e in adj.into_iter().flatten().filter(|e| kinds.is_empty() || kinds.contains(&e.kind)) {
+            let adj = if forward {
+                self.outgoing.get(&cur)
+            } else {
+                self.incoming.get(&cur)
+            };
+            for e in adj
+                .into_iter()
+                .flatten()
+                .filter(|e| kinds.is_empty() || kinds.contains(&e.kind))
+            {
                 let next = if forward { e.dst_id } else { e.src_id };
                 if !visited.insert(next) {
                     continue;
@@ -400,7 +423,11 @@ impl GraphEngine {
                     node.confidence = Some(conf);
                     found.push(RelatedNode {
                         node,
-                        direction: if forward { Direction::Out } else { Direction::In },
+                        direction: if forward {
+                            Direction::Out
+                        } else {
+                            Direction::In
+                        },
                         kind: e.kind,
                         depth: depth + 1,
                     });
@@ -423,7 +450,10 @@ impl GraphEngine {
         directed: bool,
         kinds: &[EdgeKind],
     ) -> Option<Vec<Hop>> {
-        if from_id == to_id || !self.symbols.contains_key(&from_id) || !self.symbols.contains_key(&to_id) {
+        if from_id == to_id
+            || !self.symbols.contains_key(&from_id)
+            || !self.symbols.contains_key(&to_id)
+        {
             return None;
         }
         let depth_cap = max_depth.clamp(1, MAX_RELATED_DEPTH);
@@ -459,7 +489,12 @@ impl GraphEngine {
         None
     }
 
-    fn unwind(&self, prev: &HashMap<i64, (i64, EdgeRecord, bool)>, from_id: i64, to_id: i64) -> Vec<Hop> {
+    fn unwind(
+        &self,
+        prev: &HashMap<i64, (i64, EdgeRecord, bool)>,
+        from_id: i64,
+        to_id: i64,
+    ) -> Vec<Hop> {
         let mut hops = Vec::new();
         let mut cur = to_id;
         while cur != from_id {
@@ -483,11 +518,16 @@ impl GraphEngine {
     /// byte-stable; several results mean the caller must fail closed and ask for a `#id`.
     pub fn resolve_ref(&self, reference: &str) -> Vec<SymbolRecord> {
         let reference = reference.trim();
-        if let Some(id) = reference.strip_prefix('#').and_then(|n| n.parse::<i64>().ok()) {
+        if let Some(id) = reference
+            .strip_prefix('#')
+            .and_then(|n| n.parse::<i64>().ok())
+        {
             return self.symbols.get(&id).cloned().into_iter().collect();
         }
         let (file_filter, rest) = match reference.rsplit_once(':') {
-            Some((file, rest)) if !file.ends_with(':') && !rest.is_empty() && !rest.starts_with(':') => {
+            Some((file, rest))
+                if !file.ends_with(':') && !rest.is_empty() && !rest.starts_with(':') =>
+            {
                 (Some(file), rest)
             }
             _ => (None, reference),
@@ -499,32 +539,38 @@ impl GraphEngine {
         };
         let file_names: Option<(String, String)> = file_filter.map(|f| {
             let base = f.rsplit('/').next().unwrap_or(f).to_string();
-            let stem = base.rsplit_once('.').map_or(base.clone(), |(s, _)| s.to_string());
+            let stem = base
+                .rsplit_once('.')
+                .map_or(base.clone(), |(s, _)| s.to_string());
             (base, stem)
         });
-        let mut hits: Vec<SymbolRecord> = self
-            .symbols
-            .values()
-            .filter(|s| s.name == method || s.fqname == wanted)
-            .filter(|s| match class_part {
-                None => true,
-                Some(class) => {
-                    s.fqname == wanted
-                        || s.fqname.replace("::", ".").ends_with(&format!("{class}.{method}"))
-                        || s.parent_id
-                            .and_then(|p| self.symbols.get(&p))
-                            .is_some_and(|parent| parent.name == class.rsplit('.').next().unwrap_or(class))
-                }
-            })
-            .filter(|s| match &file_names {
-                None => true,
-                Some((base, stem)) => {
-                    let file = s.file_path.rsplit('/').next().unwrap_or(&s.file_path);
-                    file == base || file == stem || file.rsplit_once('.').is_some_and(|(st, _)| st == stem)
-                }
-            })
-            .cloned()
-            .collect();
+        let mut hits: Vec<SymbolRecord> =
+            self.symbols
+                .values()
+                .filter(|s| s.name == method || s.fqname == wanted)
+                .filter(|s| match class_part {
+                    None => true,
+                    Some(class) => {
+                        s.fqname == wanted
+                            || s.fqname
+                                .replace("::", ".")
+                                .ends_with(&format!("{class}.{method}"))
+                            || s.parent_id.and_then(|p| self.symbols.get(&p)).is_some_and(
+                                |parent| parent.name == class.rsplit('.').next().unwrap_or(class),
+                            )
+                    }
+                })
+                .filter(|s| match &file_names {
+                    None => true,
+                    Some((base, stem)) => {
+                        let file = s.file_path.rsplit('/').next().unwrap_or(&s.file_path);
+                        file == base
+                            || file == stem
+                            || file.rsplit_once('.').is_some_and(|(st, _)| st == stem)
+                    }
+                })
+                .cloned()
+                .collect();
         hits.sort_by(|a, b| {
             a.file_path
                 .cmp(&b.file_path)
@@ -888,7 +934,10 @@ const SCORE_OTHER_SUBSTRING: u32 = 1;
 
 /// Lowercase with word separators removed, so `validateArgs` and `validate_args` agree.
 fn squash(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Split `snake_case`, `kebab-case` and `camelCase` identifiers into lowercase words.
@@ -979,8 +1028,13 @@ const TEST_DIR_SEGMENTS: [&str; 5] = ["tests", "test", "spec", "specs", "__tests
 pub fn is_test_path(path: &str) -> bool {
     let norm = path.replace('\\', "/");
     let mut segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    let Some(file) = segments.pop() else { return false };
-    if segments.iter().any(|seg| TEST_DIR_SEGMENTS.contains(&seg.to_lowercase().as_str())) {
+    let Some(file) = segments.pop() else {
+        return false;
+    };
+    if segments
+        .iter()
+        .any(|seg| TEST_DIR_SEGMENTS.contains(&seg.to_lowercase().as_str()))
+    {
         return true;
     }
     let lower = file.to_lowercase();
@@ -1189,7 +1243,13 @@ mod tests {
     }
 
     fn call(src_id: i64, dst_id: i64, confidence: f64, provenance: EdgeProvenance) -> EdgeRecord {
-        EdgeRecord { src_id, dst_id, kind: EdgeKind::Calls, provenance, confidence }
+        EdgeRecord {
+            src_id,
+            dst_id,
+            kind: EdgeKind::Calls,
+            provenance,
+            confidence,
+        }
     }
 
     #[test]
@@ -1246,15 +1306,35 @@ mod tests {
     #[test]
     fn test_paths_are_segment_aware_and_conservative() {
         for yes in [
-            "tests/a.rs", "crates/x/tests/it.rs", "src/test/Foo.java", "web/__tests__/a.js",
-            "src/a_test.go", "src/a_spec.rb", "pkg/test_util.py", "web/a.test.ts", "web/a.spec.tsx",
-            "spec/models/user.rb", "docs/Specs/a.md", "src/FooTest.java", "src/FooTests.cs", "t/Run.Tests.ps1", "SRC/TESTS/A.rs",
+            "tests/a.rs",
+            "crates/x/tests/it.rs",
+            "src/test/Foo.java",
+            "web/__tests__/a.js",
+            "src/a_test.go",
+            "src/a_spec.rb",
+            "pkg/test_util.py",
+            "web/a.test.ts",
+            "web/a.spec.tsx",
+            "spec/models/user.rb",
+            "docs/Specs/a.md",
+            "src/FooTest.java",
+            "src/FooTests.cs",
+            "t/Run.Tests.ps1",
+            "SRC/TESTS/A.rs",
         ] {
             assert!(is_test_path(yes), "{yes} should be a test path");
         }
         for no in [
-            "src/latest/a.rs", "src/contest.rs", "src/attestation.rs", "src/protest/a.rs",
-            "src/testing.rs", "src/a.rs", "src/greatest.cs", "src/Latest.java", "src/a_test", "src/spectrum.rs",
+            "src/latest/a.rs",
+            "src/contest.rs",
+            "src/attestation.rs",
+            "src/protest/a.rs",
+            "src/testing.rs",
+            "src/a.rs",
+            "src/greatest.cs",
+            "src/Latest.java",
+            "src/a_test",
+            "src/spectrum.rs",
         ] {
             assert!(!is_test_path(no), "{no} must not be a test path");
         }
@@ -1278,7 +1358,11 @@ mod tests {
         let eng = GraphEngine::from_parts(syms, edges);
         let mut names: Vec<String> = eng.tests_for(1, 1).into_iter().map(|n| n.name).collect();
         names.sort();
-        assert_eq!(names, ["inline_case"], "direct callers only: checks_target reaches target through helper");
+        assert_eq!(
+            names,
+            ["inline_case"],
+            "direct callers only: checks_target reaches target through helper"
+        );
         let mut deep: Vec<String> = eng.tests_for(1, 3).into_iter().map(|n| n.name).collect();
         deep.sort();
         assert_eq!(deep, ["checks_target", "inline_case"]);
@@ -1305,7 +1389,10 @@ mod tests {
 
     #[test]
     fn camel_and_snake_case_names_find_each_other() {
-        let syms = vec![sym(1, "src/a.rs", "validate_args", false), sym(2, "src/b.rs", "unrelated", false)];
+        let syms = vec![
+            sym(1, "src/a.rs", "validate_args", false),
+            sym(2, "src/b.rs", "unrelated", false),
+        ];
         let eng = GraphEngine::from_parts(syms, vec![]);
         let hits = eng.search_symbols_in_snapshot("validateArgs", 10);
         assert_eq!(hits.len(), 1);
@@ -1316,10 +1403,19 @@ mod tests {
 
     #[test]
     fn suggestion_is_the_closest_name_within_a_small_edit_distance() {
-        let syms = vec![sym(1, "src/a.rs", "validate_args", false), sym(2, "src/b.rs", "render", false)];
+        let syms = vec![
+            sym(1, "src/a.rs", "validate_args", false),
+            sym(2, "src/b.rs", "render", false),
+        ];
         let eng = GraphEngine::from_parts(syms, vec![]);
-        assert_eq!(eng.suggest_symbol("valdiate_args").unwrap().name, "validate_args");
-        assert_eq!(eng.suggest_symbol("validate_arg").unwrap().name, "validate_args");
+        assert_eq!(
+            eng.suggest_symbol("valdiate_args").unwrap().name,
+            "validate_args"
+        );
+        assert_eq!(
+            eng.suggest_symbol("validate_arg").unwrap().name,
+            "validate_args"
+        );
         assert!(eng.suggest_symbol("zzzzzzzzz").is_none());
         assert!(eng.suggest_symbol("ab").is_none());
     }
@@ -1343,13 +1439,31 @@ mod tests {
         ];
         let eng = GraphEngine::from_parts(syms, edges);
         let names = |r: Related| r.nodes.into_iter().map(|n| n.node.name).collect::<Vec<_>>();
-        assert_eq!(names(eng.related(1, Direction::In, &[EdgeKind::Calls], 1, 50).unwrap()), ["caller"]);
         assert_eq!(
-            names(eng.related(1, Direction::In, &[EdgeKind::Calls], 2, 50).unwrap()),
+            names(
+                eng.related(1, Direction::In, &[EdgeKind::Calls], 1, 50)
+                    .unwrap()
+            ),
+            ["caller"]
+        );
+        assert_eq!(
+            names(
+                eng.related(1, Direction::In, &[EdgeKind::Calls], 2, 50)
+                    .unwrap()
+            ),
             ["caller", "outer_caller"]
         );
-        assert_eq!(names(eng.related(1, Direction::Out, &[], 1, 50).unwrap()), ["callee"]);
-        assert_eq!(names(eng.related(1, Direction::In, &[EdgeKind::Imports], 3, 50).unwrap()), ["importer"]);
+        assert_eq!(
+            names(eng.related(1, Direction::Out, &[], 1, 50).unwrap()),
+            ["callee"]
+        );
+        assert_eq!(
+            names(
+                eng.related(1, Direction::In, &[EdgeKind::Imports], 3, 50)
+                    .unwrap()
+            ),
+            ["importer"]
+        );
         let both = eng.related(1, Direction::Both, &[], 1, 50).unwrap();
         assert_eq!(both.total, 3);
         let capped = eng.related(1, Direction::Both, &[], 1, 2).unwrap();
@@ -1368,11 +1482,18 @@ mod tests {
         ];
         let mut imp = call(2, 3, 0.98, EdgeProvenance::Extracted);
         imp.kind = EdgeKind::Imports;
-        let eng = GraphEngine::from_parts(syms, vec![call(1, 2, 0.98, EdgeProvenance::Extracted), imp]);
+        let eng =
+            GraphEngine::from_parts(syms, vec![call(1, 2, 0.98, EdgeProvenance::Extracted), imp]);
         let hops = eng.path_between(1, 3, 8, true, &[]).unwrap();
         assert_eq!(hops.len(), 2);
-        assert_eq!((hops[0].kind, hops[1].kind), (EdgeKind::Calls, EdgeKind::Imports));
-        assert!(eng.path_between(1, 3, 8, true, &[EdgeKind::Calls]).is_none());
+        assert_eq!(
+            (hops[0].kind, hops[1].kind),
+            (EdgeKind::Calls, EdgeKind::Imports)
+        );
+        assert!(
+            eng.path_between(1, 3, 8, true, &[EdgeKind::Calls])
+                .is_none()
+        );
         assert!(eng.path_between(1, 3, 1, true, &[]).is_none());
         assert!(eng.path_between(3, 1, 8, true, &[]).is_none());
         let back = eng.path_between(3, 1, 8, false, &[]).unwrap();
@@ -1399,7 +1520,10 @@ mod tests {
         assert_eq!(ids(eng.resolve_ref("Engine::run")), [3]);
         assert_eq!(ids(eng.resolve_ref("b.rs:run")), [2]);
         assert_eq!(ids(eng.resolve_ref("src/a.rs:run")), [3]);
-        assert!(eng.resolve_ref("runn").is_empty(), "resolve_ref never matches substrings");
+        assert!(
+            eng.resolve_ref("runn").is_empty(),
+            "resolve_ref never matches substrings"
+        );
     }
 
     #[test]
@@ -1408,8 +1532,16 @@ mod tests {
         module.kind = "module".into();
         let mut case = sym(3, "src/a.rs", "checks_it", false);
         case.parent_id = Some(2);
-        let syms = vec![sym(1, "src/a.rs", "target", false), module, case, sym(4, "src/a.rs", "prod", false)];
-        let edges = vec![call(3, 1, 0.98, EdgeProvenance::Extracted), call(4, 1, 0.98, EdgeProvenance::Extracted)];
+        let syms = vec![
+            sym(1, "src/a.rs", "target", false),
+            module,
+            case,
+            sym(4, "src/a.rs", "prod", false),
+        ];
+        let edges = vec![
+            call(3, 1, 0.98, EdgeProvenance::Extracted),
+            call(4, 1, 0.98, EdgeProvenance::Extracted),
+        ];
         let eng = GraphEngine::from_parts(syms, edges);
         let names: Vec<String> = eng.tests_for(1, 1).into_iter().map(|n| n.name).collect();
         assert_eq!(names, ["checks_it"]);

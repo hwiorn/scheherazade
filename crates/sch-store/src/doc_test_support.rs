@@ -4,7 +4,12 @@ use super::{CodeFileBatchItem, DocFileBatchItem, Store};
 use sch_core::{FileKind, FileStat, SymbolRecord};
 
 pub fn stat(mtime_s: i64) -> FileStat {
-    FileStat { size: 10, mtime_ns: mtime_s * 1_000_000_000, ctime_ns: 1, inode: 1 }
+    FileStat {
+        size: 10,
+        mtime_ns: mtime_s * 1_000_000_000,
+        ctime_ns: 1,
+        inode: 1,
+    }
 }
 
 pub fn sym(path: &str, name: &str, kind: &str, start: u32, end: u32) -> SymbolRecord {
@@ -53,7 +58,9 @@ pub fn doc_item(path: &str, md: &str) -> DocFileBatchItem {
 }
 
 pub fn put_code(store: &mut Store, path: &str, symbols: Vec<SymbolRecord>) {
-    store.commit_file_batch(&[code_item(path, 1, symbols)], &[]).unwrap();
+    store
+        .commit_file_batch(&[code_item(path, 1, symbols)], &[])
+        .unwrap();
 }
 
 pub fn put_doc(store: &mut Store, path: &str, md: &str) {
