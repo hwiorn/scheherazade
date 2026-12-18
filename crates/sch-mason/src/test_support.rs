@@ -1,6 +1,10 @@
 //! Shared fixtures for unit tests: a throwaway HTTP server and in-memory archives.
 
+#[cfg(unix)]
+use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub async fn serve(routes: Vec<(String, u16, Vec<u8>)>) -> String {
@@ -70,4 +74,21 @@ pub fn zip_bytes(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
         writer.write_all(body).unwrap();
     }
     writer.finish().unwrap().into_inner()
+}
+
+/// Writing an executable while another thread forks lets the child inherit the write descriptor, and
+/// executing the file then fails with ETXTBSY. Tests that write a script and spawn it hold this lock.
+#[cfg(unix)]
+pub fn script_spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(unix)]
+pub fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }

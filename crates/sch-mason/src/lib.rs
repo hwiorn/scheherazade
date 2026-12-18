@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::info;
 
 mod archive;
+mod error;
+mod toolchain;
+
+pub use error::MasonError;
+pub use toolchain::Toolchain;
 mod github_asset;
 #[cfg(test)]
 mod test_support;
@@ -62,6 +67,8 @@ pub struct MasonStatus {
 
 pub struct MasonManager {
     pub root: PathBuf,
+    /// Directories searched for installer executables (npm, python3, go, cargo); `None` means the process `PATH`.
+    search_path: Option<Vec<PathBuf>>,
 }
 
 /// Spawn `path --version` and report whether it stayed up or exited cleanly. A binary that exits
@@ -120,7 +127,31 @@ fn unsupported_source_hint(pkg_name: &str, purl: &str) -> String {
 
 impl MasonManager {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            search_path: None,
+        }
+    }
+
+    /// Search `dirs` instead of the process `PATH` for installer executables; the installers run with that `PATH`.
+    pub fn with_search_path(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.search_path = Some(dirs);
+        self
+    }
+
+    fn search_dirs(&self) -> Vec<PathBuf> {
+        match &self.search_path {
+            Some(dirs) => dirs.clone(),
+            None => std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Absolute path of `tool` once [`Toolchain::check`] has proven it exists.
+    fn tool_program(&self, tool: Toolchain) -> PathBuf {
+        toolchain::find_executable(tool.executable(), &self.search_dirs())
+            .unwrap_or_else(|| PathBuf::from(tool.executable()))
     }
 
     pub fn bin_dir(&self) -> PathBuf {
@@ -277,23 +308,33 @@ impl MasonManager {
     }
 
     /// Run an installer command with stdin detached and stdout/stderr captured so MCP JSON-RPC stdout is NEVER polluted.
-    async fn run_isolated_cmd(program: &str, args: &[&str], envs: &[(&str, String)]) -> Result<()> {
+    async fn run_isolated_cmd(
+        &self,
+        program: &Path,
+        args: &[&str],
+        envs: &[(&str, String)],
+    ) -> Result<()> {
+        let program_name = program.display();
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(dirs) = &self.search_path {
+            let joined = std::env::join_paths(dirs).context("join installer search path")?;
+            cmd.env("PATH", joined);
+        }
         for (k, v) in envs {
             cmd.env(k, v);
         }
         let out = cmd
             .output()
             .await
-            .with_context(|| format!("failed to execute {program}"))?;
+            .with_context(|| format!("failed to execute {program_name}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!(
-                "{program} {:?} failed ({}): {}",
+                "{program_name} {:?} failed ({}): {}",
                 args,
                 out.status,
                 stderr.lines().take(5).collect::<Vec<_>>().join(" | ")
@@ -334,6 +375,10 @@ impl MasonManager {
             None
         };
 
+        if let Some(tool) = Toolchain::for_purl(purl) {
+            tool.check(pkg_name, &self.search_dirs()).await?;
+        }
+
         fs::create_dir_all(self.staging_dir())?;
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir =
@@ -366,26 +411,35 @@ impl MasonManager {
         } else if let Some(rest) = purl.strip_prefix("pkg:npm/") {
             let spec = rest.split('?').next().unwrap_or(rest).replace("%40", "@");
             let stage_s = stage_dir.to_string_lossy().to_string();
-            Self::run_isolated_cmd("npm", &["install", "--prefix", &stage_s, &spec], &[]).await
+            self.run_isolated_cmd(
+                &self.tool_program(Toolchain::Npm),
+                &["install", "--prefix", &stage_s, &spec],
+                &[],
+            )
+            .await
         } else if let Some(rest) = purl.strip_prefix("pkg:pypi/") {
             let spec = rest.split('?').next().unwrap_or(rest).replace('@', "==");
             let venv = stage_dir.join("venv");
             let venv_s = venv.to_string_lossy().to_string();
-            Self::run_isolated_cmd("python3", &["-m", "venv", &venv_s], &[]).await?;
+            self.run_isolated_cmd(
+                &self.tool_program(Toolchain::Python),
+                &["-m", "venv", &venv_s],
+                &[],
+            )
+            .await?;
             let pip = if cfg!(windows) {
                 venv.join("Scripts").join("pip.exe")
             } else {
                 venv.join("bin").join("pip")
-            }
-            .to_string_lossy()
-            .to_string();
-            Self::run_isolated_cmd(&pip, &["install", "--no-input", &spec], &[]).await
+            };
+            self.run_isolated_cmd(&pip, &["install", "--no-input", &spec], &[])
+                .await
         } else if let Some(rest) = purl.strip_prefix("pkg:cargo/") {
             let crate_name = rest.split('@').next().unwrap_or(rest);
             let stage_s = stage_dir.to_string_lossy().to_string();
             if version != "latest" {
-                Self::run_isolated_cmd(
-                    "cargo",
+                self.run_isolated_cmd(
+                    &self.tool_program(Toolchain::Cargo),
                     &[
                         "install",
                         "--root",
@@ -398,13 +452,22 @@ impl MasonManager {
                 )
                 .await
             } else {
-                Self::run_isolated_cmd("cargo", &["install", "--root", &stage_s, crate_name], &[])
-                    .await
+                self.run_isolated_cmd(
+                    &self.tool_program(Toolchain::Cargo),
+                    &["install", "--root", &stage_s, crate_name],
+                    &[],
+                )
+                .await
             }
         } else if let Some(rest) = purl.strip_prefix("pkg:golang/") {
             let mod_spec = rest.split('?').next().unwrap_or(rest);
             let gobin = stage_dir.join("bin").to_string_lossy().to_string();
-            Self::run_isolated_cmd("go", &["install", mod_spec], &[("GOBIN", gobin)]).await
+            self.run_isolated_cmd(
+                &self.tool_program(Toolchain::Go),
+                &["install", mod_spec],
+                &[("GOBIN", gobin)],
+            )
+            .await
         } else {
             Err(anyhow::anyhow!(
                 "unsupported Mason PURL scheme: {}",
@@ -865,6 +928,8 @@ fn escape_elisp(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_support::{script, script_spawn_guard};
 
     #[test]
     fn dual_metadata_writes_nvim_receipt_and_mason_el_index_and_preserves_existing_on_failure() {
@@ -994,23 +1059,6 @@ mod tests {
             mgr.bin_dir().join("shared-tool").exists(),
             "uninstalling pkg-a must preserve symlink owned by pkg-b"
         );
-    }
-
-    /// Writing an executable while another thread forks lets the child inherit the write descriptor, and
-    /// executing the file then fails with ETXTBSY. Tests that write a script and spawn it hold this lock.
-    #[cfg(unix)]
-    fn script_spawn_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[cfg(unix)]
-    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
     }
 
     #[cfg(unix)]
@@ -1180,5 +1228,58 @@ mod tests {
             assert!(!err.contains("does not download yet"), "{pkg}: {err}");
         }
         assert_eq!(fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_toolchain_fails_before_staging_with_a_typed_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_tools = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf()).with_search_path(vec![no_tools.path().to_path_buf()]);
+        registry_with(
+            &mgr,
+            serde_json::json!([
+                {"name": "npm-lsp", "source": {"id": "pkg:npm/npm-lsp@1.0.0"}, "bin": {"npm-lsp": "npm:npm-lsp"}},
+                {"name": "pyright", "source": {"id": "pkg:pypi/pyright@1.1.0"}, "bin": {"pyright": "pypi:pyright"}},
+                {"name": "gopls", "source": {"id": "pkg:golang/golang.org/x/tools/gopls@v0.1.0"}, "bin": {"gopls": "golang:gopls"}},
+                {"name": "ruff", "source": {"id": "pkg:cargo/ruff@1.0.0"}, "bin": {"ruff": "cargo:ruff"}}
+            ]),
+        );
+        for (pkg, tool) in [("npm-lsp", "npm"), ("pyright", "python3"), ("gopls", "go"), ("ruff", "cargo")] {
+            let err = mgr.install_package(pkg).await.unwrap_err();
+            match err.downcast_ref::<MasonError>() {
+                Some(MasonError::MissingToolchain { package, tool: missing, hint }) => {
+                    assert_eq!(package, pkg);
+                    assert_eq!(*missing, tool, "{pkg}");
+                    assert!(!hint.is_empty());
+                }
+                other => panic!("{pkg}: expected MissingToolchain, got {other:?} / {err:#}"),
+            }
+        }
+        assert!(
+            fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0) == 0,
+            "a failed preflight must not stage anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_assets_install_without_any_toolchain_on_the_search_path() {
+        let base = test_support::serve(vec![(
+            "/o/r/releases/download/v1/tool-bin".into(),
+            200,
+            b"#!/bin/sh\n".to_vec(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let no_tools = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf()).with_search_path(vec![no_tools.path().to_path_buf()]);
+        registry_with(
+            &mgr,
+            serde_json::json!([{
+                "name": "tool", "source": {"id": "pkg:github/o/r@v1",
+                "asset": [{"target": host_label(), "file": "tool-bin", "bin": "tool-bin"}]},
+                "bin": {"tool": "{{source.asset.bin}}"}
+            }]),
+        );
+        mgr.install_package_from("tool", &base).await.unwrap();
     }
 }
