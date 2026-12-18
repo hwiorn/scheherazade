@@ -1786,6 +1786,7 @@ dependencies = [
  "dirs",
  "ignore",
  "libloading",
+ "regex",
  "sch-core",
  "serde",
  "tempfile",
