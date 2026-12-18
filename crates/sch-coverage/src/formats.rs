@@ -103,7 +103,7 @@ fn lcov_records(text: &str) -> Vec<(Option<String>, FileCoverage)> {
     let mut fn_lines: BTreeMap<String, u32> = BTreeMap::new();
     let mut fn_hit: Vec<String> = Vec::new();
     let mut cur = FileCoverage::new();
-    let mut flush = |path: &mut Option<String>,
+    let flush = |path: &mut Option<String>,
                      lines: &mut LineSet,
                      fn_lines: &mut BTreeMap<String, u32>,
                      fn_hit: &mut Vec<String>,
