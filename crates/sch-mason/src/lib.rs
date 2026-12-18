@@ -10,6 +10,11 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::info;
 
+mod archive;
+mod github_asset;
+#[cfg(test)]
+mod test_support;
+
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MASON_REGISTRY_ZIP_URL: &str =
@@ -94,14 +99,23 @@ fn is_rustup_proxy(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Actionable text for registry sources the installer cannot fetch itself.
+/// First `dir/exe` that is a file and, when it is a rustup proxy, actually runs: `~/.cargo/bin/rust-analyzer`
+/// exists even when the component is not installed, and must not stop the mason install from triggering.
+fn find_in_dirs(exe: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter()
+        .map(|dir| dir.join(exe))
+        .find(|candidate| candidate.is_file() && (!is_rustup_proxy(candidate) || binary_runs(candidate)))
+}
+
+/// Actionable text for registry sources the installer cannot fetch itself (source types without an
+/// installer, and GitHub packages that are built from source instead of shipping release assets).
 fn unsupported_source_hint(pkg_name: &str, purl: &str) -> String {
     let route = if pkg_name == "rust-analyzer" {
         "run `rustup component add rust-analyzer`".to_string()
     } else {
         format!("install {pkg_name} with your system package manager and put it on PATH")
     };
-    format!("{purl} is a direct GitHub asset, which the mason installer does not download yet; {route}")
+    format!("{purl} is a source the mason installer cannot fetch; {route}")
 }
 
 impl MasonManager {
@@ -179,15 +193,8 @@ impl MasonManager {
         if mason_bin.exists() {
             return Some(mason_bin);
         }
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join(exe);
-                if candidate.is_file() && (!is_rustup_proxy(&candidate) || binary_runs(&candidate)) {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
+        let path_var = std::env::var_os("PATH")?;
+        find_in_dirs(exe, std::env::split_paths(&path_var))
     }
 
     pub async fn sync_registry(&self) -> Result<Vec<MasonRegistryEntry>> {
@@ -298,6 +305,13 @@ impl MasonManager {
     /// Install a Mason package into a staging dir first, validate executables, then atomically promote
     /// under an advisory lock so concurrent installs never corrupt shared Neovim/Emacs Mason state.
     pub async fn install_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
+        self.install_package_from(pkg_name, github_asset::GITHUB_BASE_URL)
+            .await
+    }
+
+    /// [`Self::install_package`] with the host serving GitHub release downloads made explicit (tests point it
+    /// at a local server).
+    async fn install_package_from(&self, pkg_name: &str, github_base: &str) -> Result<InstalledPackageInfo> {
         let entries = self.load_registry().await?;
         let entry = entries
             .into_iter()
@@ -305,9 +319,20 @@ impl MasonManager {
             .with_context(|| format!("package '{pkg_name}' not found in mason-registry"))?;
 
         let purl = &entry.source.id;
-        if purl.starts_with("pkg:github/") {
-            bail!("{pkg_name}: {}", unsupported_source_hint(pkg_name, purl));
-        }
+        let github_assets = if purl.starts_with("pkg:github/") {
+            let Some(raw_assets) = &entry.source.asset else {
+                bail!("{pkg_name}: {}", unsupported_source_hint(pkg_name, purl));
+            };
+            let assets = github_asset::parse_assets(raw_assets)
+                .with_context(|| format!("{pkg_name}: {purl}"))?;
+            let host = github_asset::HostTarget::current()?;
+            let chosen = github_asset::select_asset(&assets, &host)
+                .with_context(|| format!("{pkg_name}: {purl}"))?
+                .clone();
+            Some(chosen)
+        } else {
+            None
+        };
 
         fs::create_dir_all(self.staging_dir())?;
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -328,7 +353,17 @@ impl MasonManager {
             .unwrap_or("latest")
             .to_string();
 
-        let install_res: Result<()> = if let Some(rest) = purl.strip_prefix("pkg:npm/") {
+        let mut bins = entry.bin.clone();
+        let install_res: Result<()> = if let Some(asset) = &github_assets {
+            match github_asset::GithubPurl::parse(purl) {
+                Ok(parsed) => {
+                    github_asset::install_asset(github_base, &parsed, asset, &entry.bin, &stage_dir)
+                        .await
+                        .map(|rendered| bins = rendered)
+                }
+                Err(e) => Err(e),
+            }
+        } else if let Some(rest) = purl.strip_prefix("pkg:npm/") {
             let spec = rest.split('?').next().unwrap_or(rest).replace("%40", "@");
             let stage_s = stage_dir.to_string_lossy().to_string();
             Self::run_isolated_cmd("npm", &["install", "--prefix", &stage_s, &spec], &[]).await
@@ -371,7 +406,10 @@ impl MasonManager {
             let gobin = stage_dir.join("bin").to_string_lossy().to_string();
             Self::run_isolated_cmd("go", &["install", mod_spec], &[("GOBIN", gobin)]).await
         } else {
-            Err(anyhow::anyhow!("unsupported Mason PURL scheme: {purl}"))
+            Err(anyhow::anyhow!(
+                "unsupported Mason PURL scheme: {}",
+                unsupported_source_hint(pkg_name, purl)
+            ))
         };
 
         if let Err(e) = install_res {
@@ -380,7 +418,7 @@ impl MasonManager {
         }
 
         // Verify staged binaries exist before touching live packages/ or bin/
-        for (bin_name, raw_target) in &entry.bin {
+        for (bin_name, raw_target) in &bins {
             let rel_target = resolve_bin_target_path(raw_target);
             if !stage_dir.join(&rel_target).exists() {
                 let _ = fs::remove_dir_all(&stage_dir);
@@ -415,7 +453,7 @@ impl MasonManager {
             name: entry.name.clone(),
             version,
             purl: entry.source.id.clone(),
-            bins: entry.bin.clone(),
+            bins,
             install_dir: pkg_dir.clone(),
         };
         // Call unlocked helper while holding `_lock` (prevents self-deadlock on same flock)
@@ -958,6 +996,14 @@ mod tests {
         );
     }
 
+    /// Writing an executable while another thread forks lets the child inherit the write descriptor, and
+    /// executing the file then fails with ETXTBSY. Tests that write a script and spawn it hold this lock.
+    #[cfg(unix)]
+    fn script_spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[cfg(unix)]
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -970,6 +1016,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runnable_probe_rejects_a_proxy_that_exits_with_failure() {
+        let _spawn = script_spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let healthy = script(dir.path(), "healthy-lsp", "exit 0");
         let broken = script(dir.path(), "broken-proxy", "echo 'component not installed' >&2; exit 1");
@@ -980,6 +1027,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runnable_probe_treats_a_long_running_server_as_installed() {
+        let _spawn = script_spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let server = script(dir.path(), "stdio-lsp", "sleep 30");
         let started = std::time::Instant::now();
@@ -990,6 +1038,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rustup_proxy_is_recognised_through_symlinks_only() {
+        let _spawn = script_spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let rustup = script(dir.path(), "rustup", "exit 0");
         let proxy = dir.path().join("rust-analyzer");
@@ -1000,11 +1049,136 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_github_source_hint_names_a_working_install_route() {
+    fn unsupported_source_hint_names_a_working_install_route() {
         let hint = unsupported_source_hint("rust-analyzer", "pkg:github/rust-lang/rust-analyzer@1");
         assert!(hint.contains("rustup component add rust-analyzer"), "{hint}");
-        let other = unsupported_source_hint("lua-language-server", "pkg:github/LuaLS/lua-language-server@3");
+        let other = unsupported_source_hint("terraform-ls", "pkg:generic/hashicorp/terraform-ls@1");
         assert!(other.contains("PATH"), "{other}");
         assert!(!other.contains("rustup"), "{other}");
+        assert!(!other.contains("does not download yet"), "stale wording: {other}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_search_skips_a_rustup_proxy_whose_component_is_missing() {
+        let _spawn = script_spawn_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let rustup = script(&bin, "rustup", "echo 'component not installed' >&2; exit 1");
+        let proxy = bin.join("rust-analyzer");
+        std::os::unix::fs::symlink(&rustup, &proxy).unwrap();
+        assert_eq!(find_in_dirs("rust-analyzer", [bin.clone()]), None, "a dead proxy must not count as installed");
+
+        let real = dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let working = script(&real, "rust-analyzer", "exit 0");
+        assert_eq!(find_in_dirs("rust-analyzer", [bin, real]), Some(working));
+    }
+
+    fn registry_with(mgr: &MasonManager, entries: serde_json::Value) {
+        let cache = mgr.registry_cache_path();
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, serde_json::to_vec(&entries).unwrap()).unwrap();
+    }
+
+    fn host_label() -> String {
+        github_asset::HostTarget::current().unwrap().candidates().remove(0)
+    }
+
+    #[tokio::test]
+    async fn github_asset_install_has_the_same_shape_as_other_installs() {
+        let base = test_support::serve(vec![(
+            "/LuaLS/lua-language-server/releases/download/3.19.4/lls-3.19.4.tar.gz".into(),
+            200,
+            test_support::tar_gz(&[("bin/lls", b"#!/bin/sh\necho lls\n", 0o644), ("main.lua", b"x", 0o644)]),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf());
+        registry_with(
+            &mgr,
+            serde_json::json!([{
+                "name": "lua-language-server",
+                "source": {
+                    "id": "pkg:github/LuaLS/lua-language-server@3.19.4",
+                    "asset": [{"target": host_label(), "file": "lls-{{version}}.tar.gz:libexec/", "bin": "exec:libexec/bin/lls"}]
+                },
+                "bin": {"lua-language-server": "{{source.asset.bin}}"}
+            }]),
+        );
+
+        let info = mgr.install_package_from("lua-language-server", &base).await.unwrap();
+        assert_eq!(info.version, "3.19.4");
+        assert_eq!(info.bins.get("lua-language-server").map(String::as_str), Some("libexec/bin/lls"));
+        let link = mgr.bin_dir().join("lua-language-server");
+        assert!(link.exists(), "bin link missing");
+        assert_eq!(fs::canonicalize(&link).unwrap(), fs::canonicalize(info.install_dir.join("libexec/bin/lls")).unwrap());
+        assert!(info.install_dir.join("mason-receipt.json").exists());
+        assert!(mgr.read_installed_package("lua-language-server").is_some());
+        assert!(
+            mgr.ensure_package("lua-language-server").await.is_ok(),
+            "an installed github package must verify as installed"
+        );
+        assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0, "staging must be empty after promote");
+    }
+
+    #[tokio::test]
+    async fn failed_github_install_leaves_no_package_link_or_staging() {
+        let base = test_support::serve(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf());
+        registry_with(
+            &mgr,
+            serde_json::json!([{
+                "name": "clangd",
+                "source": {"id": "pkg:github/clangd/clangd@23.1.0",
+                           "asset": [{"target": host_label(), "file": "clangd-{{version}}.zip", "bin": "clangd_{{version}}/bin/clangd"}]},
+                "bin": {"clangd": "{{source.asset.bin}}"}
+            }]),
+        );
+        let err = format!("{:#}", mgr.install_package_from("clangd", &base).await.unwrap_err());
+        assert!(err.contains("clangd-23.1.0.zip") && err.contains("404"), "{err}");
+        assert!(!mgr.packages_dir().join("clangd").exists());
+        assert!(!mgr.bin_dir().join("clangd").exists());
+        assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn github_package_without_a_matching_platform_names_host_and_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf());
+        registry_with(
+            &mgr,
+            serde_json::json!([{
+                "name": "winonly",
+                "source": {"id": "pkg:github/o/winonly@v1",
+                           "asset": [{"target": "win_arm64", "file": "w.zip", "bin": "w.exe"}]},
+                "bin": {"winonly": "{{source.asset.bin}}"}
+            }]),
+        );
+        let err = format!("{:#}", mgr.install_package_from("winonly", "http://127.0.0.1:1").await.unwrap_err());
+        assert!(err.contains("win_arm64"), "{err}");
+        assert!(err.contains(&host_label()) || err.contains("host target"), "{err}");
+        assert_eq!(fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0), 0);
+    }
+
+    #[tokio::test]
+    async fn sources_that_remain_unsupported_give_a_manual_install_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf());
+        registry_with(
+            &mgr,
+            serde_json::json!([
+                {"name": "gemtool", "source": {"id": "pkg:gem/gemtool@1"}, "bin": {"gemtool": "gem:gemtool"}},
+                {"name": "built-from-source", "source": {"id": "pkg:github/o/built@v1", "build": {"run": "make"}}, "bin": {"built": "built"}}
+            ]),
+        );
+        for pkg in ["gemtool", "built-from-source"] {
+            let err = mgr.install_package_from(pkg, "http://127.0.0.1:1").await.unwrap_err().to_string();
+            assert!(err.contains("PATH"), "{pkg}: {err}");
+            assert!(!err.contains("does not download yet"), "{pkg}: {err}");
+        }
+        assert_eq!(fs::read_dir(mgr.staging_dir()).map(|d| d.count()).unwrap_or(0), 0);
     }
 }
