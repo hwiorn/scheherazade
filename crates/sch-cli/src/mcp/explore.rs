@@ -8,7 +8,7 @@
 //! (Auryn `get_entities` hydrate, server.py:628, over the `#id`s other answers carry).
 
 use super::answers::{
-    self, CallerRow, Evidence, node_row, parse_direction, parse_edge_kinds, related_rows, suggestion_line,
+    self, CallerRow, Evidence, covered_test_rows, node_row, parse_direction, parse_edge_kinds, related_rows, suggestion_line,
     test_rows, unlinked_rows,
 };
 use super::callsites;
@@ -278,7 +278,12 @@ impl McpServer {
                 body,
                 callers,
                 callees,
-                tests: cut_rows(test_rows(&self.config.project_root, &eng, &ev, s.id)),
+                tests: cut_rows(
+                    covered_test_rows(&store, &self.config.project_root, s)
+                        .into_iter()
+                        .chain(test_rows(&self.config.project_root, &eng, &ev, s.id))
+                        .collect(),
+                ),
                 unlinked,
                 impact_symbols: affected.len(),
                 impact_files: impact_files.len(),

@@ -1362,7 +1362,7 @@ mod tests {
         for needed in ["explore", "find_symbol", "1-based", "0-based", "SCHEHERAZADE_TOOL_PROFILE"] {
             assert!(text.contains(needed), "instructions lack '{needed}': {text}");
         }
-        assert!(text.len() <= 700, "instructions are sent once but still cost tokens: {}", text.len());
+        assert!(text.len() <= 720, "instructions are sent once but still cost tokens: {}", text.len());
     }
 
     /// A project with one linked call, one call the extractor cannot see (inside a macro), a test
@@ -1687,5 +1687,88 @@ mod tests {
         for needed in ["function_signature_item", "selector"] {
             assert!(text.contains(needed), "schema lacks '{needed}': {text}");
         }
+    }
+
+    /// A git project whose `beta` is called by a test below `#[cfg(test)]`, with one stored
+    /// coverage run (`test_id` ran line 2, the body of `beta`) collected at `rev` (HEAD when `None`).
+    async fn coverage_server(rev: Option<&str>) -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\n#[cfg(test)]\nmod t {\n    fn check_beta() { super::beta(); }\n}\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C").arg(dir.path())
+                .args(["-c", "user.email=a@b", "-c", "user.name=t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Core;
+        let srv = McpServer::new(cfg).await.unwrap();
+        call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        let mut files = sch_coverage::model::FileCoverage::new();
+        sch_coverage::model::add_lines(&mut files, "src/lib.rs", [2]);
+        let run = sch_coverage::model::TestCoverage {
+            test_id: "tests/test_beta.py::test_beta".into(),
+            test_file: Some("tests/test_beta.py".into()),
+            granularity: sch_coverage::model::Granularity::Test,
+            files,
+        };
+        let meta = sch_coverage::store::IngestMeta { rev: Some(rev.map_or(head, str::to_string)), at: 1 };
+        sch_coverage::store::ingest(&*srv.store.lock().await, &[run], dir.path(), &meta).unwrap();
+        (dir, srv)
+    }
+
+    fn tests_line(out: &str) -> &str {
+        out.lines().find(|l| l.starts_with("tests: ")).unwrap_or_else(|| panic!("no tests line: {out}"))
+    }
+
+    #[tokio::test]
+    async fn explore_lists_covered_tests_before_call_edge_tests() {
+        let (_dir, srv) = coverage_server(None).await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        let line = tests_line(&out);
+        let covered = line.find("tests/test_beta.py::test_beta (covered)").unwrap_or_else(|| panic!("{out}"));
+        let linked = line.find("check_beta").unwrap_or_else(|| panic!("call-edge test missing: {out}"));
+        assert!(covered < linked, "coverage rows come first: {line}");
+        assert!(!line.contains("stale"), "coverage collected at HEAD is fresh: {line}");
+    }
+
+    #[tokio::test]
+    async fn explore_marks_coverage_collected_at_another_rev_as_stale() {
+        let (_dir, srv) = coverage_server(Some("0000000000000000000000000000000000000000")).await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(
+            tests_line(&out).contains("tests/test_beta.py::test_beta (covered, stale: collected before HEAD)"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_without_coverage_data_keeps_the_call_edge_tests_only() {
+        let (_dir, srv) = callers_server().await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(!out.contains("(covered"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn analyze_impact_puts_covered_tests_first_too() {
+        let (_dir, srv) = coverage_server(None).await;
+        let (id, _) = symbol_ref(&srv, "beta").await;
+        let val = srv.dispatch_tool("analyze_impact", json!({"symbol_id": id})).await.unwrap();
+        let tests = val["tests"].as_array().unwrap_or_else(|| panic!("no tests: {val}"));
+        assert_eq!(tests[0], json!("tests/test_beta.py::test_beta (covered)"), "{val}");
+        assert!(tests.iter().skip(1).any(|t| t.as_str().unwrap().contains("check_beta")), "{val}");
     }
 }

@@ -1,7 +1,7 @@
 //! `find_referencing_symbols` and `analyze_impact`: the LSP's references and the impact walk,
 //! each joined with what the graph and a textual scan know about the same symbol.
 
-use super::answers::{self, Evidence, parse_direction, parse_edge_kinds, related_rows, test_rows, unlinked_rows};
+use super::answers::{self, Evidence, covered_test_rows, parse_direction, parse_edge_kinds, related_rows, test_rows, unlinked_rows};
 use super::{McpServer, note_snapshot_stale, with_banners, max_results_arg};
 use crate::indexer::sync_index;
 use crate::text;
@@ -148,7 +148,8 @@ impl McpServer {
                 json!(format!("TRUNCATED: raise limit to {} to list every affected symbol", impact.as_ref().map_or(0, |i| i.total_affected_symbols))),
             );
         }
-        let tests = test_rows(&self.config.project_root, &eng, &ev, target.id);
+        let mut tests = covered_test_rows(&store, &self.config.project_root, &target);
+        tests.extend(test_rows(&self.config.project_root, &eng, &ev, target.id));
         if !tests.is_empty() {
             obj.insert("tests".into(), json!(tests));
         }

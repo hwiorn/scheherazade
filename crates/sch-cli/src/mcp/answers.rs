@@ -179,6 +179,40 @@ pub(super) fn test_rows(root: &Path, eng: &GraphEngine, ev: &Evidence, target_id
         .collect()
 }
 
+/// Tests that really ran `sym`, from the stored coverage (`sch_coverage::select::tests_for`):
+/// `test_id (covered)`, or `(covered, stale: collected before HEAD)` when the run predates HEAD.
+/// Empty when no coverage run touched the symbol; a failure is reported as a row, not dropped.
+pub(super) fn covered_test_rows(store: &Store, root: &Path, sym: &SymbolRecord) -> Vec<String> {
+    match store_covering(store, sym) {
+        Ok(false) => return Vec::new(),
+        Ok(true) => {}
+        Err(e) => return vec![format!("coverage unavailable: {e}")],
+    }
+    let spec = sch_coverage::select::TestsForSpec {
+        repo_root: root.to_path_buf(),
+        target: sch_coverage::select::Target::Symbols(vec![sym.id]),
+        head_rev: None,
+    };
+    match sch_coverage::select::tests_for(store, &spec) {
+        Ok(found) => found
+            .tests
+            .iter()
+            .filter(|t| t.reason == sch_coverage::select::Reason::Direct)
+            .map(|t| {
+                let note = if t.stale { ", stale: collected before HEAD" } else { "" };
+                format!("{} (covered{note})", t.test_id)
+            })
+            .collect(),
+        Err(e) => vec![format!("coverage unavailable: {e}")],
+    }
+}
+
+/// Whether any stored coverage row names `sym`; cheap guard so `tests_for` (which indexes every
+/// caller edge) only runs for symbols a coverage run touched.
+fn store_covering(store: &Store, sym: &SymbolRecord) -> Result<bool> {
+    Ok(!sch_coverage::store::tests_covering_symbol(store, &sym.file_path, &sym.name)?.is_empty())
+}
+
 /// A labelled guess for a name that matched nothing; never presented as a result.
 pub(super) fn suggestion_line(eng: &GraphEngine, query: &str) -> Option<String> {
     let s = eng.suggest_symbol(query)?;
