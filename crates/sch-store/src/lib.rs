@@ -1,3 +1,6 @@
+mod routes;
+pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
+
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sch_core::{
@@ -282,8 +285,11 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if ver >= 3 {
+        if ver >= 4 {
             return Ok(());
+        }
+        if ver >= 3 {
+            return retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA));
         }
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
         // Intentionally NO project memory tables per design decision Q10.
@@ -396,7 +402,8 @@ impl Store {
                 );
                 PRAGMA user_version = 3;",
             )
-        })
+        })?;
+        retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))
     }
 
     pub fn now_unix() -> i64 {
@@ -1714,7 +1721,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         let fts_count: i64 = store
             .conn
             .query_row(

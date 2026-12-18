@@ -1,3 +1,5 @@
+pub mod routes;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
