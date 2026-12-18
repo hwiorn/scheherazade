@@ -9,16 +9,18 @@ Use `scheherazade` MCP tools instead of reading large source files verbatim or s
 
 ## Core Workflow
 
-1. **Orient & index (lock-free TTL)** — Call `get_project_overview` or `index_project` (skips redundant re-indexing within TTL; non-blocking `try_lock`).
-2. **Search symbols compactly** — Use `find_symbol` (supports exact/prefix/regex + limit) and `get_symbol_body` instead of reading whole files. Already-seen symbols are deduplicated per session (`symbols_seen`).
-3. **Trace blast radius & callers** — Use `analyze_impact` (capped BFS + Tarjan SCC cycles), `trace_call_path`, and `find_references` (SQLite index + optional Mason LSP fusion).
-4. **Edit safely (atomic + syntax-gated)** — Read current `rev` from `get_symbol_body`, then call `replace_symbol_body` or `insert_relative_to_symbol`. Edits check BLAKE3 `rev` and Tree-sitter syntax before writing atomically.
-5. **Docs & slim logs** — Use `search_docs` for PDF/DOCX/PPTX/XLSX/HWP/HWPX/Org/Markdown, and `slim_log` to pin the first fault frame and fold repetitive build/test noise.
-6. **Emacs & visual graphs** — Use `emacs_get_context`, `emacs_open_location`, `emacs_show_ediff`, `render_plan_or_graph` (SVG/Org/interactive HTML), and `open_dashboard`.
+The default profile lists 7 tools. Set `SCHEHERAZADE_TOOL_PROFILE=edit` for `edit_symbol` and `full` for everything else; a call outside the profile fails and names the profile to set.
+
+1. **Understand a symbol in one call** — `explore` with a symbol name, file path or phrase returns the matched symbols' verbatim source grouped by file, one-hop callers/callees and blast-radius counts. `budget_chars` (default 6000) is a hard cap and a `truncated:` line says what was cut; use `read_ranges` for the rest.
+2. **List or locate** — `find_symbol` returns `path:line kind name #id` lines (`include_body`, `max_results` default 20, `truncated: N more`); `get_symbols_overview` lists one file's symbols under its `rev`. Bodies already sent in this session come back as `<--removed duplicated-->`.
+3. **Trace** — `find_referencing_symbols` (LSP; `line` 1-based, `character` 0-based column) and `analyze_impact` with a `#id` from `find_symbol`.
+4. **Read exactly** — `read_ranges` with `[[start,end]]` 1-based line ranges; `search_documents` for PDF/DOCX/PPTX/XLSX/HWP/HWPX/Org/Markdown.
+5. **Edit safely (profile `edit`)** — take `symbol_id` and the file `rev` from `find_symbol`, then `edit_symbol` with `op` `replace`, `insert_before` or `insert_after` and `text`; or `op` `rename` with `file_path`, `line`, `character`, `new_name`. Edits check the BLAKE3 `rev` and Tree-sitter syntax before writing atomically.
+6. **Everything else (profile `full`)** — `query_graph`, `locate_and_expand`, `slim_log`, `index_status`, `render_view`, `mason` (`op` status|ensure), `emacs` (`op` open|magit_status|get_context|ediff_review).
 
 ## Mason LSP, Unified LSP Gateway & Tree-sitter
 
-- **Zero-config LSPs**: Call `ensure_lsp` or `scheherazade mason ensure <pkg>` (shares `~/.local/share/nvim/mason` with Neovim/Emacs; also supports `uninstall`, `upgrade`, `status`, `sync`).
+- **Zero-config LSPs**: Call the `mason` tool (`op` `ensure`, profile `full`) or `scheherazade mason ensure <pkg>` (shares `~/.local/share/nvim/mason` with Neovim/Emacs; also supports `uninstall`, `upgrade`, `status`, `sync`).
 - **Unified LSP Gateway**: `scheherazade lsp-gateway --backend-json '[...]'` multiplexes multiple LSP servers over one stdio/UDS connection, merges per-URI diagnostics, and syncs the SQLite index on `didSave`.
 - **75+ Language Tree-sitter & Dynamic AST**:
   - 6 compiled-in AST grammars (`rust`, `python`, `js/jsx`, `ts/tsx`, `go`, `ruby`) + **runtime dynamic loading** of any installed `libtree-sitter-<lang>.{dylib,so,dll}` from `SCHEHERAZADE_TREESIT_DIR` or Emacs `tree-sitter/`.

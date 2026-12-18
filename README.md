@@ -28,7 +28,7 @@
 - **Full `mason.el` Replacement**: Shares `~/.local/share/nvim/mason` with Neovim and Emacs (`mason status|sync|ensure|uninstall|upgrade`) with atomic symlinks and ownership tracking.
 - **Unified LSP Gateway**: `scheherazade lsp-gateway` multiplexes multiple LSP servers over a single stdio/UDS stream, routes methods, merges `publishDiagnostics` per URI, and syncs the SQLite index on `didSave`.
 - **Emacs Native Integration**: `elisp/scheherazade.el` provides bidirectional Unix Socket IPC, `xref` definitions/references/apropos, `ediff` approval gates, Magit blast-radius reports, `transient` hub, and automatic `SCHEHERAZADE_TREESIT_DIR` sharing.
-- **Document & Log Intelligence**: In-process PDF/DOCX/PPTX/XLSX/HWP/HWPX/Org/Markdown search (`search_docs`), interactive HTML/SVG/Org graph rendering, and `slim_log` fault pinning.
+- **Document & Log Intelligence**: In-process PDF/DOCX/PPTX/XLSX/HWP/HWPX/Org/Markdown search (`search_documents`), interactive HTML/SVG/Org graph rendering, and `slim_log` fault pinning.
 
 ## Install
 
@@ -101,6 +101,28 @@ scheherazade --project . lsp-gateway \
   --route 'textDocument/hover=rust'
 ```
 
+## MCP Tools
+
+`tools/list` stays small on purpose: the default `core` profile lists 7 tools (about 1.9k characters). Select a larger surface with `SCHEHERAZADE_TOOL_PROFILE`; calling a tool outside the active profile fails with the profile to set.
+
+| Tool | Profile | Purpose |
+|---|---|---|
+| `explore` | core | One call: matching symbols' verbatim source grouped by file, one-hop callers/callees, blast-radius counts. `query` is a name, file path or phrase; `max_symbols` (5), `budget_chars` (6000, hard cap). |
+| `find_symbol` | core | Symbol list as `path:line kind name #id` lines (+ `rev` per file); `include_body`, `max_results` (20). |
+| `find_referencing_symbols` | core | LSP references as `path:line:col`; `line` is 1-based, `character` a 0-based column. |
+| `get_symbols_overview` | core | One file's symbols under its `rev`. |
+| `analyze_impact` | core | Blast radius and cycles for a `symbol_id` (JSON). |
+| `search_documents` | core | Search indexed Markdown/Org/PDF/Office/HWP lines. |
+| `read_ranges` | core | Exact line ranges of a file. |
+| `edit_symbol` | edit | `op` = `replace` / `insert_before` / `insert_after` (rev-locked, syntax-checked, `text`) or `rename` (LSP). |
+| `query_graph`, `locate_and_expand`, `slim_log`, `index_status`, `render_view` | full | Graph queries, two-phase search, log folding, index stats, SVG/Org/HTML render. |
+| `mason` | full | `op` = `status` / `ensure` (`package`). |
+| `emacs` | full | `op` = `open` / `magit_status` / `get_context` / `ediff_review`. |
+
+`SCHEHERAZADE_TOOL_PROFILE` is `core` (default), `edit` (core + `edit_symbol`) or `full`. List responses carry an explicit `truncated: N more` line when `max_results` cuts them. `--enable-basic-tools` adds `read_file` in any profile.
+
+Upgrading from the 21-tool surface: `mason_*` became `mason`, `emacs_*` became `emacs`, `replace_symbol_body` / `insert_*_symbol` / `rename_symbol` became `edit_symbol` (shared `text` argument), `limit` became `max_results`, and the default profile is now `core`.
+
 ## Architecture
 
 | Crate | Role |
@@ -114,7 +136,7 @@ scheherazade --project . lsp-gateway \
 | `sch-lsp` | LSP stdio client + `lsp-gateway` multi-backend multiplexer & diagnostics merger |
 | `sch-emacs` | Bidirectional Unix Domain Socket IPC (`ediff`, context push, jump, pins) |
 | `sch-render` | SVG, Org-mode, and interactive HTML/JS dashboard renderer |
-| `sch-cli` | CLI, MCP stdio server (20 tools), rayon chunked indexer, 75-lang `treesit` builder |
+| `sch-cli` | CLI, MCP stdio server (explore + 14 other tools behind profiles), rayon chunked indexer, 75-lang `treesit` builder |
 
 ## Local CI & Releases
 
