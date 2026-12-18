@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub mod sizing;
+
 #[derive(Debug, Error)]
 pub enum SchError {
     #[error("revision conflict on {path}: expected {expected}, found {actual}")]
