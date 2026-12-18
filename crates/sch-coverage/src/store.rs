@@ -368,6 +368,15 @@ mod tests {
     }
 
     #[test]
+    fn first_and_last_line_of_a_span_belong_to_it() {
+        let s = project();
+        let t = cov("t", None, Granularity::Test, &[("src/calc.py", &[5, 8])]);
+        ingest(&s, &[t], Path::new("/w"), &meta("r")).unwrap();
+        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "add").unwrap().len(), 1, "line 5 is add's last line");
+        assert_eq!(tests_covering_symbol(&s, "src/calc.py", "sub").unwrap().len(), 1, "line 8 is sub's first line");
+    }
+
+    #[test]
     fn nested_function_takes_innermost() {
         let mut s = Store::open_in_memory().unwrap();
         put(&mut s, "a.py", vec![sym("a.py", "outer", 1, 10), sym("a.py", "inner", 3, 5)]);

@@ -411,6 +411,29 @@ mod tests {
     }
 
     #[test]
+    fn existing_uncovered_function_with_a_covered_caller_still_selects_nothing() {
+        let mut s = collected("H");
+        let (add, mul) = (id(&s, "src/calc.py", "add"), id(&s, "src/calc.py", "mul"));
+        calls(&mut s, add, mul); // add (covered) calls mul, but no test ever entered mul
+        let r = tests_for(&s, &spec(ch("src/calc.py", 14, 14))).unwrap();
+        assert!(r.tests.is_empty(), "the tests that ran add never entered mul: {:?}", r.tests);
+        assert_eq!(r.uncovered.len(), 1);
+    }
+
+    #[test]
+    fn caller_walk_returns_only_the_nearest_covered_callers() {
+        let mut s = Store::open_in_memory().unwrap();
+        put(&mut s, "m.py", vec![sym("m.py", "outer", 1, 5), sym("m.py", "mid", 11, 15), sym("m.py", "leaf", 21, 25)]);
+        let (o, m, l) = (id(&s, "m.py", "outer"), id(&s, "m.py", "mid"), id(&s, "m.py", "leaf"));
+        calls(&mut s, o, m);
+        calls(&mut s, m, l); // outer -> mid -> leaf
+        ingest(&s, &[cov("t_outer", "t.py", &[("m.py", &[2])]), cov("t_mid", "t.py", &[("m.py", &[12])])],
+            Path::new("/w"), &IngestMeta { rev: Some("H".into()), at: 1 }).unwrap();
+        let r = tests_for(&s, &spec(ch("m.py", 21, 25))).unwrap();
+        assert_eq!(ids(&r), vec![("t_mid".into(), Reason::ViaCallers)], "t_outer runs outer, which t_mid already covers");
+    }
+
+    #[test]
     fn new_uncovered_function_falls_back_to_nearest_covered_callers() {
         let mut s = collected("H");
         // new function helper(20-22) in a covered file, called by add (covered by test_add)
