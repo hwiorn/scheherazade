@@ -267,3 +267,34 @@ fn edge_labels_appear_only_for_the_focused_node_and_only_when_zoomed_in() {
     assert!((1..=3).contains(&kinds(1)), "{}", kinds(1));
     assert_eq!(kinds(2), 0);
 }
+
+#[test]
+fn hiding_a_cluster_removes_its_nodes_edges_labels_and_hit_targets_and_dims_its_legend_entry() {
+    let (nodes, edges) = clustered_graph(3, 20);
+    let legend = "[...document.getElementById('legend').children].map(c => [c.className, c.style.opacity])";
+    let Some(out) = run_scenarios(
+        "legend-hide",
+        &nodes,
+        &edges,
+        json!([
+            { "name": "all", "setup": "scale = 1.0; ox = 0; oy = 0;", "probe": legend },
+            { "name": "hidden", "setup": "setClusterHidden('crates/c1', true);",
+              "probe": "[hitTest(nodes[20].x, nodes[20].y) === null, [...document.getElementById('legend').children].map(c => [c.className, c.style.opacity])]" },
+            { "name": "restored", "setup": "setClusterHidden('crates/c1', false);" }
+        ]),
+    ) else {
+        return;
+    };
+    let arcs = |i: usize| out[i]["calls"]["arc"].as_u64().unwrap();
+    // 60 node circles + 3 halos, then 40 + 2 once the 20-node cluster is hidden
+    assert_eq!((arcs(0), arcs(1), arcs(2)), (63, 42, 63));
+    // chains of the two visible clusters plus the one ring edge between them
+    assert_eq!((segments(&out[0]), segments(&out[1]), segments(&out[2])), (60, 39, 60));
+    let hidden_texts = texts(&out[1]);
+    assert!(!hidden_texts.iter().any(|t| t == "crates/c1" || t.starts_with("sym1_")), "{hidden_texts:?}");
+    assert_eq!(out[1]["probe"][0], true, "hidden nodes cannot be picked");
+    // legend: [show-all toggle, c0, c1, c2]; only c1 is dimmed and struck through
+    assert_eq!(out[1]["probe"][1][2], json!(["leg-item dimmed", "0.35"]));
+    assert_eq!(out[1]["probe"][1][1], json!(["leg-item", "1"]));
+    assert_eq!(out[0]["probe"][2], json!(["leg-item", "1"]));
+}

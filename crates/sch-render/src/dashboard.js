@@ -5,6 +5,7 @@ const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 let nodes = [], edges = [], byId = new Map(), adjOut = new Map(), adjIn = new Map();
 let clusters = new Map(), clusterFilter = null;
+const hiddenClusters = new Set();
 let scale = 1, ox = 0, oy = 0;
 let dragging = false, dragNode = null, lx = 0, ly = 0, moved = false;
 let hoveredId = null, selectedId = null, egoOnly = false;
@@ -138,14 +139,43 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
 }
 
+// Graphify html.py:80-93: each legend entry has a checkbox that hides its cluster and dims the entry.
+function setClusterHidden(name, hide) {
+  if (hide) hiddenClusters.add(name); else hiddenClusters.delete(name);
+  renderLegend();
+  draw();
+}
+
 function renderLegend() {
   const leg = document.getElementById('legend');
   leg.innerHTML = '';
+  const all = document.createElement('span');
+  all.className = 'leg-item leg-all';
+  all.textContent = hiddenClusters.size ? 'show all' : 'hide all';
+  all.onclick = () => {
+    const hideAll = hiddenClusters.size === 0;
+    hiddenClusters.clear();
+    if (hideAll) for (const name of clusters.keys()) hiddenClusters.add(name);
+    renderLegend();
+    draw();
+  };
+  leg.appendChild(all);
   for (const [name, color] of clusters.entries()) {
+    const hidden = hiddenClusters.has(name);
     const el = document.createElement('span');
-    el.className = 'leg-item';
-    el.style.opacity = (!clusterFilter || clusterFilter === name) ? '1' : '0.35';
-    el.innerHTML = `<span class="leg-dot" style="background:${color}"></span>${esc(name)}`;
+    el.className = hidden ? 'leg-item dimmed' : 'leg-item';
+    el.style.opacity = hidden ? '0.35' : ((!clusterFilter || clusterFilter === name) ? '1' : '0.35');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'leg-cb';
+    cb.checked = !hidden;
+    cb.title = 'show / hide this cluster';
+    cb.onclick = ev => ev.stopPropagation();
+    cb.onchange = () => setClusterHidden(name, !cb.checked);
+    el.appendChild(cb);
+    const label = document.createElement('span');
+    label.innerHTML = `<span class="leg-dot" style="background:${color}"></span>${esc(name)}`;
+    el.appendChild(label);
     el.onclick = () => {
       clusterFilter = clusterFilter === name ? null : name;
       renderLegend();
@@ -239,6 +269,7 @@ function draw() {
   // 1. Subtle cluster halos
   const cBounds = new Map();
   for (const n of nodes) {
+    if (hiddenClusters.has(n.cluster)) continue;
     if (clusterFilter && n.cluster !== clusterFilter) continue;
     if (egoOnly && focus && !focus.has(n.id)) continue;
     const b = cBounds.get(n.cluster) || { sx: 0, sy: 0, cnt: 0, list: [] };
@@ -275,6 +306,7 @@ function draw() {
     const e = edges[ei];
     const a = byId.get(e.src), b = byId.get(e.dst);
     if (!a || !b) continue;
+    if (hiddenClusters.has(a.cluster) || hiddenClusters.has(b.cluster)) continue;
     if (clusterFilter && a.cluster !== clusterFilter && b.cluster !== clusterFilter) continue;
     const isDirect = activeId != null && (e.src === activeId || e.dst === activeId);
     if (egoOnly && focus && !isDirect) continue;
@@ -304,6 +336,7 @@ function draw() {
   // 3. Nodes
   const visible = [];
   for (const n of nodes) {
+    if (hiddenClusters.has(n.cluster)) continue;
     if (clusterFilter && n.cluster !== clusterFilter) continue;
     if (egoOnly && focus && !focus.has(n.id)) continue;
     const hitQ = !q || n.label.toLowerCase().includes(q) || n.file_path.toLowerCase().includes(q);
@@ -373,7 +406,7 @@ function drawFocusedEdgeLabels(activeId) {
     if (placed.length >= CFG.edgeLabelCap) break;
     if (e.src !== activeId && e.dst !== activeId) continue;
     const other = byId.get(e.src === activeId ? e.dst : e.src);
-    if (!other || !e.kind) continue;
+    if (!other || !e.kind || hiddenClusters.has(other.cluster)) continue;
     if (clusterFilter && a.cluster !== clusterFilter && other.cluster !== clusterFilter) continue;
     const bx = other.x * scale + ox, by = other.y * scale + oy;
     if (Math.hypot(bx - ax, by - ay) < CFG.edgeLabelMinPx) continue;
@@ -397,6 +430,7 @@ function screenToWorld(e) {
 function hitTest(wx, wy) {
   for (let i = nodes.length - 1; i >= 0; i--) {
     const n = nodes[i];
+    if (hiddenClusters.has(n.cluster)) continue;
     if (clusterFilter && n.cluster !== clusterFilter) continue;
     if (Math.hypot(n.x - wx, n.y - wy) <= Math.max(10, n.r + 4)) return n;
   }

@@ -63,7 +63,13 @@ function element(id) {
   const el = {
     id,
     value: '',
-    innerHTML: '',
+    set innerHTML(v) {
+      this._html = v;
+      if (v === '') this.children = [];
+    },
+    get innerHTML() {
+      return this._html || '';
+    },
     textContent: '',
     style: {},
     children: [],
