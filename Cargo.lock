@@ -2021,6 +2021,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sch-docs-eval"
+version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "sch-core",
+ "sch-docs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sch-emacs"
 version = "0.2.3"
 dependencies = [
@@ -2105,6 +2117,7 @@ dependencies = [
  "anyhow",
  "rusqlite",
  "sch-core",
+ "sch-docs",
  "serde",
  "serde_json",
  "tempfile",
