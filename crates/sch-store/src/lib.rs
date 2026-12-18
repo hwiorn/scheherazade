@@ -2,12 +2,14 @@ mod doc_refs;
 #[cfg(test)]
 mod doc_test_support;
 mod docs;
+mod http_calls;
 mod routes;
 pub use doc_refs::{DocRefStats, EXTRACTED as DOC_REF_EXTRACTED, INFERRED as DOC_REF_INFERRED};
 pub use docs::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, SectionSymbol,
     SectionText,
 };
+pub use http_calls::HttpCallSite;
 pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
 
 use anyhow::{Context, Result};

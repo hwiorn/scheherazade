@@ -69,26 +69,28 @@ fn has_literal_segment(path: &str) -> bool {
 /// the call is longer than the template, the extra leading call segments must all be
 /// parameters (an opaque base URL) and the template is matched against the call's tail.
 pub fn match_call_to_route(call_path: &str, route_path: &str) -> Option<MatchGrade> {
-    let call = url_segments(call_path);
-    let tpl = url_segments(route_path);
+    match_segments(&url_segments(call_path), &url_segments(route_path))
+}
+
+/// [`match_call_to_route`] on segments already split by `url_segments`, so a caller matching
+/// many calls against many routes splits each path once.
+pub fn match_segments(call: &[String], tpl: &[String]) -> Option<MatchGrade> {
     let extra = call.len().checked_sub(tpl.len())?;
     if !call[..extra].iter().all(|c| is_param_segment(c)) {
         return None;
     }
     let tail = &call[extra..];
-    if !tail.iter().zip(&tpl).all(|(c, t)| {
-        if is_param_segment(t) {
-            true
-        } else {
-            c == t
-        }
-    }) {
+    if !tail
+        .iter()
+        .zip(tpl)
+        .all(|(c, t)| is_param_segment(t) || c == t)
+    {
         return None;
     }
     let literal_only = extra == 0
         && tail
             .iter()
-            .zip(&tpl)
+            .zip(tpl)
             .all(|(c, t)| !is_param_segment(c) && !is_param_segment(t));
     Some(if literal_only {
         MatchGrade::Exact

@@ -3,6 +3,8 @@ mod indexer;
 mod mcp;
 #[cfg(test)]
 mod routes_e2e;
+#[cfg(test)]
+mod xlang_e2e;
 mod scan;
 mod text;
 mod tools;
