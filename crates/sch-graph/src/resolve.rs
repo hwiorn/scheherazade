@@ -21,7 +21,9 @@
 //! a source into the `~` / `?` markers): 0.98 same-file; 0.96 pinned by path, import or the
 //! enclosing owner and unique; 0.8 method call on a receiver of unknown type whose name only
 //! one method defines (inferred, never several); 0.6 several candidates left after path
-//! matching (ambiguous, every candidate listed, none preferred).
+//! matching (ambiguous, every candidate listed, none preferred); 0.9 a path whose module did
+//! not match but whose crate holds exactly one such definition (`#[path]` test modules,
+//! re-exports).
 
 use sch_core::calls::{CallTarget, parse_call_target};
 use sch_core::{EdgeProvenance, EdgeRecord, SymbolRecord};
@@ -32,6 +34,8 @@ const SAME_FILE: f64 = 0.98;
 const PINNED: f64 = 0.96;
 const UNKNOWN_RECEIVER_UNIQUE: f64 = 0.8;
 const AMBIGUOUS: f64 = 0.6;
+/// A qualified path whose module did not match, bounded to the crate it names.
+const IN_CRATE_UNIQUE: f64 = 0.9;
 /// More candidates than this means the name says nothing.
 const MAX_CANDIDATES: usize = 6;
 /// Edges emitted for one hint.
@@ -598,6 +602,7 @@ impl ResolutionIndex {
             ),
             None => (self.free_named(leaf), qual),
         };
+        let pool_all = pool.clone();
         let mut scored: Vec<(u8, i64)> = pool
             .into_iter()
             .filter_map(|id| {
@@ -627,7 +632,42 @@ impl ResolutionIndex {
         if module_qual.is_empty() && !local.is_empty() {
             ids = local;
         }
+        if ids.is_empty() && !module_qual.is_empty() {
+            return self.resolve_rust_in_crate(&caller, module_qual[0], pool_all, src_id, emit);
+        }
         emit.candidates(ids, src_id, PINNED, AMBIGUOUS);
+    }
+
+    /// The module tree is not always the file tree (`#[path]` test modules, `pub use`
+    /// re-exports, renamed modules). A qualifier that names the caller's own crate (`crate`,
+    /// `self`, `super`) or a project crate still bounds the search to that crate; a single
+    /// definition there is an inferred edge, several are not guessed between.
+    fn resolve_rust_in_crate(
+        &self,
+        caller: &RustLoc,
+        head: &str,
+        pool: Vec<i64>,
+        src_id: i64,
+        emit: &mut Emitter<'_>,
+    ) {
+        let crate_local = matches!(head, "crate" | "self" | "super");
+        let mut in_crate: Vec<i64> = pool
+            .into_iter()
+            .filter(|id| *id != src_id)
+            .filter(|id| {
+                let cand = RustLoc::of(self.file_of(*id));
+                if crate_local {
+                    cand.crate_root == caller.crate_root
+                } else {
+                    !head.is_empty() && cand.crate_name == head
+                }
+            })
+            .collect();
+        in_crate.sort_unstable();
+        in_crate.dedup();
+        if in_crate.len() == 1 {
+            emit.edge(in_crate[0], IN_CRATE_UNIQUE);
+        }
     }
 
     fn resolve_import(

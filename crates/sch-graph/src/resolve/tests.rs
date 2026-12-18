@@ -128,6 +128,28 @@ fn self_and_super_walk_the_module_tree() {
 }
 
 #[test]
+fn a_path_through_a_renamed_module_binds_the_one_definition_in_its_crate_as_inferred() {
+    let syms = vec![
+        func(1, "k/src/cli_tests.rs", "check", 1, 3),
+        func(2, "k/src/cli.rs", "candidates", 1, 3),
+        func(3, "k/src/main.rs", "usage", 1, 3),
+        func(4, "j/src/cli.rs", "candidates", 1, 3),
+        func(5, "k/src/a.rs", "twin", 1, 3),
+        func(6, "k/src/b.rs", "twin", 1, 3),
+    ];
+    // `#[path]` test module: `super::` is cli.rs, not the file tree's parent.
+    let got = resolve(&syms, hint("k/src/cli_tests.rs", "check", "super::candidates"));
+    assert_eq!(dsts(&got), vec![2]);
+    assert!(!is_pinned(got[0].1), "{got:?}");
+    // Re-exported through another module name: still this crate's only `usage`.
+    assert_eq!(dsts(&resolve(&syms, hint("k/src/cli.rs", "candidates", "crate::ui::usage"))), vec![3]);
+    // Two definitions in the crate: not guessed between.
+    assert!(resolve(&syms, hint("k/src/cli.rs", "candidates", "crate::ui::twin")).is_empty());
+    // Another crate's definition never answers a `crate::` path.
+    assert!(resolve(&syms, hint("j/src/cli.rs", "candidates", "crate::ui::usage")).is_empty());
+}
+
+#[test]
 fn std_and_unknown_paths_never_bind_a_same_named_local_module() {
     let syms = vec![
         func(1, "k/src/lib.rs", "run", 1, 3),
