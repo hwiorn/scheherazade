@@ -12,9 +12,11 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 mod archive;
+mod doctor;
 mod error;
 mod toolchain;
 
+pub use doctor::{DoctorReport, LspState, LspStatus, ToolchainStatus};
 pub use error::MasonError;
 pub use toolchain::Toolchain;
 mod github_asset;
@@ -140,6 +142,24 @@ async fn terminate_installer(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
 }
+
+/// Default language server per language: `(language, mason package, executable)`.
+pub(crate) const DEFAULT_LSPS: [(&str, &str, &str); 14] = [
+    ("rust", "rust-analyzer", "rust-analyzer"),
+    ("python", "pyright", "pyright-langserver"),
+    ("typescript", "typescript-language-server", "typescript-language-server"),
+    ("tsx", "typescript-language-server", "typescript-language-server"),
+    ("javascript", "typescript-language-server", "typescript-language-server"),
+    ("jsx", "typescript-language-server", "typescript-language-server"),
+    ("go", "gopls", "gopls"),
+    ("c", "clangd", "clangd"),
+    ("cpp", "clangd", "clangd"),
+    ("lua", "lua-language-server", "lua-language-server"),
+    ("yaml", "yaml-language-server", "yaml-language-server"),
+    ("yml", "yaml-language-server", "yaml-language-server"),
+    ("json", "json-lsp", "vscode-json-language-server"),
+    ("shell", "bash-language-server", "bash-language-server"),
+];
 
 pub struct MasonManager {
     pub root: PathBuf,
@@ -269,20 +289,10 @@ impl MasonManager {
     }
 
     pub fn default_lsp_for_lang(lang: &str) -> Option<(&'static str, &'static str)> {
-        match lang {
-            "rust" => Some(("rust-analyzer", "rust-analyzer")),
-            "python" => Some(("pyright", "pyright-langserver")),
-            "typescript" | "tsx" | "javascript" | "jsx" => {
-                Some(("typescript-language-server", "typescript-language-server"))
-            }
-            "go" => Some(("gopls", "gopls")),
-            "c" | "cpp" => Some(("clangd", "clangd")),
-            "lua" => Some(("lua-language-server", "lua-language-server")),
-            "yaml" | "yml" => Some(("yaml-language-server", "yaml-language-server")),
-            "json" => Some(("json-lsp", "vscode-json-language-server")),
-            "shell" => Some(("bash-language-server", "bash-language-server")),
-            _ => None,
-        }
+        DEFAULT_LSPS
+            .iter()
+            .find(|(l, _, _)| *l == lang)
+            .map(|(_, package, exe)| (*package, *exe))
     }
 
     /// Only list packages that have a valid `mason-receipt.json` (never half-staged dirs).
@@ -313,8 +323,7 @@ impl MasonManager {
         if mason_bin.exists() {
             return Some(mason_bin);
         }
-        let path_var = std::env::var_os("PATH")?;
-        find_in_dirs(exe, std::env::split_paths(&path_var))
+        find_in_dirs(exe, self.search_dirs())
     }
 
     pub async fn sync_registry(&self) -> Result<Vec<MasonRegistryEntry>> {

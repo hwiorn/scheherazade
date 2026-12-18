@@ -187,6 +187,8 @@ enum MasonAction {
     Upgrade {
         package: String,
     },
+    /// Show installer toolchains (npm, python3, go, cargo) and which default language servers are installable now
+    Doctor,
 }
 
 #[tokio::main]
@@ -428,6 +430,10 @@ async fn main() -> Result<()> {
                 MasonAction::Upgrade { package } => {
                     let info = mgr.upgrade_package(&package).await?;
                     json!({ "upgraded": info })
+                }
+                MasonAction::Doctor => {
+                    println!("{}", mgr.doctor().await.render_table());
+                    return Ok(());
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);

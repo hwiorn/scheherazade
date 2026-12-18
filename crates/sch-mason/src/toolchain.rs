@@ -39,6 +39,14 @@ impl Toolchain {
         }
     }
 
+    /// Arguments that make the tool print its version (`go version`, `<tool> --version`).
+    pub fn version_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Go => &["version"],
+            _ => &["--version"],
+        }
+    }
+
     pub fn executable(self) -> &'static str {
         match self {
             Self::Npm => "npm",
