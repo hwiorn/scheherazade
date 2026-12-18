@@ -1,6 +1,7 @@
 //! `find_referencing_symbols` and `analyze_impact`: the LSP's references and the impact walk,
 //! each joined with what the graph and a textual scan know about the same symbol.
 
+use super::routes::handler_routes;
 use super::answers::{self, Evidence, covered_test_rows, parse_direction, parse_edge_kinds, related_rows, test_rows, unlinked_rows};
 use super::{McpServer, note_snapshot_stale, with_banners, max_results_arg};
 use crate::indexer::sync_index;
@@ -38,8 +39,11 @@ fn symbol_at(eng: &GraphEngine, rel: &str, line: u32, word: Option<&str>) -> Opt
         .cloned()
 }
 
-fn graph_section(root: &std::path::Path, eng: &GraphEngine, target: &SymbolRecord, ev: &Evidence, limit: usize) -> String {
+fn graph_section(root: &std::path::Path, eng: &GraphEngine, target: &SymbolRecord, ev: &Evidence, routes: &[String], limit: usize) -> String {
     let mut out = format!("graph #{} {} callers (~ inferred, ? ambiguous):\n", target.id, target.name);
+    for route in routes {
+        out.push_str(&format!("route: {route}\n"));
+    }
     if ev.callers.is_empty() {
         out.push_str(&format!("none; {EMPTY_CALLERS_CAVEAT}\n"));
     }
@@ -106,7 +110,8 @@ impl McpServer {
         if let Some(t) = &target {
             let scan = answers::scan_for(&self.config.project_root, &store, &[t])?;
             let ev = answers::evidence(&eng, &scan, t);
-            out.push_str(&graph_section(&self.config.project_root, &eng, t, &ev, limit));
+            let routes = handler_routes(&store, t.id)?;
+            out.push_str(&graph_section(&self.config.project_root, &eng, t, &ev, &routes, limit));
         }
         let banner = text::truncation_banner(
             "references",
@@ -152,6 +157,10 @@ impl McpServer {
         tests.extend(test_rows(&self.config.project_root, &eng, &ev, target.id));
         if !tests.is_empty() {
             obj.insert("tests".into(), json!(tests));
+        }
+        let routes = handler_routes(&store, target.id)?;
+        if !routes.is_empty() {
+            obj.insert("routes".into(), json!(routes));
         }
         let unlinked = unlinked_rows(&ev.unlinked);
         if !unlinked.is_empty() {

@@ -22,6 +22,7 @@ mod answers;
 mod callsites;
 mod explore;
 mod references;
+mod routes;
 mod structural;
 
 pub struct McpServer {
@@ -300,6 +301,11 @@ impl McpServer {
                 let mut freshness = sync_index(&self.config, &mut store)?;
                 let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
                 note_snapshot_stale(&mut freshness, snap_stale);
+                let url_routes = routes::routes_for_query(&store, query)?;
+                if !url_routes.is_empty() {
+                    let out = routes::route_lines(&url_routes);
+                    return Ok(Value::String(with_banners(out, None, &freshness)));
+                }
                 let all = eng.search_symbols_in_snapshot(query, usize::MAX);
                 let total = all.len();
 
@@ -312,6 +318,9 @@ impl McpServer {
                         &s.file_path, s.start_line, &s.kind, &s.name, s.id,
                     ));
                     out.push('\n');
+                    for route in routes::handler_routes(&store, s.id)? {
+                        out.push_str(&format!("  route: {route}\n"));
+                    }
                     if include_body {
                         let body = self.symbol_body(
                             &store,
@@ -1770,5 +1779,75 @@ mod tests {
         let tests = val["tests"].as_array().unwrap_or_else(|| panic!("no tests: {val}"));
         assert_eq!(tests[0], json!("tests/test_beta.py::test_beta (covered)"), "{val}");
         assert!(tests.iter().skip(1).any(|t| t.as_str().unwrap().contains("check_beta")), "{val}");
+    }
+
+    /// An express app (mounted under `/api`), a rails controller with an unresolved route and a
+    /// fastapi route, as in `routes_e2e`.
+    async fn routes_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let (dir, srv) = server_with(ToolProfile::Core).await;
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("config/routes.rb", "Rails.application.routes.draw do\n  get '/health', to: 'ops#ping'\nend\n");
+        write("src/app.js", "import usersRouter from './routes/users';\nconst app = express();\napp.use('/api', usersRouter);\n");
+        write(
+            "src/routes/users.js",
+            "const router = express.Router();\nfunction listUsers(req, res) {}\nrouter.get('/users', listUsers);\n",
+        );
+        write(
+            "api.py",
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix='/v1')\n\n@router.get('/items/{item_id}')\ndef read_item(item_id):\n    pass\n",
+        );
+        (dir, srv)
+    }
+
+    const USERS_ROUTE: &str = "route: GET /api/users (src/routes/users.js:3)";
+
+    #[tokio::test]
+    async fn a_handler_shows_the_routes_that_reach_it_in_every_answer() {
+        let (_dir, srv) = routes_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"listUsers"})).await;
+        assert!(found.contains(USERS_ROUTE), "find_symbol: {found}");
+        let explored = call_text(&srv, "explore", json!({"query":"listUsers"})).await;
+        assert!(explored.contains(USERS_ROUTE), "explore: {explored}");
+        let (id, _) = symbol_ref(&srv, "listUsers").await;
+        let impact = call_text(&srv, "analyze_impact", json!({"symbol_id": id})).await;
+        let impact: Value = serde_json::from_str(&impact).unwrap();
+        assert_eq!(impact["routes"], json!(["GET /api/users (src/routes/users.js:3)"]), "{impact}");
+        let refs = call_text(&srv, "find_referencing_symbols", json!({"file_path":"src/routes/users.js","line":2,"character":10})).await;
+        assert!(refs.contains(USERS_ROUTE), "find_referencing_symbols: {refs}");
+        let plain = call_text(&srv, "explore", json!({"query":"read_item"})).await;
+        assert!(plain.contains("route: GET /v1/items/{item_id} (api.py:4)"), "{plain}");
+    }
+
+    #[tokio::test]
+    async fn a_url_path_or_method_and_path_resolves_to_the_handler_with_file_and_line() {
+        let (_dir, srv) = routes_server().await;
+        for query in ["/api/users", "GET /api/users"] {
+            let out = call_text(&srv, "explore", json!({"query": query})).await;
+            assert!(out.contains(&format!("{USERS_ROUTE} -> src/routes/users.js:2 listUsers #")), "{query}: {out}");
+            assert!(
+                out.contains("function listUsers(req, res) {}") || out.contains("<--removed duplicated-->"),
+                "the handler is explored (body sent once per session): {out}"
+            );
+            let found = call_text(&srv, "find_symbol", json!({"query": query})).await;
+            assert!(found.contains(&format!("{USERS_ROUTE} -> src/routes/users.js:2 listUsers #")), "{query}: {found}");
+        }
+        let concrete = call_text(&srv, "explore", json!({"query":"GET /v1/items/42"})).await;
+        assert!(concrete.contains("-> api.py:5 read_item #"), "a concrete URL matches its template: {concrete}");
+        let wrong_verb = call_text(&srv, "find_symbol", json!({"query":"DELETE /api/users"})).await;
+        assert!(!wrong_verb.contains("listUsers"), "{wrong_verb}");
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_route_prints_its_stored_reason() {
+        let (_dir, srv) = routes_server().await;
+        for tool in ["explore", "find_symbol"] {
+            let out = call_text(&srv, tool, json!({"query":"/health"})).await;
+            assert!(out.contains("route: GET /health (config/routes.rb:2) -> unresolved: "), "{tool}: {out}");
+            assert!(out.contains("OpsController"), "{tool}: the stored reason: {out}");
+        }
     }
 }

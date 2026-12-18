@@ -94,6 +94,8 @@ pub struct ExploreSymbol {
     pub start_line: u32,
     pub end_line: u32,
     pub body: String,
+    /// `METHOD /path (file:line)` of each route bound to this symbol as handler.
+    pub routes: Vec<String>,
     /// `path:call_site_lines name` rows, `~` after the name for inferred and `?` for ambiguous edges.
     /// `None` when the caller asked for outgoing edges only.
     pub callers: Option<Vec<String>>,
@@ -112,6 +114,9 @@ const EMPTY_CALLERS_CAVEAT: &str =
 
 fn relation_lines(sym: &ExploreSymbol) -> String {
     let mut out = String::new();
+    for route in &sym.routes {
+        out.push_str(&format!("route: {route}\n"));
+    }
     match &sym.callers {
         Some(callers) if callers.is_empty() => out.push_str("<- none\n"),
         Some(callers) => out.push_str(&format!("<- {}\n", callers.join(", "))),
@@ -315,6 +320,7 @@ mod tests {
             start_line: line,
             end_line: line + body.lines().count() as u32,
             body: body.into(),
+            routes: vec![],
             callers: Some(vec![format!("src/c.rs:{line} caller_of_{name}")]),
             callees: vec![],
             tests: vec![],
