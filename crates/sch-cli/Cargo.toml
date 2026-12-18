@@ -28,6 +28,7 @@ sch-lsp = { path = "../sch-lsp" }
 sch-mason = { path = "../sch-mason" }
 sch-render = { path = "../sch-render" }
 sch-store = { path = "../sch-store" }
+sch-structural = { path = "../sch-structural" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

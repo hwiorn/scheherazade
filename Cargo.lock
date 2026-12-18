@@ -1965,6 +1965,7 @@ dependencies = [
  "sch-mason",
  "sch-render",
  "sch-store",
+ "sch-structural",
  "serde",
  "serde_json",
  "tempfile",

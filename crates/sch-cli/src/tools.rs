@@ -25,6 +25,8 @@ pub struct ToolSpec {
     pub required: &'static [&'static str],
     pub ops: &'static [(&'static str, &'static [&'static str])],
     pub always_load: bool,
+    /// The op used when the caller omits `op`; `None` makes `op` mandatory for tools that have ops.
+    pub default_op: Option<&'static str>,
 }
 
 impl ToolSpec {
@@ -81,7 +83,11 @@ impl ToolSpec {
         if self.ops.is_empty() {
             return Ok(());
         }
-        let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+        let op = args
+            .get("op")
+            .and_then(Value::as_str)
+            .or(self.default_op)
+            .unwrap_or("");
         let Some((_, op_required)) = self.ops.iter().find(|(candidate, _)| *candidate == op) else {
             let choices: Vec<&str> = self.ops.iter().map(|(o, _)| *o).collect();
             anyhow::bail!(
@@ -125,6 +131,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["query"],
             ops: &[],
             always_load: true,
+            default_op: None,
         },
         ToolSpec {
             name: "find_symbol",
@@ -138,6 +145,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["query"],
             ops: &[],
             always_load: true,
+            default_op: None,
         },
         ToolSpec {
             name: "find_referencing_symbols",
@@ -152,6 +160,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["file_path", "line", "character"],
             ops: &[],
             always_load: true,
+            default_op: None,
         },
         ToolSpec {
             name: "get_symbols_overview",
@@ -161,6 +170,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["file_path"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "analyze_impact",
@@ -175,6 +185,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["symbol_id"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "search_documents",
@@ -187,6 +198,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["query"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "read_ranges",
@@ -199,6 +211,30 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["file_path", "ranges"],
             ops: &[],
             always_load: false,
+            default_op: None,
+        },
+        ToolSpec {
+            name: "find_code",
+            tier: ToolProfile::Core,
+            description: "ast-grep structural search; op dump|test.",
+            properties: json!({
+                "pattern": { "type": "string", "description": "Rust fn signature alone = function_signature_item; add a body or pattern {context, selector}." },
+                "rule": { "type": "string" },
+                "language": { "type": "string" },
+                "path": { "type": "string" },
+                "max_results": { "type": "integer" },
+                "context": { "type": "integer" },
+                "code": { "type": "string" },
+                "format": { "type": "string" }
+            }),
+            required: &[],
+            ops: &[
+                ("search", &["language"]),
+                ("dump", &["language", "code"]),
+                ("test", &["language", "code", "rule"]),
+            ],
+            always_load: false,
+            default_op: Some("search"),
         },
         ToolSpec {
             name: "edit_symbol",
@@ -222,6 +258,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
                 ("rename", &["file_path", "line", "character", "new_name"]),
             ],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "query_graph",
@@ -237,6 +274,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["mode"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "locate_and_expand",
@@ -251,6 +289,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["action"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "slim_log",
@@ -263,6 +302,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["raw_log"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "index_status",
@@ -272,6 +312,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &[],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "mason",
@@ -281,6 +322,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["op"],
             ops: &[("status", &[]), ("ensure", &["package"])],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "emacs",
@@ -300,6 +342,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
                 ("ediff_review", &["file_path", "proposed_content"]),
             ],
             always_load: false,
+            default_op: None,
         },
         ToolSpec {
             name: "render_view",
@@ -313,6 +356,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["format"],
             ops: &[],
             always_load: false,
+            default_op: None,
         },
     ];
     if enable_basic_tools {
@@ -324,6 +368,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["file_path"],
             ops: &[],
             always_load: false,
+            default_op: None,
         });
     }
     tools

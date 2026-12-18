@@ -22,6 +22,7 @@ mod answers;
 mod callsites;
 mod explore;
 mod references;
+mod structural;
 
 pub struct McpServer {
     config: Config,
@@ -166,6 +167,18 @@ impl McpServer {
         }
     }
 
+    /// `args` with the tool's default `op` filled in when the caller omitted it.
+    fn with_default_op(&self, name: &str, mut args: Value) -> Value {
+        let default_op = catalog(self.config.enable_basic_tools)
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.default_op);
+        if let (Some(op), Some(map)) = (default_op, args.as_object_mut()) {
+            map.entry("op").or_insert_with(|| Value::String(op.to_string()));
+        }
+        args
+    }
+
     /// Refuse a tool the active profile hides, naming the profile that exposes it.
     fn check_profile(&self, name: &str) -> Result<()> {
         let tools = catalog(self.config.enable_basic_tools);
@@ -230,9 +243,11 @@ impl McpServer {
     pub async fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
         self.check_profile(name)?;
         self.validate_args(name, &args)?;
+        let args = self.with_default_op(name, args);
         let route = route_of(name, &args);
         match route.as_str() {
             "explore" => self.explore(&args, name).await,
+            "find_code.search" | "find_code.dump" | "find_code.test" => self.find_code(&args).await,
             "get_symbols_overview" => {
                 let file_path = args["file_path"].as_str().unwrap_or("");
                 let mut store = self.store.lock().await;
@@ -1282,15 +1297,16 @@ mod tests {
 
     /// Ceiling for the default (core) `tools/list`, in serialized characters.
     const DEFAULT_SCHEMA_BUDGET_CHARS: usize = 2500;
-    /// Ceiling for the `full` profile.
-    const FULL_SCHEMA_BUDGET_CHARS: usize = 4200;
+    /// Ceiling for the `full` profile. Raised from 4,200 to 4,700 when `find_code` joined the
+    /// core tools (measured: full 4,182 -> 4,694 chars, core 1,986 -> 2,498).
+    const FULL_SCHEMA_BUDGET_CHARS: usize = 4700;
 
     fn schema_chars(srv: &McpServer) -> usize {
         serde_json::to_string(&srv.tool_schemas()).unwrap().len()
     }
 
     #[tokio::test]
-    async fn default_tool_list_is_the_seven_core_tools_within_budget() {
+    async fn default_tool_list_is_the_eight_core_tools_within_budget() {
         let (_dir, srv) = server_with(ToolProfile::Core).await;
         assert_eq!(
             listed_names(&srv),
@@ -1301,7 +1317,8 @@ mod tests {
                 "get_symbols_overview",
                 "analyze_impact",
                 "search_documents",
-                "read_ranges"
+                "read_ranges",
+                "find_code"
             ]
         );
         let size = schema_chars(&srv);
@@ -1587,5 +1604,88 @@ mod tests {
         assert!(again.contains("<--removed duplicated-->") && !again.contains("pub fn beta"), "{again}");
         let via_find = call_text(&srv, "find_symbol", json!({"query":"beta","include_body":true})).await;
         assert!(via_find.contains("<--removed duplicated-->"), "{via_find}");
+    }
+
+    async fn structural_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let (dir, srv) = server_with(ToolProfile::Full).await;
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/inner.rs"), "pub fn gamma() -> i32 { alpha() }\n").unwrap();
+        (dir, srv)
+    }
+
+    #[tokio::test]
+    async fn find_code_searches_a_pattern_without_an_op() {
+        let (_dir, srv) = structural_server().await;
+        let out = call_text(&srv, "find_code", json!({"pattern":"alpha()","language":"rust"})).await;
+        assert!(out.contains("src/lib.rs:2") && out.contains("sub/inner.rs:1"), "{out}");
+        assert!(!out.starts_with("error:"), "{out}");
+        let scoped = call_text(&srv, "find_code", json!({"pattern":"alpha()","language":"rust","path":"sub"})).await;
+        assert!(scoped.contains("sub/inner.rs") && !scoped.contains("src/lib.rs"), "{scoped}");
+    }
+
+    #[tokio::test]
+    async fn find_code_runs_a_rule_with_context_and_a_result_cap() {
+        let (_dir, srv) = structural_server().await;
+        let rule = "kind: function_item\nhas:\n  pattern: alpha()\n  stopBy: end";
+        let out = call_text(&srv, "find_code", json!({"rule":rule,"language":"rust"})).await;
+        assert!(out.contains("pub fn beta") && out.contains("pub fn gamma") && !out.contains("pub fn alpha"), "{out}");
+        let ctx = call_text(&srv, "find_code", json!({"rule":rule,"language":"rust","context":1})).await;
+        assert!(ctx.contains("| pub fn alpha"), "context lines are prefixed with '| ': {ctx}");
+        let capped = call_text(&srv, "find_code", json!({"rule":rule,"language":"rust","max_results":1})).await;
+        assert!(capped.contains("truncated"), "{capped}");
+    }
+
+    #[tokio::test]
+    async fn find_code_dump_and_test_ops_author_rules_without_searching_the_project() {
+        let (_dir, srv) = structural_server().await;
+        let dump = call_text(&srv, "find_code", json!({"op":"dump","language":"rust","code":"fn f() {}"})).await;
+        assert!(dump.contains("function_item") && dump.contains("identifier"), "{dump}");
+        let ast = call_text(&srv, "find_code", json!({"op":"dump","language":"rust","code":"fn f() {}","format":"pattern"})).await;
+        assert!(ast.contains("function_item") || ast.contains("pattern"), "{ast}");
+        let tested = call_text(&srv, "find_code", json!({"op":"test","language":"rust","code":"fn f() { g(); }","rule":"pattern: g()"})).await;
+        assert!(tested.contains("g()"), "{tested}");
+        let none = call_text(&srv, "find_code", json!({"op":"test","language":"rust","code":"fn f() {}","rule":"pattern: g()"})).await;
+        assert!(none.contains("No matches"), "{none}");
+    }
+
+    #[tokio::test]
+    async fn find_code_rejects_paths_outside_the_project_root() {
+        let (dir, srv) = structural_server().await;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("leak.rs"), "pub fn alpha_leak() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        for bad in ["..", "../elsewhere", outside.path().to_str().unwrap(), "link"] {
+            let out = call_text(&srv, "find_code", json!({"pattern":"alpha_leak()","language":"rust","path":bad})).await;
+            assert!(out.starts_with("error:") && out.contains("escapes the project root"), "{bad}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn find_code_validates_ops_and_reports_authoring_errors() {
+        let (_dir, srv) = structural_server().await;
+        let msg = |r: anyhow::Result<()>| r.unwrap_err().to_string();
+        let m = msg(srv.validate_args("find_code", &json!({"op":"dump","language":"rust"})));
+        assert!(m.contains("needs argument 'code'"), "{m}");
+        let m = msg(srv.validate_args("find_code", &json!({"op":"test","language":"rust","code":"x"})));
+        assert!(m.contains("needs argument 'rule'"), "{m}");
+        let neither = call_text(&srv, "find_code", json!({"language":"rust"})).await;
+        assert!(neither.starts_with("error:") && neither.contains("pattern") && neither.contains("rule"), "{neither}");
+        let both = call_text(&srv, "find_code", json!({"language":"rust","pattern":"a","rule":"pattern: a"})).await;
+        assert!(both.starts_with("error:") && both.contains("not both"), "{both}");
+        let bad_lang = call_text(&srv, "find_code", json!({"pattern":"a","language":"cobol"})).await;
+        assert!(bad_lang.starts_with("error:") && bad_lang.contains("unsupported language"), "{bad_lang}");
+        let bad_format = call_text(&srv, "find_code", json!({"op":"dump","language":"rust","code":"x","format":"xml"})).await;
+        assert!(bad_format.starts_with("error:") && bad_format.contains("format"), "{bad_format}");
+    }
+
+    #[tokio::test]
+    async fn find_code_tells_the_model_how_to_match_a_rust_signature() {
+        let (_dir, srv) = structural_server().await;
+        let listed = srv.tool_schemas();
+        let tool = listed.iter().find(|t| t["name"] == "find_code").unwrap();
+        let text = serde_json::to_string(tool).unwrap();
+        for needed in ["function_signature_item", "selector"] {
+            assert!(text.contains(needed), "schema lacks '{needed}': {text}");
+        }
     }
 }
