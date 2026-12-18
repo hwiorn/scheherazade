@@ -9,6 +9,8 @@ mod text;
 mod tools;
 mod treesit;
 mod watcher;
+#[cfg(test)]
+mod xlang_e2e;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

@@ -295,6 +295,7 @@ fn rebuild_graph(store: &mut Store) -> Result<()> {
         index.resolve(&h, &mut resolved);
     }
     sch_graph::routes::apply_routes(store, &syms, &mut resolved)?;
+    sch_graph::xlang::apply_http_links(store, &mut resolved)?;
     let t_resolved = std::time::Instant::now();
     let eng = GraphEngine::from_parts(syms, resolved.clone());
     let comms = eng.detect_communities();
