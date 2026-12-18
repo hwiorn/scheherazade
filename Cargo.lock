@@ -1844,6 +1844,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sch-coverage"
+version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "quick-xml",
+ "rusqlite",
+ "sch-core",
+ "sch-graph",
+ "sch-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sch-docs"
 version = "0.2.3"
 dependencies = [

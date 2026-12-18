@@ -283,7 +283,7 @@ impl Store {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
         if ver >= 3 {
-            return Ok(());
+            return self.migrate_test_cover();
         }
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
         // Intentionally NO project memory tables per design decision Q10.
@@ -396,8 +396,37 @@ impl Store {
                 );
                 PRAGMA user_version = 3;",
             )
+        })?;
+        self.migrate_test_cover()
+    }
+
+    // --- test-impact (sch-coverage): append-only block, idempotent, no user_version bump ---
+    fn migrate_test_cover(&self) -> Result<()> {
+        retry_busy(|| {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS test_cover (
+                    test_id TEXT NOT NULL,
+                    test_file TEXT,
+                    source_file TEXT NOT NULL,
+                    symbol_id INTEGER,
+                    symbol_fq TEXT,
+                    line_start INTEGER NOT NULL,
+                    line_end INTEGER NOT NULL,
+                    granularity TEXT NOT NULL,
+                    collected_rev TEXT,
+                    collected_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_test_cover_test ON test_cover(test_id);
+                CREATE INDEX IF NOT EXISTS idx_test_cover_src ON test_cover(source_file, symbol_fq);",
+            )
         })
     }
+
+    /// Raw connection for sibling crates that own their own tables (sch-coverage).
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+    // --- end test-impact block ---
 
     pub fn now_unix() -> i64 {
         SystemTime::now()
