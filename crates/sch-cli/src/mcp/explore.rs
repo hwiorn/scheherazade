@@ -8,10 +8,11 @@
 //! (Auryn `get_entities` hydrate, server.py:628, over the `#id`s other answers carry).
 
 use super::answers::{
-    self, CallerRow, Evidence, node_row, parse_direction, parse_edge_kinds, related_rows,
-    suggestion_line, test_rows, unlinked_rows,
+    self, CallerRow, Evidence, covered_test_rows, node_row, parse_direction, parse_edge_kinds,
+    related_rows, suggestion_line, test_rows, unlinked_rows,
 };
 use super::callsites;
+use super::routes::{handler_ids, handler_routes, route_lines, routes_for_query};
 use super::{McpServer, note_snapshot_stale};
 use crate::indexer::sync_index;
 use crate::text::{self, ExploreSymbol};
@@ -246,6 +247,12 @@ impl McpServer {
         }
 
         let by_id = id_query(query);
+        let url_routes = if by_id.is_none() {
+            routes_for_query(&store, query)?
+        } else {
+            Vec::new()
+        };
+        let route_text = route_lines(&url_routes);
         let mut missing: Vec<i64> = Vec::new();
         let matches: Vec<SymbolRecord> = match &by_id {
             Some(ids) => {
@@ -258,8 +265,15 @@ impl McpServer {
                 }
                 found
             }
+            None if !url_routes.is_empty() => handler_ids(&url_routes)
+                .into_iter()
+                .filter_map(|id| eng.symbol(id).cloned())
+                .collect(),
             None => candidates(&eng, query),
         };
+        if matches.is_empty() && !url_routes.is_empty() {
+            return Ok(Value::String(with_pending(route_text, &freshness)));
+        }
         if matches.is_empty() {
             let mut out = if missing.is_empty() {
                 format!(
@@ -278,7 +292,10 @@ impl McpServer {
 
         if opts.terse {
             let body = self.terse_answer(&eng, &store, query, &matches)?;
-            return Ok(Value::String(with_pending(body, &freshness)));
+            return Ok(Value::String(with_pending(
+                format!("{route_text}{body}"),
+                &freshness,
+            )));
         }
         if let Some(fields) = &opts.fields {
             let body = self.hydrate_answer(
@@ -290,7 +307,10 @@ impl McpServer {
                 tool,
                 &mut freshness,
             )?;
-            return Ok(Value::String(with_pending(body, &freshness)));
+            return Ok(Value::String(with_pending(
+                format!("{route_text}{body}"),
+                &freshness,
+            )));
         }
 
         let shown: Vec<&SymbolRecord> = matches.iter().take(opts.max_symbols).collect();
@@ -324,16 +344,29 @@ impl McpServer {
                 start_line: s.start_line,
                 end_line: s.end_line,
                 body,
+                routes: if url_routes.is_empty() {
+                    handler_routes(&store, s.id)?
+                } else {
+                    Vec::new()
+                },
                 callers,
                 callees,
-                tests: cut_rows(test_rows(&self.config.project_root, &eng, &ev, s.id)),
+                tests: cut_rows(
+                    covered_test_rows(&store, &self.config.project_root, s)
+                        .into_iter()
+                        .chain(test_rows(&self.config.project_root, &eng, &ev, s.id))
+                        .collect(),
+                ),
                 unlinked,
                 impact_symbols: affected.len(),
                 impact_files: impact_files.len(),
             });
         }
 
-        let preface = text::pending_banner(&freshness).unwrap_or_default();
+        let preface = format!(
+            "{}{route_text}",
+            text::pending_banner(&freshness).unwrap_or_default()
+        );
         let rendered = text::render_explore(query, &symbols, matches.len(), opts.budget, &preface);
         Ok(Value::String(rendered))
     }

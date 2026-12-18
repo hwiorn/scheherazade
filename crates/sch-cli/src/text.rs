@@ -33,25 +33,71 @@ pub fn truncation_banner(
     })
 }
 
-/// `pending:` banner naming files whose edits the index has not absorbed yet, so the answer below
-/// is read as the last indexed snapshot rather than the working tree.
+/// `3.2s`-style age of a pending edit.
+fn age_label(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms}ms"),
+        1_000..60_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        60_000..3_600_000 => format!("{}m", ms / 60_000),
+        _ => format!("{}h", ms / 3_600_000),
+    }
+}
+
+/// `a, b (+N more)`: the first `MAX_STALE_FILES_SHOWN` of `items` out of `total`.
+fn capped_list(items: &[String], total: usize) -> String {
+    let shown = items
+        .iter()
+        .take(MAX_STALE_FILES_SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match total.saturating_sub(items.len().min(MAX_STALE_FILES_SHOWN)) {
+        0 => shown,
+        extra => format!("{shown} (+{extra} more)"),
+    }
+}
+
+/// `pending:` banner on one line: edits the watcher saw and the index lacks (`path (age)`),
+/// files whose extraction failed, deletions the shrink guard refused and the files the last sync
+/// parsed. The answer below reads as the last indexed snapshot rather than the working tree.
 pub fn pending_banner(freshness: &FreshnessEnvelope) -> Option<String> {
     if !freshness.stale {
         return None;
     }
-    let shown: Vec<&str> = freshness
+    let mut unindexed: Vec<String> = freshness
+        .pending_edits
+        .iter()
+        .map(|e| format!("{} ({})", e.path, age_label(e.age_ms)))
+        .collect();
+    let mut total = freshness.pending_count.max(unindexed.len());
+    for file in freshness
         .stale_files
         .iter()
-        .take(MAX_STALE_FILES_SHOWN)
-        .map(String::as_str)
-        .collect();
-    let extra = freshness.stale_files.len().saturating_sub(shown.len());
-    let mut note = format!("pending: {}", shown.join(", "));
-    if extra > 0 {
-        note.push_str(&format!(" (+{extra} more)"));
+        .filter(|f| !f.starts_with("extract_failed:"))
+    {
+        if !freshness.pending_edits.iter().any(|e| &e.path == file) {
+            unindexed.push(file.clone());
+            total += 1;
+        }
     }
-    note.push_str("; results describe the indexed snapshot, not these edits\n");
-    Some(note)
+    let mut parts = vec![format!("pending: {}", capped_list(&unindexed, total))];
+    if !freshness.extract_failed.is_empty() {
+        let count = freshness
+            .extract_failed_count
+            .max(freshness.extract_failed.len());
+        parts.push(format!(
+            "extract_failed: {}",
+            capped_list(&freshness.extract_failed, count)
+        ));
+    }
+    if let Some(why) = &freshness.deletions_refused {
+        parts.push(format!("deletions refused: {why}"));
+    }
+    if freshness.synced_files > 0 {
+        parts.push(format!("synced {} files", freshness.synced_files));
+    }
+    parts.push("results describe the indexed snapshot, not these edits".to_string());
+    Some(format!("{}\n", parts.join("; ")))
 }
 
 pub fn reference_lines(locations: &Value, project_root: &Path) -> Vec<String> {
@@ -100,6 +146,8 @@ pub struct ExploreSymbol {
     pub start_line: u32,
     pub end_line: u32,
     pub body: String,
+    /// `METHOD /path (file:line)` of each route bound to this symbol as handler.
+    pub routes: Vec<String>,
     /// `path:call_site_lines name` rows, `~` after the name for inferred and `?` for ambiguous edges.
     /// `None` when the caller asked for outgoing edges only.
     pub callers: Option<Vec<String>>,
@@ -118,6 +166,9 @@ const EMPTY_CALLERS_CAVEAT: &str =
 
 fn relation_lines(sym: &ExploreSymbol) -> String {
     let mut out = String::new();
+    for route in &sym.routes {
+        out.push_str(&format!("route: {route}\n"));
+    }
     match &sym.callers {
         Some(callers) if callers.is_empty() => out.push_str("<- none\n"),
         Some(callers) => out.push_str(&format!("<- {}\n", callers.join(", "))),
@@ -346,6 +397,7 @@ mod tests {
             start_line: line,
             end_line: line + body.lines().count() as u32,
             body: body.into(),
+            routes: vec![],
             callers: Some(vec![format!("src/c.rs:{line} caller_of_{name}")]),
             callees: vec![],
             tests: vec![],
@@ -402,6 +454,72 @@ mod tests {
             "{note}"
         );
         assert!(!note.contains("f10.rs"));
+    }
+
+    fn pending(path: &str, age_ms: u64) -> sch_core::PendingEdit {
+        sch_core::PendingEdit {
+            path: path.into(),
+            age_ms,
+            indexing: false,
+        }
+    }
+
+    #[test]
+    fn pending_banner_lists_unindexed_edits_with_their_age() {
+        let fresh = FreshnessEnvelope {
+            stale: true,
+            pending_edits: vec![
+                pending("src/a.rs", 250),
+                pending("src/b.rs", 1500),
+                pending("src/c.rs", 125_000),
+                pending("d.rs", 7_300_000),
+            ],
+            pending_count: 24,
+            ..Default::default()
+        };
+        let note = pending_banner(&fresh).unwrap();
+        assert!(
+            note.starts_with(
+                "pending: src/a.rs (250ms), src/b.rs (1.5s), src/c.rs (2m), d.rs (2h) (+20 more); "
+            ),
+            "{note}"
+        );
+        assert_eq!(
+            note.lines().count(),
+            1,
+            "one line so body parsers can skip it: {note}"
+        );
+    }
+
+    #[test]
+    fn pending_banner_names_failed_extractions_refused_deletions_and_synced_files() {
+        let fresh = FreshnessEnvelope {
+            stale: true,
+            stale_files: vec![
+                "extract_failed:bad.rs".into(),
+                "<indexing_in_progress>".into(),
+            ],
+            extract_failed: vec!["bad.rs".into(), "worse.rs".into()],
+            extract_failed_count: 12,
+            deletions_refused: Some("would remove 90% of files".into()),
+            synced_files: 40,
+            ..Default::default()
+        };
+        let note = pending_banner(&fresh).unwrap();
+        assert!(
+            note.starts_with("pending: <indexing_in_progress>; "),
+            "extract_failed rows live in their own part: {note}"
+        );
+        assert!(
+            note.contains("extract_failed: bad.rs, worse.rs (+10 more)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("deletions refused: would remove 90% of files"),
+            "{note}"
+        );
+        assert!(note.contains("synced 40 files"), "{note}");
+        assert!(!note.contains("extract_failed:bad.rs"), "{note}");
     }
 
     #[test]

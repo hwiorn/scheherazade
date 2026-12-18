@@ -22,6 +22,8 @@ mod answers;
 mod callsites;
 mod explore;
 mod references;
+mod routes;
+mod structural;
 
 pub struct McpServer {
     config: Config,
@@ -169,6 +171,19 @@ impl McpServer {
         }
     }
 
+    /// `args` with the tool's default `op` filled in when the caller omitted it.
+    fn with_default_op(&self, name: &str, mut args: Value) -> Value {
+        let default_op = catalog(self.config.enable_basic_tools)
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.default_op);
+        if let (Some(op), Some(map)) = (default_op, args.as_object_mut()) {
+            map.entry("op")
+                .or_insert_with(|| Value::String(op.to_string()));
+        }
+        args
+    }
+
     /// Refuse a tool the active profile hides, naming the profile that exposes it.
     fn check_profile(&self, name: &str) -> Result<()> {
         let tools = catalog(self.config.enable_basic_tools);
@@ -233,9 +248,11 @@ impl McpServer {
     pub async fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
         self.check_profile(name)?;
         self.validate_args(name, &args)?;
+        let args = self.with_default_op(name, args);
         let route = route_of(name, &args);
         match route.as_str() {
             "explore" => self.explore(&args, name).await,
+            "find_code.search" | "find_code.dump" | "find_code.test" => self.find_code(&args).await,
             "get_symbols_overview" => {
                 let file_path = args["file_path"].as_str().unwrap_or("");
                 let mut store = self.store.lock().await;
@@ -284,6 +301,11 @@ impl McpServer {
                 let mut freshness = sync_index(&self.config, &mut store)?;
                 let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
                 note_snapshot_stale(&mut freshness, snap_stale);
+                let url_routes = routes::routes_for_query(&store, query)?;
+                if !url_routes.is_empty() {
+                    let out = routes::route_lines(&url_routes);
+                    return Ok(Value::String(with_banners(out, None, &freshness)));
+                }
                 let all = eng.search_symbols_in_snapshot(query, usize::MAX);
                 let total = all.len();
 
@@ -300,6 +322,9 @@ impl McpServer {
                         s.id,
                     ));
                     out.push('\n');
+                    for route in routes::handler_routes(&store, s.id)? {
+                        out.push_str(&format!("  route: {route}\n"));
+                    }
                     if include_body {
                         let body = self.symbol_body(
                             &store,
@@ -802,7 +827,9 @@ impl McpServer {
                     .unwrap_or_default();
                 let mut out = json!({ "freshness": freshness, "stats": stats, "savings": savings });
                 if !skipped.is_empty() {
-                    out["skipped_oversize"] = json!(skipped);
+                    out["skipped_oversize_count"] = json!(skipped.len());
+                    out["skipped_oversize"] =
+                        json!(&skipped[..skipped.len().min(MAX_STALE_FILES_IN_RESPONSE)]);
                 }
                 Ok(out)
             }
@@ -840,6 +867,20 @@ fn shape_response(mut val: Value) -> Value {
             if total > MAX_STALE_FILES_IN_RESPONSE {
                 files.truncate(MAX_STALE_FILES_IN_RESPONSE);
                 fresh.insert("stale_count".to_string(), json!(total));
+            }
+        }
+        for (list, total_key) in [
+            ("pending_edits", "pending_count"),
+            ("extract_failed", "extract_failed_count"),
+        ] {
+            let Some(items) = fresh.get_mut(list).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let total = items.len();
+            if total > MAX_STALE_FILES_IN_RESPONSE {
+                items.truncate(MAX_STALE_FILES_IN_RESPONSE);
+                let reported = fresh.get(total_key).and_then(Value::as_u64).unwrap_or(0) as usize;
+                fresh.insert(total_key.to_string(), json!(reported.max(total)));
             }
         }
     }
@@ -1513,15 +1554,16 @@ mod tests {
 
     /// Ceiling for the default (core) `tools/list`, in serialized characters.
     const DEFAULT_SCHEMA_BUDGET_CHARS: usize = 2500;
-    /// Ceiling for the `full` profile.
-    const FULL_SCHEMA_BUDGET_CHARS: usize = 4200;
+    /// Ceiling for the `full` profile. Raised from 4,200 to 4,700 when `find_code` joined the
+    /// core tools (measured: full 4,182 -> 4,694 chars, core 1,986 -> 2,498).
+    const FULL_SCHEMA_BUDGET_CHARS: usize = 4700;
 
     fn schema_chars(srv: &McpServer) -> usize {
         serde_json::to_string(&srv.tool_schemas()).unwrap().len()
     }
 
     #[tokio::test]
-    async fn default_tool_list_is_the_seven_core_tools_within_budget() {
+    async fn default_tool_list_is_the_eight_core_tools_within_budget() {
         let (_dir, srv) = server_with(ToolProfile::Core).await;
         assert_eq!(
             listed_names(&srv),
@@ -1532,7 +1574,8 @@ mod tests {
                 "get_symbols_overview",
                 "analyze_impact",
                 "search_documents",
-                "read_ranges"
+                "read_ranges",
+                "find_code"
             ]
         );
         let size = schema_chars(&srv);
@@ -1600,7 +1643,7 @@ mod tests {
             );
         }
         assert!(
-            text.len() <= 700,
+            text.len() <= 720,
             "instructions are sent once but still cost tokens: {}",
             text.len()
         );
@@ -2109,5 +2152,514 @@ mod tests {
         )
         .await;
         assert!(via_find.contains("<--removed duplicated-->"), "{via_find}");
+    }
+
+    async fn structural_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let (dir, srv) = server_with(ToolProfile::Full).await;
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(
+            dir.path().join("sub/inner.rs"),
+            "pub fn gamma() -> i32 { alpha() }\n",
+        )
+        .unwrap();
+        (dir, srv)
+    }
+
+    #[tokio::test]
+    async fn find_code_searches_a_pattern_without_an_op() {
+        let (_dir, srv) = structural_server().await;
+        let out = call_text(
+            &srv,
+            "find_code",
+            json!({"pattern":"alpha()","language":"rust"}),
+        )
+        .await;
+        assert!(
+            out.contains("src/lib.rs:2") && out.contains("sub/inner.rs:1"),
+            "{out}"
+        );
+        assert!(!out.starts_with("error:"), "{out}");
+        let scoped = call_text(
+            &srv,
+            "find_code",
+            json!({"pattern":"alpha()","language":"rust","path":"sub"}),
+        )
+        .await;
+        assert!(
+            scoped.contains("sub/inner.rs") && !scoped.contains("src/lib.rs"),
+            "{scoped}"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_code_runs_a_rule_with_context_and_a_result_cap() {
+        let (_dir, srv) = structural_server().await;
+        let rule = "kind: function_item\nhas:\n  pattern: alpha()\n  stopBy: end";
+        let out = call_text(&srv, "find_code", json!({"rule":rule,"language":"rust"})).await;
+        assert!(
+            out.contains("pub fn beta")
+                && out.contains("pub fn gamma")
+                && !out.contains("pub fn alpha"),
+            "{out}"
+        );
+        let ctx = call_text(
+            &srv,
+            "find_code",
+            json!({"rule":rule,"language":"rust","context":1}),
+        )
+        .await;
+        assert!(
+            ctx.contains("| pub fn alpha"),
+            "context lines are prefixed with '| ': {ctx}"
+        );
+        let capped = call_text(
+            &srv,
+            "find_code",
+            json!({"rule":rule,"language":"rust","max_results":1}),
+        )
+        .await;
+        assert!(capped.contains("truncated"), "{capped}");
+    }
+
+    #[tokio::test]
+    async fn find_code_dump_and_test_ops_author_rules_without_searching_the_project() {
+        let (_dir, srv) = structural_server().await;
+        let dump = call_text(
+            &srv,
+            "find_code",
+            json!({"op":"dump","language":"rust","code":"fn f() {}"}),
+        )
+        .await;
+        assert!(
+            dump.contains("function_item") && dump.contains("identifier"),
+            "{dump}"
+        );
+        let ast = call_text(
+            &srv,
+            "find_code",
+            json!({"op":"dump","language":"rust","code":"fn f() {}","format":"pattern"}),
+        )
+        .await;
+        assert!(
+            ast.contains("function_item") || ast.contains("pattern"),
+            "{ast}"
+        );
+        let tested = call_text(
+            &srv,
+            "find_code",
+            json!({"op":"test","language":"rust","code":"fn f() { g(); }","rule":"pattern: g()"}),
+        )
+        .await;
+        assert!(tested.contains("g()"), "{tested}");
+        let none = call_text(
+            &srv,
+            "find_code",
+            json!({"op":"test","language":"rust","code":"fn f() {}","rule":"pattern: g()"}),
+        )
+        .await;
+        assert!(none.contains("No matches"), "{none}");
+    }
+
+    #[tokio::test]
+    async fn find_code_rejects_paths_outside_the_project_root() {
+        let (dir, srv) = structural_server().await;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("leak.rs"), "pub fn alpha_leak() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        for bad in [
+            "..",
+            "../elsewhere",
+            outside.path().to_str().unwrap(),
+            "link",
+        ] {
+            let out = call_text(
+                &srv,
+                "find_code",
+                json!({"pattern":"alpha_leak()","language":"rust","path":bad}),
+            )
+            .await;
+            assert!(
+                out.starts_with("error:") && out.contains("escapes the project root"),
+                "{bad}: {out}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn find_code_validates_ops_and_reports_authoring_errors() {
+        let (_dir, srv) = structural_server().await;
+        let msg = |r: anyhow::Result<()>| r.unwrap_err().to_string();
+        let m = msg(srv.validate_args("find_code", &json!({"op":"dump","language":"rust"})));
+        assert!(m.contains("needs argument 'code'"), "{m}");
+        let m = msg(srv.validate_args(
+            "find_code",
+            &json!({"op":"test","language":"rust","code":"x"}),
+        ));
+        assert!(m.contains("needs argument 'rule'"), "{m}");
+        let neither = call_text(&srv, "find_code", json!({"language":"rust"})).await;
+        assert!(
+            neither.starts_with("error:")
+                && neither.contains("pattern")
+                && neither.contains("rule"),
+            "{neither}"
+        );
+        let both = call_text(
+            &srv,
+            "find_code",
+            json!({"language":"rust","pattern":"a","rule":"pattern: a"}),
+        )
+        .await;
+        assert!(
+            both.starts_with("error:") && both.contains("not both"),
+            "{both}"
+        );
+        let bad_lang =
+            call_text(&srv, "find_code", json!({"pattern":"a","language":"cobol"})).await;
+        assert!(
+            bad_lang.starts_with("error:") && bad_lang.contains("unsupported language"),
+            "{bad_lang}"
+        );
+        let bad_format = call_text(
+            &srv,
+            "find_code",
+            json!({"op":"dump","language":"rust","code":"x","format":"xml"}),
+        )
+        .await;
+        assert!(
+            bad_format.starts_with("error:") && bad_format.contains("format"),
+            "{bad_format}"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_code_tells_the_model_how_to_match_a_rust_signature() {
+        let (_dir, srv) = structural_server().await;
+        let listed = srv.tool_schemas();
+        let tool = listed.iter().find(|t| t["name"] == "find_code").unwrap();
+        let text = serde_json::to_string(tool).unwrap();
+        for needed in ["function_signature_item", "selector"] {
+            assert!(text.contains(needed), "schema lacks '{needed}': {text}");
+        }
+    }
+
+    /// A git project whose `beta` is called by a test below `#[cfg(test)]`, with one stored
+    /// coverage run (`test_id` ran line 2, the body of `beta`) collected at `rev` (HEAD when `None`).
+    async fn coverage_server(rev: Option<&str>) -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\n#[cfg(test)]\nmod t {\n    fn check_beta() { super::beta(); }\n}\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args([
+                    "-c",
+                    "user.email=a@b",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Core;
+        let srv = McpServer::new(cfg).await.unwrap();
+        call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        let mut files = sch_coverage::model::FileCoverage::new();
+        sch_coverage::model::add_lines(&mut files, "src/lib.rs", [2]);
+        let run = sch_coverage::model::TestCoverage {
+            test_id: "tests/test_beta.py::test_beta".into(),
+            test_file: Some("tests/test_beta.py".into()),
+            granularity: sch_coverage::model::Granularity::Test,
+            files,
+        };
+        let meta = sch_coverage::store::IngestMeta {
+            rev: Some(rev.map_or(head, str::to_string)),
+            at: 1,
+        };
+        sch_coverage::store::ingest(&*srv.store.lock().await, &[run], dir.path(), &meta).unwrap();
+        (dir, srv)
+    }
+
+    fn tests_line(out: &str) -> &str {
+        out.lines()
+            .find(|l| l.starts_with("tests: "))
+            .unwrap_or_else(|| panic!("no tests line: {out}"))
+    }
+
+    #[tokio::test]
+    async fn explore_lists_covered_tests_before_call_edge_tests() {
+        let (_dir, srv) = coverage_server(None).await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        let line = tests_line(&out);
+        let covered = line
+            .find("tests/test_beta.py::test_beta (covered)")
+            .unwrap_or_else(|| panic!("{out}"));
+        let linked = line
+            .find("check_beta")
+            .unwrap_or_else(|| panic!("call-edge test missing: {out}"));
+        assert!(covered < linked, "coverage rows come first: {line}");
+        assert!(
+            !line.contains("stale"),
+            "coverage collected at HEAD is fresh: {line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_marks_coverage_collected_at_another_rev_as_stale() {
+        let (_dir, srv) = coverage_server(Some("0000000000000000000000000000000000000000")).await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(
+            tests_line(&out)
+                .contains("tests/test_beta.py::test_beta (covered, stale: collected before HEAD)"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_without_coverage_data_keeps_the_call_edge_tests_only() {
+        let (_dir, srv) = callers_server().await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(!out.contains("(covered"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn analyze_impact_puts_covered_tests_first_too() {
+        let (_dir, srv) = coverage_server(None).await;
+        let (id, _) = symbol_ref(&srv, "beta").await;
+        let val = srv
+            .dispatch_tool("analyze_impact", json!({"symbol_id": id}))
+            .await
+            .unwrap();
+        let tests = val["tests"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no tests: {val}"));
+        assert_eq!(
+            tests[0],
+            json!("tests/test_beta.py::test_beta (covered)"),
+            "{val}"
+        );
+        assert!(
+            tests
+                .iter()
+                .skip(1)
+                .any(|t| t.as_str().unwrap().contains("check_beta")),
+            "{val}"
+        );
+    }
+
+    /// An express app (mounted under `/api`), a rails controller with an unresolved route and a
+    /// fastapi route, as in `routes_e2e`.
+    async fn routes_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let (dir, srv) = server_with(ToolProfile::Core).await;
+        let write = |rel: &str, body: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  get '/health', to: 'ops#ping'\nend\n",
+        );
+        write(
+            "src/app.js",
+            "import usersRouter from './routes/users';\nconst app = express();\napp.use('/api', usersRouter);\n",
+        );
+        write(
+            "src/routes/users.js",
+            "const router = express.Router();\nfunction listUsers(req, res) {}\nrouter.get('/users', listUsers);\n",
+        );
+        write(
+            "api.py",
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix='/v1')\n\n@router.get('/items/{item_id}')\ndef read_item(item_id):\n    pass\n",
+        );
+        (dir, srv)
+    }
+
+    const USERS_ROUTE: &str = "route: GET /api/users (src/routes/users.js:3)";
+
+    #[tokio::test]
+    async fn a_handler_shows_the_routes_that_reach_it_in_every_answer() {
+        let (_dir, srv) = routes_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"listUsers"})).await;
+        assert!(found.contains(USERS_ROUTE), "find_symbol: {found}");
+        let explored = call_text(&srv, "explore", json!({"query":"listUsers"})).await;
+        assert!(explored.contains(USERS_ROUTE), "explore: {explored}");
+        let (id, _) = symbol_ref(&srv, "listUsers").await;
+        let impact = call_text(&srv, "analyze_impact", json!({"symbol_id": id})).await;
+        let impact: Value = serde_json::from_str(&impact).unwrap();
+        assert_eq!(
+            impact["routes"],
+            json!(["GET /api/users (src/routes/users.js:3)"]),
+            "{impact}"
+        );
+        let refs = call_text(
+            &srv,
+            "find_referencing_symbols",
+            json!({"file_path":"src/routes/users.js","line":2,"character":10}),
+        )
+        .await;
+        assert!(
+            refs.contains(USERS_ROUTE),
+            "find_referencing_symbols: {refs}"
+        );
+        let plain = call_text(&srv, "explore", json!({"query":"read_item"})).await;
+        assert!(
+            plain.contains("route: GET /v1/items/{item_id} (api.py:4)"),
+            "{plain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_url_path_or_method_and_path_resolves_to_the_handler_with_file_and_line() {
+        let (_dir, srv) = routes_server().await;
+        for query in ["/api/users", "GET /api/users"] {
+            let out = call_text(&srv, "explore", json!({"query": query})).await;
+            assert!(
+                out.contains(&format!(
+                    "{USERS_ROUTE} -> src/routes/users.js:2 listUsers #"
+                )),
+                "{query}: {out}"
+            );
+            assert!(
+                out.contains("function listUsers(req, res) {}")
+                    || out.contains("<--removed duplicated-->"),
+                "the handler is explored (body sent once per session): {out}"
+            );
+            let found = call_text(&srv, "find_symbol", json!({"query": query})).await;
+            assert!(
+                found.contains(&format!(
+                    "{USERS_ROUTE} -> src/routes/users.js:2 listUsers #"
+                )),
+                "{query}: {found}"
+            );
+        }
+        let concrete = call_text(&srv, "explore", json!({"query":"GET /v1/items/42"})).await;
+        assert!(
+            concrete.contains("-> api.py:5 read_item #"),
+            "a concrete URL matches its template: {concrete}"
+        );
+        let wrong_verb = call_text(&srv, "find_symbol", json!({"query":"DELETE /api/users"})).await;
+        assert!(!wrong_verb.contains("listUsers"), "{wrong_verb}");
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_route_prints_its_stored_reason() {
+        let (_dir, srv) = routes_server().await;
+        for tool in ["explore", "find_symbol"] {
+            let out = call_text(&srv, tool, json!({"query":"/health"})).await;
+            assert!(
+                out.contains("route: GET /health (config/routes.rb:2) -> unresolved: "),
+                "{tool}: {out}"
+            );
+            assert!(
+                out.contains("OpsController"),
+                "{tool}: the stored reason: {out}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn index_status_on_a_cold_3000_file_index_is_bounded_to_two_kilobytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for i in 0..3000 {
+            let padding = if i % 3 == 0 {
+                "// padding padding padding padding\n".repeat(20)
+            } else {
+                String::new()
+            };
+            std::fs::write(
+                dir.path().join(format!("src/file_{i:04}.rs")),
+                format!("{padding}pub fn f{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Full;
+        cfg.max_code_file_bytes = 400;
+        let srv = McpServer::new(cfg).await.unwrap();
+        let text = call_text(&srv, "index_status", json!({})).await;
+        assert!(
+            text.len() <= 2048,
+            "cold index_status is {} bytes: {text}",
+            text.len()
+        );
+        let status: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            status["skipped_oversize"].as_array().unwrap().len(),
+            10,
+            "{text}"
+        );
+        assert_eq!(status["skipped_oversize_count"], json!(1000), "{text}");
+        assert_eq!(
+            status["stats"]["files"],
+            json!(2000),
+            "only the files under the size cap are indexed: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn freshness_lists_are_capped_with_their_totals() {
+        let shaped = shape_response(json!({
+            "freshness": {
+                "stale": true,
+                "stale_files": (0..40).map(|i| format!("f{i}.rs")).collect::<Vec<_>>(),
+                "pending_edits": (0..20).map(|i| json!({"path": format!("p{i}.rs"), "age_ms": i, "indexing": false})).collect::<Vec<_>>(),
+                "pending_count": 55,
+                "extract_failed": (0..20).map(|i| format!("x{i}.rs")).collect::<Vec<_>>(),
+                "extract_failed_count": 31
+            }
+        }));
+        let fresh = &shaped["freshness"];
+        assert_eq!(fresh["stale_files"].as_array().unwrap().len(), 10);
+        assert_eq!(fresh["stale_count"], json!(40));
+        assert_eq!(fresh["pending_edits"].as_array().unwrap().len(), 10);
+        assert_eq!(
+            fresh["pending_count"],
+            json!(55),
+            "the total survives the cut"
+        );
+        assert_eq!(fresh["extract_failed"].as_array().unwrap().len(), 10);
+        assert_eq!(fresh["extract_failed_count"], json!(31));
+    }
+
+    #[tokio::test]
+    async fn text_answers_lead_with_the_pending_edits_banner_with_ages() {
+        let (_dir, srv) = fixture_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"alpha"})).await;
+        assert!(!found.starts_with("pending:"), "{found}");
+        let fresh = FreshnessEnvelope {
+            stale: true,
+            pending_edits: vec![sch_core::PendingEdit {
+                path: "src/lib.rs".into(),
+                age_ms: 1500,
+                indexing: false,
+            }],
+            pending_count: 1,
+            ..Default::default()
+        };
+        let banner = text::pending_banner(&fresh).unwrap();
+        assert!(
+            banner.starts_with("pending: src/lib.rs (1.5s); "),
+            "{banner}"
+        );
     }
 }
