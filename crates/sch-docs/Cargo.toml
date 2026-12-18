@@ -11,6 +11,7 @@ cfb.workspace = true
 flate2.workspace = true
 lopdf.workspace = true
 quick-xml.workspace = true
+regex.workspace = true
 sch-core = { path = "../sch-core" }
 serde.workspace = true
 thiserror.workspace = true

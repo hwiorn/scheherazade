@@ -188,12 +188,14 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "search_documents",
             tier: ToolProfile::Core,
-            description: "Search indexed Markdown, Org, PDF, Office and HWP documents.",
+            description: "Search docs; section= reads a section.",
             properties: json!({
                 "query": { "type": "string" },
-                "max_results": { "type": "integer" }
+                "max_results": { "type": "integer" },
+                "section": { "type": "string" },
+                "max_chars": { "type": "integer" }
             }),
-            required: &["query"],
+            required: &[],
             ops: &[],
             always_load: false,
             default_op: None,
@@ -216,7 +218,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             tier: ToolProfile::Core,
             description: "ast-grep structural search; op dump|test.",
             properties: json!({
-                "pattern": { "type": "string", "description": "Rust fn signature alone = function_signature_item; add a body or pattern {context, selector}." },
+                "pattern": { "type": "string", "description": "Fn signature alone = function_signature_item; add body or {context, selector}." },
                 "rule": { "type": "string" },
                 "language": { "type": "string" },
                 "path": { "type": "string" },

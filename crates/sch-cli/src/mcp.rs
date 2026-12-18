@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 
 mod answers;
 mod callsites;
+mod docs;
 mod explore;
 mod references;
 mod routes;
@@ -454,38 +455,17 @@ impl McpServer {
                 }
             }
             "search_documents" => {
-                let query = args["query"].as_str().unwrap_or("");
                 let limit = max_results_arg(&args);
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
-                let probe = limit + DOC_OVERFLOW_PROBE;
-                let (hits, snap_stale) =
-                    store.with_read_snapshot(|s| s.search_doc_lines(query, probe))?;
+                let (answer, snap_stale) =
+                    store.with_read_snapshot(|s| docs::search_documents(s, &args, limit))?;
                 note_snapshot_stale(&mut freshness, snap_stale);
-                let mut out = String::new();
-                for hit in hits.iter().take(limit) {
-                    let section = if hit.section_path.is_empty() {
-                        &hit.page_or_sheet
-                    } else {
-                        &hit.section_path
-                    };
-                    out.push_str(&format!("{}:{}", hit.file_path, hit.line_no));
-                    if !section.is_empty() {
-                        out.push_str(&format!(" ({section})"));
-                    }
-                    out.push_str(&format!(" {}\n", hit.text.trim()));
-                }
-                if hits.is_empty() {
-                    out.push_str("no matches\n");
-                }
-                let banner = text::truncation_banner(
-                    "lines",
-                    limit.min(hits.len()),
-                    hits.len(),
-                    hits.len() >= probe,
-                    &format!("max_results={} returns all", hits.len()),
-                );
-                Ok(Value::String(with_banners(out, banner, &freshness)))
+                Ok(Value::String(with_banners(
+                    answer.body,
+                    answer.truncated,
+                    &freshness,
+                )))
             }
             "read_ranges" => {
                 let file_path = args["file_path"].as_str().ok_or_else(|| {
@@ -1262,7 +1242,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.starts_with("[!] TRUNCATED: showing 20 of 25 lines; max_results=25 returns all"),
+            text.starts_with(
+                "[!] TRUNCATED: showing 20 of 25 sections; max_results=25 returns all"
+            ),
             "{text}"
         );
         let none = call_text(&srv, "search_documents", json!({"query":"zzzz-absent"})).await;

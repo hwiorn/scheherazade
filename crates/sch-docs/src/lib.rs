@@ -8,6 +8,11 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use zip::ZipArchive;
 
+pub mod markdown_scan;
+pub mod mentions;
+pub mod sections;
+pub mod tokens;
+
 /// Extract unified line-coordinate document lines across MD, Org, PDF, DOCX, PPTX, XLSX, HWPX, and HWP (OLE2).
 pub fn extract_document(path: &Path) -> Result<Vec<DocLine>> {
     let ext = path
@@ -42,19 +47,16 @@ pub fn extract_plain(text: &str) -> Result<Vec<DocLine>> {
 }
 
 pub fn extract_markdown(text: &str) -> Result<Vec<DocLine>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let kinds = markdown_scan::classify_markdown(&lines);
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            let level = trimmed.chars().take_while(|&c| c == '#').count();
-            let title = trimmed[level..].trim().to_string();
-            while stack.last().is_some_and(|(l, _)| *l >= level) {
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if let markdown_scan::LineKind::Heading { level, title } = &kinds[i] {
+            while stack.last().is_some_and(|(l, _)| l >= level) {
                 stack.pop();
             }
-            if !title.is_empty() {
-                stack.push((level, title));
-            }
+            stack.push((*level, title.clone()));
         }
         let section = stack
             .iter()

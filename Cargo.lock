@@ -2013,11 +2013,24 @@ dependencies = [
  "flate2",
  "lopdf",
  "quick-xml",
+ "regex",
  "sch-core",
  "serde",
  "tempfile",
  "thiserror",
  "zip",
+]
+
+[[package]]
+name = "sch-docs-eval"
+version = "0.2.3"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "sch-core",
+ "sch-docs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2105,6 +2118,7 @@ dependencies = [
  "anyhow",
  "rusqlite",
  "sch-core",
+ "sch-docs",
  "serde",
  "serde_json",
  "tempfile",
