@@ -1979,6 +1979,7 @@ dependencies = [
  "dirs",
  "flate2",
  "hex",
+ "libc",
  "reqwest",
  "sch-core",
  "serde",

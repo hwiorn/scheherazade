@@ -1,6 +1,10 @@
 pub mod gateway;
+pub mod install;
+#[cfg(test)]
+mod test_support;
 
 use anyhow::{Context, Result, bail};
+use install::{BackgroundInstaller, DEFAULT_MAX_CONCURRENT_INSTALLS, InstallMode};
 use sch_mason::MasonManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -254,17 +258,36 @@ pub fn encode_lsp_frame(body: &Value) -> Vec<u8> {
 /// On-demand lazy LSP pool with per-language single-flight init and idle-timeout graceful shutdown.
 pub struct LspPool {
     workspace_root: PathBuf,
-    mason: MasonManager,
+    mason: Arc<MasonManager>,
+    installer: BackgroundInstaller,
+    install_mode: InstallMode,
     idle_timeout: Duration,
     servers: Arc<Mutex<HashMap<String, Arc<Mutex<ActiveLsp>>>>>,
     init_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl LspPool {
+    /// Install mode comes from `SCHEHERAZADE_LSP_INSTALL` (`background` by default, `blocking` for CLI use).
     pub fn new(workspace_root: PathBuf, mason_root: PathBuf, idle_timeout_secs: u64) -> Self {
+        Self::with_mason(
+            workspace_root,
+            Arc::new(MasonManager::new(mason_root)),
+            idle_timeout_secs,
+            InstallMode::from_env(),
+        )
+    }
+
+    pub fn with_mason(
+        workspace_root: PathBuf,
+        mason: Arc<MasonManager>,
+        idle_timeout_secs: u64,
+        install_mode: InstallMode,
+    ) -> Self {
         Self {
             workspace_root,
-            mason: MasonManager::new(mason_root),
+            installer: BackgroundInstaller::new(Arc::clone(&mason), DEFAULT_MAX_CONCURRENT_INSTALLS),
+            mason,
+            install_mode,
             idle_timeout: Duration::from_secs(idle_timeout_secs),
             servers: Arc::new(Mutex::new(HashMap::new())),
             init_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -336,6 +359,23 @@ impl LspPool {
         }
     }
 
+    /// The server binary for `lang`. A missing one is installed inline in `Blocking` mode; in `Background` mode
+    /// the install is started (or joined) and the caller gets [`install::LspInstalling`] to retry on.
+    async fn resolve_binary(&self, lang: &str) -> Result<PathBuf> {
+        if self.install_mode == InstallMode::Blocking {
+            return self.mason.resolve_or_install_for_lang(lang).await;
+        }
+        let (package, exe) = MasonManager::default_lsp_for_lang(lang)
+            .with_context(|| format!("no default mason LSP mapping for language '{lang}'"))?;
+        if let Some(found) = self.mason.find_existing_binary(exe) {
+            return Ok(found);
+        }
+        match self.installer.request(package).await {
+            Ok(installing) => Err(installing.into()),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn get_or_spawn(&self, lang: &str) -> Result<Arc<Mutex<ActiveLsp>>> {
         let init_lock = {
             let mut locks = self.init_locks.lock().await;
@@ -354,7 +394,7 @@ impl LspPool {
             }
             self.evict_lang(lang).await;
         }
-        let binary = self.mason.resolve_or_install_for_lang(lang).await?;
+        let binary = self.resolve_binary(lang).await?;
         let srv = ActiveLsp::spawn(binary, &self.workspace_root).await?;
         let handle = Arc::new(Mutex::new(srv));
         self.servers
@@ -425,6 +465,7 @@ impl LspPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sch_mason::MasonManager;
 
     #[test]
     fn lsp_frame_and_uri_encoding_work() {
@@ -436,5 +477,86 @@ mod tests {
 
         let uri = path_to_file_uri(Path::new("/tmp/my project/a#b.rs"));
         assert_eq!(uri, "file:///tmp/my%20project/a%23b.rs");
+    }
+
+    fn pool_with_fake_lua_server(
+        work: &Path,
+        tools: &Path,
+        counter: &Path,
+        delay: &str,
+        mode: install::InstallMode,
+    ) -> (LspPool, Arc<MasonManager>) {
+        test_support::fake_npm(tools, counter, delay, "lua-language-server", true);
+        let mason = test_support::mason_with(&work.join("mason"), tools, "lua-language-server");
+        let pool = LspPool::with_mason(work.to_path_buf(), Arc::clone(&mason), 300, mode);
+        (pool, mason)
+    }
+
+    #[allow(clippy::await_holding_lock)] // the spawn guard must span the fake installer run
+    #[tokio::test]
+    async fn first_use_of_a_missing_server_answers_installing_then_spawns_once_installed() {
+        let _spawn = test_support::spawn_guard();
+        let work = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let counter = work.path().join("runs");
+        let (pool, mason) =
+            pool_with_fake_lua_server(work.path(), tools.path(), &counter, "1", install::InstallMode::Background);
+        let file = work.path().join("a.lua");
+
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::join!(
+            pool.references("lua", &file, 0, 0),
+            pool.references("lua", &file, 0, 0)
+        );
+        assert!(started.elapsed() < Duration::from_millis(800), "first use blocked for {:?}", started.elapsed());
+        for outcome in [first, second] {
+            let err = outcome.unwrap_err();
+            let installing = err.downcast_ref::<install::LspInstalling>().expect("typed installing error");
+            assert_eq!(installing.package, "lua-language-server");
+            assert!(err.to_string().starts_with("installing lua-language-server; retry in ~"), "{err}");
+        }
+
+        for _ in 0..100 {
+            if mason.find_existing_binary("lua-language-server").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(mason.find_existing_binary("lua-language-server").is_some(), "background install never finished");
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 1, "one install for two first calls");
+
+        // The fake server exits immediately, so the call now fails inside the LSP handshake, which proves the
+        // pool moved past installation and tried to spawn the installed binary.
+        let err = pool.references("lua", &file, 0, 0).await.unwrap_err();
+        assert!(err.downcast_ref::<install::LspInstalling>().is_none(), "{err:#}");
+        assert!(err.downcast_ref::<install::LspInstallFailed>().is_none(), "{err:#}");
+    }
+
+    #[allow(clippy::await_holding_lock)] // the spawn guard must span the fake installer run
+    #[tokio::test]
+    async fn blocking_mode_installs_inline_before_spawning() {
+        let _spawn = test_support::spawn_guard();
+        let work = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let counter = work.path().join("runs");
+        let (pool, mason) =
+            pool_with_fake_lua_server(work.path(), tools.path(), &counter, "0", install::InstallMode::Blocking);
+        let err = pool
+            .references("lua", &work.path().join("a.lua"), 0, 0)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<install::LspInstalling>().is_none(), "{err:#}");
+        assert!(mason.find_existing_binary("lua-language-server").is_some(), "blocking mode must finish the install");
+    }
+
+    #[tokio::test]
+    async fn languages_without_a_default_server_keep_their_plain_error() {
+        let work = tempfile::tempdir().unwrap();
+        let pool = LspPool::new(work.path().to_path_buf(), work.path().join("mason"), 300);
+        let err = pool
+            .references("cobol", &work.path().join("a.cob"), 0, 0)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no default mason LSP mapping"), "{err:#}");
     }
 }
