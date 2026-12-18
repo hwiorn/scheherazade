@@ -201,6 +201,8 @@ pub struct SavingsSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    pub tool_profile: ToolProfile,
+    pub max_code_file_bytes: u64,
     pub project_root: PathBuf,
     pub db_path: PathBuf,
     pub mason_root: PathBuf,
@@ -222,6 +224,9 @@ impl Config {
             lsp_idle_timeout_secs: 900,    // 15 minutes default
             max_response_bytes: 32 * 1024, // 32 KiB adaptive fallback threshold
             enable_basic_tools: false,
+            tool_profile: ToolProfile::from_env(),
+            max_code_file_bytes: env_u64("SCHEHERAZADE_MAX_CODE_FILE_BYTES")
+                .unwrap_or(DEFAULT_MAX_CODE_FILE_BYTES),
             deprioritize_patterns: vec![
                 "tests/".to_string(),
                 "test_".to_string(),
@@ -243,6 +248,31 @@ impl Config {
             }
         }
         1.0
+    }
+}
+
+/// Largest code file the indexer reads; bigger files are skipped and reported by `index_status`.
+pub const DEFAULT_MAX_CODE_FILE_BYTES: u64 = 1024 * 1024;
+
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok()?.trim().parse().ok()
+}
+
+/// Which MCP tools `tools/list` exposes. `Core` hides editor and package-manager tools that
+/// an editor-agnostic host never calls, saving their schema tokens on every turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolProfile {
+    Full,
+    Core,
+}
+
+impl ToolProfile {
+    /// `SCHEHERAZADE_TOOL_PROFILE=core` selects `Core`; anything else keeps every tool.
+    pub fn from_env() -> Self {
+        match std::env::var("SCHEHERAZADE_TOOL_PROFILE") {
+            Ok(v) if v.trim().eq_ignore_ascii_case("core") => Self::Core,
+            _ => Self::Full,
+        }
     }
 }
 

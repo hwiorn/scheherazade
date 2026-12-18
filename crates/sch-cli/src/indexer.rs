@@ -11,7 +11,6 @@ use sch_store::{CodeFileBatchItem, DocFileBatchItem, Store};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const MAX_CODE_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB per code file
 const MAX_DOC_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per document file
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024; // 64 KiB per config file
 const MAX_BINARY_DOC_LINES: usize = 400;
@@ -195,6 +194,7 @@ fn sync_index_with_mode(
     }
 
     let mut live_paths = HashSet::new();
+    let mut skipped_oversize: Vec<String> = Vec::new();
     let mut walk_had_errors = false;
     let was_in_progress = store.get_meta("sync_in_progress")?.as_deref() == Some("1");
     let pending_retry: HashSet<String> = match store.get_meta("pending_retry_paths")? {
@@ -273,11 +273,14 @@ fn sync_index_with_mode(
             continue;
         }
         let max_bytes = match kind {
-            FileKind::Code => MAX_CODE_FILE_BYTES,
+            FileKind::Code => config.max_code_file_bytes,
             FileKind::Doc => MAX_DOC_FILE_BYTES,
             FileKind::Config => MAX_CONFIG_FILE_BYTES,
         };
         if st.size > max_bytes {
+            if matches!(kind, FileKind::Code) {
+                skipped_oversize.push(rel_str.clone());
+            }
             continue;
         }
         live_paths.insert(rel_str.clone());
@@ -555,7 +558,7 @@ fn sync_index_with_mode(
         serde_json::to_string(&retry_list)?
     };
     let all_clean = !walk_had_errors && extraction_failures.is_empty() && retry_list.is_empty();
-    let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(5);
+    let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(6);
     if needs_write || was_in_progress {
         end_meta.push(("sync_in_progress", "0"));
     }
@@ -563,6 +566,8 @@ fn sync_index_with_mode(
         end_meta.push(("extraction_policy_version", expected_policy));
     }
     end_meta.push(("pending_retry_paths", retry_joined.as_str()));
+    let skipped_json = serde_json::to_string(&skipped_oversize)?;
+    end_meta.push(("skipped_oversize", skipped_json.as_str()));
     if all_clean {
         end_meta.push(("last_sync_incomplete", "0"));
         end_meta.push(("last_sync_ts", now_str.as_str()));

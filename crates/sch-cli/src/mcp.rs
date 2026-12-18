@@ -1,6 +1,7 @@
 use crate::indexer::{read_file_lines_range, sync_index, sync_index_force};
 use anyhow::Result;
 use sch_core::{
+    ToolProfile,
     Config, EdiffReview, apply_atomic_edit, compute_rev, detect_language, estimate_tokens,
     safe_resolve_path, slim_log,
 };
@@ -12,6 +13,7 @@ use sch_render::{RenderEdge, RenderNode, render_graph_svg, render_org_report};
 use sch_store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -115,7 +117,7 @@ impl McpServer {
                 self.bridge.emit_event(format!("mcp tools/call: {name}"));
                 match self.dispatch_tool(name, args).await {
                     Ok(val) => Ok(json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }]
+                        "content": [{ "type": "text", "text": serde_json::to_string(&shape_response(val)).unwrap_or_default() }]
                     })),
                     Err(e) => Ok(json!({
                         "isError": true,
@@ -141,107 +143,107 @@ impl McpServer {
         let mut tools = vec![
             tool_def(
                 "get_symbols_overview",
-                "Return file/module symbol signatures & line ranges (token-efficient skeleton).",
+                "Symbol skeleton of a file (id, kind, name, signature, lines) plus file rev. file_path (required).",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" } }, "required": ["file_path"] }),
             ),
             tool_def(
                 "find_symbol",
-                "Find symbols by name/fqname with optional body, session include_seen dedup, and inline Calls/Callers anchors.",
+                "Search symbols. query: name/fqname substring (required). limit: default 10. include_body: return source, default false. include_seen: resend already-sent bodies, default false. Results list id, lines, callers/callees.",
                 json!({ "type": "object", "properties": { "query": { "type": "string" }, "include_body": { "type": "boolean" }, "include_seen": { "type": "boolean" }, "limit": { "type": "integer" } }, "required": ["query"] }),
             ),
             tool_def(
                 "find_referencing_symbols",
-                "LSP-backed semantic references (auto-installs mason-lsp on demand).",
+                "LSP references. file_path, line (1-based), character (0-based column): all required. Returns path:line:col; the first call per language starts the LSP server (slow).",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" }, "character": { "type": "integer" } }, "required": ["file_path", "line", "character"] }),
             ),
             tool_def(
                 "query_graph",
-                "Query code context graph: callers, callees, shortest_path, subgraph, god_nodes.",
+                "Graph query. mode: callers|callees|shortest_path|subgraph|god_nodes (required). symbol_id, target_id (shortest_path end), depth (default 2), limit (default 15).",
                 json!({ "type": "object", "properties": { "mode": { "type": "string" }, "symbol_id": { "type": "integer" }, "target_id": { "type": "integer" }, "depth": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["mode"] }),
             ),
             tool_def(
                 "analyze_impact",
-                "Compute BFS blast radius and Tarjan dependency cycles for a symbol.",
-                json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "depth": { "type": "integer" } }, "required": ["symbol_id"] }),
+                "Blast radius and cycles of a symbol. symbol_id (required), depth, limit.",
+                json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "depth": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["symbol_id"] }),
             ),
             tool_def(
                 "locate_and_expand",
-                "Two-phase progressive search: action='locate' returns short $IDs; action='expand' expands chosen $ID with bounded context.",
+                "Two-phase search. action: locate|expand (required). locate: query gives short ids. expand: id gives context; context_lines: lines around.",
                 json!({ "type": "object", "properties": { "action": { "type": "string" }, "query": { "type": "string" }, "id": { "type": "string" }, "context_lines": { "type": "integer" } }, "required": ["action"] }),
             ),
             tool_def(
                 "search_documents",
-                "Search indexed Markdown, Org, PDF, DOCX, PPTX, XLSX, HWPX, and HWP documents by unified line coordinates.",
+                "Search indexed Markdown/Org/PDF/Office/HWP docs. query (required), limit.",
                 json!({ "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["query"] }),
             ),
             tool_def(
                 "read_ranges",
-                "Batch read 1-20 non-contiguous file line ranges with 32 KiB adaptive budget protection.",
+                "Read 1-20 line ranges (32 KiB budget). file_path and ranges [[start,end],...] 1-based inclusive: required.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "ranges": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } } }, "required": ["file_path", "ranges"] }),
             ),
             tool_def(
                 "slim_log",
-                "Fold repetitive compiler/test logs and pin the primary project file:line fault to Line 1.",
+                "Fold repetitive logs, pin the primary file:line fault first. raw_log (required), max_lines.",
                 json!({ "type": "object", "properties": { "raw_log": { "type": "string" }, "max_lines": { "type": "integer" } }, "required": ["raw_log"] }),
             ),
             tool_def(
                 "replace_symbol_body",
-                "Atomically replace a symbol body with --rev optimistic lock and pre-commit tree-sitter syntax validation.",
-                json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "replacement": { "type": "string" } }, "required": ["symbol_id", "rev", "replacement"] }),
+                "Atomic body replace with rev lock and syntax check. symbol_id, rev (from find_symbol), replacement: required. allow_empty: permit empty.",
+                json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "replacement": { "type": "string" }, "allow_empty": { "type": "boolean" } }, "required": ["symbol_id", "rev", "replacement"] }),
             ),
             tool_def(
                 "insert_before_symbol",
-                "Insert code immediately before a symbol with --rev lock and syntax validation.",
+                "Insert code before a symbol (rev lock, syntax check). symbol_id, rev, snippet: required.",
                 json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "snippet": { "type": "string" } }, "required": ["symbol_id", "rev", "snippet"] }),
             ),
             tool_def(
                 "insert_after_symbol",
-                "Insert code immediately after a symbol with --rev lock and syntax validation.",
+                "Insert code after a symbol (rev lock, syntax check). symbol_id, rev, snippet: required.",
                 json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "snippet": { "type": "string" } }, "required": ["symbol_id", "rev", "snippet"] }),
             ),
             tool_def(
                 "rename_symbol",
-                "LSP-backed cross-file symbol rename (auto-installs mason-lsp on demand).",
+                "LSP cross-file rename. file_path, line (1-based), character (0-based), new_name: required.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" }, "character": { "type": "integer" }, "new_name": { "type": "string" } }, "required": ["file_path", "line", "character", "new_name"] }),
             ),
             tool_def(
                 "mason_status",
-                "Show shared ~/.local/share/nvim/mason installed packages and active lazy LSP pool.",
+                "Installed mason LSP packages and active pool. No arguments.",
                 json!({ "type": "object", "properties": {} }),
             ),
             tool_def(
                 "mason_ensure",
-                "Install or verify a mason-registry LSP package (syncs mason.nvim receipt + mason.el index).",
+                "Install/verify a mason LSP package. package (required).",
                 json!({ "type": "object", "properties": { "package": { "type": "string" } }, "required": ["package"] }),
             ),
             tool_def(
                 "emacs_open",
-                "Open a file and line in Emacs via bidirectional Unix Socket IPC (fallback emacsclient).",
+                "Open a file in Emacs. file_path (required), line (1-based).",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" } }, "required": ["file_path"] }),
             ),
             tool_def(
                 "emacs_magit_status",
-                "Open Magit status in Emacs for reviewing multi-file edits.",
+                "Open Magit status in Emacs. No arguments.",
                 json!({ "type": "object", "properties": {} }),
             ),
             tool_def(
                 "emacs_get_context",
-                "Get live Emacs buffer, cursor line/column, selected region, and open buffers.",
+                "Live Emacs buffer, cursor, region. No arguments.",
                 json!({ "type": "object", "properties": {} }),
             ),
             tool_def(
                 "emacs_ediff_review",
-                "Launch an interactive Emacs ediff session for proposed changes and record review state.",
+                "Start an Emacs ediff review. file_path, proposed_content (required), wait_secs.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "proposed_content": { "type": "string" }, "wait_secs": { "type": "integer" } }, "required": ["file_path", "proposed_content"] }),
             ),
             tool_def(
                 "render_view",
-                "Render code graph or plan as SVG, Org-mode, or interactive HTML/JS via on-demand local HTTP.",
+                "Render the code graph as svg|org|html. format (required), title, open_in_emacs.",
                 json!({ "type": "object", "properties": { "format": { "type": "string" }, "title": { "type": "string" }, "open_in_emacs": { "type": "boolean" } }, "required": ["format"] }),
             ),
             tool_def(
                 "index_status",
-                "Show SQLite index statistics, freshness, and token-savings telemetry.",
+                "Index stats, token savings, skipped oversize files. No arguments.",
                 json!({ "type": "object", "properties": {} }),
             ),
         ];
@@ -254,10 +256,42 @@ impl McpServer {
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" } }, "required": ["file_path"] }),
             ));
         }
+        if self.config.tool_profile == ToolProfile::Core {
+            tools.retain(|t| !CORE_HIDDEN_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
+        }
         tools
     }
 
+    /// Reject calls whose arguments do not match the tool's declared schema, so a wrong
+    /// argument name fails loudly instead of silently running with defaults.
+    pub fn validate_args(&self, name: &str, args: &Value) -> Result<()> {
+        let Some(tool) = self.tool_schemas().into_iter().find(|t| t["name"] == name) else {
+            return Ok(());
+        };
+        let props = tool["inputSchema"]["properties"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let expected = props.keys().cloned().collect::<Vec<_>>().join(", ");
+        if let Some(given) = args.as_object() {
+            if let Some(unknown) = given.keys().find(|k| !props.contains_key(k.as_str())) {
+                anyhow::bail!("{name}: unknown argument '{unknown}'; expected: {expected}");
+            }
+        }
+        let required = tool["inputSchema"]["required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for key in required.iter().filter_map(|k| k.as_str()) {
+            if args.get(key).is_none_or(Value::is_null) {
+                anyhow::bail!("{name}: missing required argument '{key}'; expected: {expected}");
+            }
+        }
+        Ok(())
+    }
+
     pub async fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
+        self.validate_args(name, &args)?;
         match name {
             "get_symbols_overview" => {
                 let file_path = args["file_path"].as_str().unwrap_or("");
@@ -305,7 +339,7 @@ impl McpServer {
             }
             "find_symbol" => {
                 let query = args["query"].as_str().unwrap_or("");
-                let include_body = args["include_body"].as_bool().unwrap_or(true);
+                let include_body = args["include_body"].as_bool().unwrap_or(false);
                 let include_seen = args["include_seen"].as_bool().unwrap_or(false);
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
 
@@ -395,7 +429,7 @@ impl McpServer {
                         }
                     };
 
-                    items.push(json!({
+                    let mut item = json!({
                         "id": s.id,
                         "name": s.name,
                         "fqname": s.fqname,
@@ -404,9 +438,21 @@ impl McpServer {
                         "rev": rev,
                         "lines": [s.start_line, s.end_line],
                         "signature": s.signature,
-                        "cot_anchor": { "callers": callers, "callees": callees },
-                        "body": body
-                    }));
+                    });
+                    let mut anchor = serde_json::Map::new();
+                    if !callers.is_empty() {
+                        anchor.insert("callers".to_string(), json!(callers));
+                    }
+                    if !callees.is_empty() {
+                        anchor.insert("callees".to_string(), json!(callees));
+                    }
+                    if !anchor.is_empty() {
+                        item["cot_anchor"] = Value::Object(anchor);
+                    }
+                    if let Some(body) = body {
+                        item["body"] = json!(body);
+                    }
+                    items.push(item);
                 }
                 Ok(json!({ "freshness": freshness, "results": items }))
             }
@@ -422,7 +468,10 @@ impl McpServer {
                     .lsp_pool
                     .references(&lang, &abs, line.saturating_sub(1), ch)
                     .await?;
-                Ok(json!({ "file_path": rel, "lang": lang, "references": refs }))
+                let mut out = compact_locations(&refs, &self.config.project_root);
+                out["file_path"] = json!(rel);
+                out["lang"] = json!(lang);
+                Ok(out)
             }
             "query_graph" => {
                 let mode = args["mode"].as_str().unwrap_or("god_nodes");
@@ -900,7 +949,15 @@ impl McpServer {
                             .push("<indexing_in_progress>".to_string());
                     }
                 }
-                Ok(json!({ "freshness": freshness, "stats": stats, "savings": savings }))
+                let skipped: Vec<String> = store
+                    .get_meta("skipped_oversize")?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                let mut out = json!({ "freshness": freshness, "stats": stats, "savings": savings });
+                if !skipped.is_empty() {
+                    out["skipped_oversize"] = json!(skipped);
+                }
+                Ok(out)
             }
             "read_file" if self.config.enable_basic_tools => {
                 let rel = args["file_path"].as_str().ok_or_else(|| {
@@ -912,6 +969,78 @@ impl McpServer {
             }
             _ => anyhow::bail!("unknown tool: {name}"),
         }
+    }
+}
+
+/// Tools an editor-agnostic host never needs; hidden when `ToolProfile::Core` is active.
+const CORE_HIDDEN_TOOLS: &[&str] = &[
+    "emacs_open",
+    "emacs_magit_status",
+    "emacs_get_context",
+    "emacs_ediff_review",
+    "render_view",
+    "mason_status",
+    "mason_ensure",
+];
+
+/// Upper bound on `freshness.stale_files` entries sent to the model; the rest is summarised as a count.
+const MAX_STALE_FILES_IN_RESPONSE: usize = 10;
+
+/// Size ceiling for the full `tools/list` payload; every tool schema costs context on every turn.
+const FULL_SCHEMA_BUDGET_CHARS: usize = 6000;
+
+/// Same ceiling for `ToolProfile::Core`, which drops the Emacs, mason and render tools.
+const CORE_SCHEMA_BUDGET_CHARS: usize = 4500;
+
+/// Trim a tool result before it reaches the model: a clean freshness envelope carries no
+/// information, and a stale one is capped so a cold index cannot return the whole file list.
+fn shape_response(mut val: Value) -> Value {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    let clean = obj
+        .get("freshness")
+        .is_some_and(|f| f["stale"] == json!(false));
+    if clean {
+        obj.remove("freshness");
+        return val;
+    }
+    if let Some(fresh) = obj.get_mut("freshness").and_then(Value::as_object_mut) {
+        if let Some(files) = fresh.get_mut("stale_files").and_then(Value::as_array_mut) {
+            let total = files.len();
+            if total > MAX_STALE_FILES_IN_RESPONSE {
+                files.truncate(MAX_STALE_FILES_IN_RESPONSE);
+                fresh.insert("stale_count".to_string(), json!(total));
+            }
+        }
+    }
+    val
+}
+
+/// Convert an LSP `Location[]` into `path:line:col` strings (1-based, project-relative).
+fn compact_locations(locations: &Value, project_root: &Path) -> Value {
+    let items = locations.as_array().cloned().unwrap_or_default();
+    let refs: Vec<String> = items
+        .iter()
+        .filter_map(|loc| {
+            let uri = loc["uri"].as_str()?;
+            let path = uri.strip_prefix("file://").unwrap_or(uri);
+            let shown = Path::new(path)
+                .strip_prefix(project_root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.to_string());
+            let line = loc["range"]["start"]["line"].as_u64()? + 1;
+            let col = loc["range"]["start"]["character"].as_u64()? + 1;
+            Some(format!("{shown}:{line}:{col}"))
+        })
+        .collect();
+    if refs.is_empty() {
+        json!({
+            "references": [],
+            "note": "no references: check that line is 1-based, character is a 0-based column on the symbol name, and the file is saved"
+        })
+    } else {
+        json!({ "references": refs })
     }
 }
 
@@ -976,5 +1105,240 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(doc["hits"].as_array().unwrap().len(), 1);
+    }
+
+    async fn fixture_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\n",
+        )
+        .unwrap();
+        let srv = McpServer::new(Config::for_project(dir.path())).await.unwrap();
+        (dir, srv)
+    }
+
+    async fn call_text(srv: &McpServer, name: &str, args: Value) -> String {
+        let resp = srv
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .await
+            .unwrap();
+        resp["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn tool_output_is_compact_json_without_indentation() {
+        let (_dir, srv) = fixture_server().await;
+        let text = call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        assert!(!text.contains('\n'), "pretty-printed output wastes tokens: {text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(text, serde_json::to_string(&parsed).unwrap());
+    }
+
+    #[tokio::test]
+    async fn fresh_index_omits_freshness_envelope() {
+        let (_dir, srv) = fixture_server().await;
+        srv.dispatch_tool("find_symbol", json!({"query":"beta"}))
+            .await
+            .unwrap();
+        let val = srv
+            .dispatch_tool("find_symbol", json!({"query":"beta"}))
+            .await
+            .unwrap();
+        let text = call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        let shaped: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(val["freshness"]["stale"], json!(false));
+        assert!(shaped.get("freshness").is_none(), "clean freshness must be omitted: {text}");
+    }
+
+    #[tokio::test]
+    async fn stale_files_list_is_capped_with_count() {
+        let shaped = shape_response(json!({
+            "freshness": {
+                "stale": true,
+                "stale_files": (0..500).map(|i| format!("f{i}.rs")).collect::<Vec<_>>()
+            }
+        }));
+        let files = shaped["freshness"]["stale_files"].as_array().unwrap();
+        assert_eq!(files.len(), MAX_STALE_FILES_IN_RESPONSE);
+        assert_eq!(shaped["freshness"]["stale_count"], json!(500));
+    }
+
+    #[tokio::test]
+    async fn find_symbol_items_omit_empty_fields() {
+        let (_dir, srv) = fixture_server().await;
+        let val = srv
+            .dispatch_tool("find_symbol", json!({"query":"alpha"}))
+            .await
+            .unwrap();
+        let item = &val["results"][0];
+        assert!(item.get("body").is_none(), "null body must be omitted: {item}");
+        let anchor = &item["cot_anchor"];
+        for key in ["callers", "callees"] {
+            if let Some(list) = anchor.get(key) {
+                assert!(!list.as_array().unwrap().is_empty(), "empty {key} must be omitted");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_required_argument_is_an_error_naming_the_argument() {
+        let (_dir, srv) = fixture_server().await;
+        let err = srv.dispatch_tool("find_symbol", json!({})).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("query"), "{msg}");
+        assert!(msg.contains("find_symbol"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn unknown_argument_is_rejected_with_expected_names() {
+        let (_dir, srv) = fixture_server().await;
+        let err = srv
+            .dispatch_tool("find_symbol", json!({"name":"beta"}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown argument 'name'"), "{msg}");
+        assert!(msg.contains("query"), "expected names must be listed: {msg}");
+    }
+
+    #[tokio::test]
+    async fn every_schema_property_is_accepted_by_validation() {
+        let (_dir, srv) = fixture_server().await;
+        for tool in srv.tool_schemas() {
+            let name = tool["name"].as_str().unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap().clone();
+            for key in props.keys() {
+                let args = json!({ key: serde_json::Value::Null });
+                let verdict = srv.validate_args(name, &args);
+                if let Err(e) = verdict {
+                    assert!(
+                        !e.to_string().contains("unknown argument"),
+                        "{name}.{key} declared in schema but rejected: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_declares_every_argument_the_dispatcher_reads() {
+        let (_dir, srv) = fixture_server().await;
+        let find = |tool: &str| -> std::collections::BTreeSet<String> {
+            let t = srv
+                .tool_schemas()
+                .into_iter()
+                .find(|t| t["name"] == tool)
+                .unwrap();
+            t["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        assert!(find("analyze_impact").contains("limit"));
+        assert!(find("replace_symbol_body").contains("allow_empty"));
+    }
+
+    #[tokio::test]
+    async fn descriptions_name_every_argument_and_the_line_base() {
+        let (_dir, srv) = fixture_server().await;
+        for tool in srv.tool_schemas() {
+            let name = tool["name"].as_str().unwrap();
+            let desc = tool["description"].as_str().unwrap();
+            for key in tool["inputSchema"]["properties"].as_object().unwrap().keys() {
+                assert!(desc.contains(key.as_str()), "{name} description must mention '{key}': {desc}");
+            }
+        }
+        let refs = srv
+            .tool_schemas()
+            .into_iter()
+            .find(|t| t["name"] == "find_referencing_symbols")
+            .unwrap();
+        assert!(refs["description"].as_str().unwrap().contains("1-based"));
+    }
+
+    #[tokio::test]
+    async fn oversize_code_file_is_reported_and_limit_is_configurable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/small.rs"), "pub fn small() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/big.rs"),
+            format!("pub fn big() {{}}\n{}", "// filler\n".repeat(50)),
+        )
+        .unwrap();
+        let mut cfg = Config::for_project(dir.path());
+        cfg.max_code_file_bytes = 100;
+        let srv = McpServer::new(cfg).await.unwrap();
+        let status = srv.dispatch_tool("index_status", json!({})).await.unwrap();
+        let skipped = status["skipped_oversize"].as_array().unwrap();
+        assert!(skipped.iter().any(|p| p == "src/big.rs"), "{status}");
+        assert!(!skipped.iter().any(|p| p == "src/small.rs"));
+
+        let roomy_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(roomy_dir.path().join("src")).unwrap();
+        std::fs::copy(dir.path().join("src/big.rs"), roomy_dir.path().join("src/big.rs")).unwrap();
+        let roomy = McpServer::new(Config::for_project(roomy_dir.path())).await.unwrap();
+        let status = roomy.dispatch_tool("index_status", json!({})).await.unwrap();
+        assert!(status.get("skipped_oversize").is_none(), "{status}");
+    }
+
+    #[tokio::test]
+    async fn core_profile_hides_editor_tools_and_shrinks_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = McpServer::new(Config::for_project(dir.path())).await.unwrap();
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Core;
+        let core = McpServer::new(cfg).await.unwrap();
+        let names: Vec<String> = core
+            .tool_schemas()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for hidden in ["emacs_open", "emacs_magit_status", "emacs_get_context", "emacs_ediff_review", "render_view", "mason_status", "mason_ensure"] {
+            assert!(!names.iter().any(|n| n == hidden), "{hidden} must be hidden in core");
+        }
+        for kept in ["find_symbol", "get_symbols_overview", "find_referencing_symbols", "analyze_impact", "read_ranges", "replace_symbol_body"] {
+            assert!(names.iter().any(|n| n == kept), "{kept} must stay in core");
+        }
+        let size = |s: &McpServer| serde_json::to_string(&s.tool_schemas()).unwrap().len();
+        assert!(size(&core) < size(&full));
+        assert!(size(&core) <= CORE_SCHEMA_BUDGET_CHARS, "core schema grew to {}", size(&core));
+    }
+
+    #[tokio::test]
+    async fn full_profile_schema_stays_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = McpServer::new(Config::for_project(dir.path())).await.unwrap();
+        let size = serde_json::to_string(&srv.tool_schemas()).unwrap().len();
+        assert!(size <= FULL_SCHEMA_BUDGET_CHARS, "schema grew to {size} chars");
+    }
+
+    #[test]
+    fn lsp_locations_become_compact_one_based_positions() {
+        let root = std::path::Path::new("/proj");
+        let locations = json!([
+            { "uri": "file:///proj/src/a.rs", "range": { "start": { "line": 9, "character": 4 }, "end": { "line": 9, "character": 10 } } },
+            { "uri": "file:///elsewhere/b.rs", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } } }
+        ]);
+        let out = compact_locations(&locations, root);
+        assert_eq!(out["references"], json!(["src/a.rs:10:5", "/elsewhere/b.rs:1:1"]));
+        assert!(out.get("note").is_none());
+    }
+
+    #[test]
+    fn empty_lsp_result_explains_itself() {
+        let root = std::path::Path::new("/proj");
+        for empty in [json!(null), json!([])] {
+            let out = compact_locations(&empty, root);
+            assert_eq!(out["references"], json!([]));
+            assert!(out["note"].as_str().unwrap().contains("1-based"), "{out}");
+        }
     }
 }

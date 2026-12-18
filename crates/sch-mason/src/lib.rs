@@ -59,6 +59,51 @@ pub struct MasonManager {
     pub root: PathBuf,
 }
 
+/// Spawn `path --version` and report whether it stayed up or exited cleanly. A binary that exits
+/// with a failure inside the probe window (a rustup proxy whose component is missing) is not installed.
+fn binary_runs(path: &Path) -> bool {
+    let Ok(mut child) = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return true;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// `~/.cargo/bin/<tool>` entries are links to `rustup`; they exist even when the component is not installed.
+fn is_rustup_proxy(path: &Path) -> bool {
+    fs::canonicalize(path)
+        .ok()
+        .and_then(|real| real.file_name().map(|n| n == "rustup"))
+        .unwrap_or(false)
+}
+
+/// Actionable text for registry sources the installer cannot fetch itself.
+fn unsupported_source_hint(pkg_name: &str, purl: &str) -> String {
+    let route = if pkg_name == "rust-analyzer" {
+        "run `rustup component add rust-analyzer`".to_string()
+    } else {
+        format!("install {pkg_name} with your system package manager and put it on PATH")
+    };
+    format!("{purl} is a direct GitHub asset, which the mason installer does not download yet; {route}")
+}
+
 impl MasonManager {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
@@ -137,7 +182,7 @@ impl MasonManager {
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join(exe);
-                if candidate.is_file() {
+                if candidate.is_file() && (!is_rustup_proxy(&candidate) || binary_runs(&candidate)) {
                     return Some(candidate);
                 }
             }
@@ -261,9 +306,7 @@ impl MasonManager {
 
         let purl = &entry.source.id;
         if purl.starts_with("pkg:github/") {
-            bail!(
-                "pkg:github direct asset download for {pkg_name} ({purl}) is not yet supported; install via system package manager"
-            );
+            bail!("{pkg_name}: {}", unsupported_source_hint(pkg_name, purl));
         }
 
         fs::create_dir_all(self.staging_dir())?;
@@ -913,5 +956,55 @@ mod tests {
             mgr.bin_dir().join("shared-tool").exists(),
             "uninstalling pkg-a must preserve symlink owned by pkg-b"
         );
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runnable_probe_rejects_a_proxy_that_exits_with_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let healthy = script(dir.path(), "healthy-lsp", "exit 0");
+        let broken = script(dir.path(), "broken-proxy", "echo 'component not installed' >&2; exit 1");
+        assert!(binary_runs(&healthy));
+        assert!(!binary_runs(&broken), "a rustup-style proxy without its component must not count as installed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runnable_probe_treats_a_long_running_server_as_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = script(dir.path(), "stdio-lsp", "sleep 30");
+        let started = std::time::Instant::now();
+        assert!(binary_runs(&server), "a server waiting on stdio is healthy");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustup_proxy_is_recognised_through_symlinks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = script(dir.path(), "rustup", "exit 0");
+        let proxy = dir.path().join("rust-analyzer");
+        std::os::unix::fs::symlink(&rustup, &proxy).unwrap();
+        assert!(is_rustup_proxy(&proxy));
+        let plain = script(dir.path(), "pyright-langserver", "exit 0");
+        assert!(!is_rustup_proxy(&plain));
+    }
+
+    #[test]
+    fn unsupported_github_source_hint_names_a_working_install_route() {
+        let hint = unsupported_source_hint("rust-analyzer", "pkg:github/rust-lang/rust-analyzer@1");
+        assert!(hint.contains("rustup component add rust-analyzer"), "{hint}");
+        let other = unsupported_source_hint("lua-language-server", "pkg:github/LuaLS/lua-language-server@3");
+        assert!(other.contains("PATH"), "{other}");
+        assert!(!other.contains("rustup"), "{other}");
     }
 }
