@@ -5,19 +5,19 @@
 //! colbymchenry/codegraph, MIT): Django L72-110, DRF register L112-140, decorator routes L432,
 //! Flask-RESTful L500, `add_url_rule` L545.
 
-use super::{RouteHit, hit_at, join_path, node_text, string_value, walk};
+use super::{RouteHit, collect, each, hit_at, join_path, node_text, string_value, walk};
 use sch_core::routes::{ANY_METHOD, HandlerRef, is_http_method};
 use std::collections::HashMap;
 use tree_sitter::Node;
 
-pub(super) fn extract(root: Node<'_>, src: &[u8], rel_path: &str) -> Vec<RouteHit> {
+pub(super) fn extract(root: Node<'_>, src: &[u8], source: &str, rel_path: &str) -> Vec<RouteHit> {
     let mut out = Vec::new();
-    let source = String::from_utf8_lossy(src);
+    let nodes = collect(root, &["call", "decorated_definition", "assignment"]);
     if rel_path.ends_with("urls.py") || source.contains("urlpatterns") {
-        django(root, src, &mut out);
+        django(&nodes, src, &mut out);
     }
-    decorator_routes(root, src, &source, &mut out);
-    registered_routes(root, src, &mut out);
+    decorator_routes(&nodes, src, source, &mut out);
+    registered_routes(&nodes, src, &mut out);
     out.sort_by_key(|h| h.byte_start);
     out
 }
@@ -43,8 +43,8 @@ fn positional_args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
         .collect()
 }
 
-fn django(root: Node<'_>, src: &[u8], out: &mut Vec<RouteHit>) {
-    walk(root, &mut |n| {
+fn django(nodes: &[Node<'_>], src: &[u8], out: &mut Vec<RouteHit>) {
+    each(nodes, &mut |n| {
         if n.kind() != "call" {
             return;
         }
@@ -133,8 +133,8 @@ fn string_items(n: Node<'_>, src: &[u8]) -> Vec<String> {
 /// `router.register(r'articles', ArticleViewSet)` (DRF), `api.add_resource(Cls, '/p', ...)`
 /// (Flask-RESTful), and `bp.add_url_rule('/p', 'n', view_func=View.as_view('n'))` or a wrapper
 /// handing a list of paths and a `view_func=`.
-fn registered_routes(root: Node<'_>, src: &[u8], out: &mut Vec<RouteHit>) {
-    walk(root, &mut |n| {
+fn registered_routes(nodes: &[Node<'_>], src: &[u8], out: &mut Vec<RouteHit>) {
+    each(nodes, &mut |n| {
         if n.kind() != "call" {
             return;
         }
@@ -267,9 +267,9 @@ const DECORATOR_VERBS: [&str; 9] = [
     "get", "post", "put", "delete", "patch", "head", "options", "route", "api_route",
 ];
 
-fn router_prefixes(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+fn router_prefixes(nodes: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {
     let mut prefixes = HashMap::new();
-    walk(root, &mut |n| {
+    each(nodes, &mut |n| {
         if n.kind() != "assignment" {
             return;
         }
@@ -299,10 +299,10 @@ fn router_prefixes(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     prefixes
 }
 
-fn decorator_routes(root: Node<'_>, src: &[u8], source: &str, out: &mut Vec<RouteHit>) {
-    let prefixes = router_prefixes(root, src);
+fn decorator_routes(nodes: &[Node<'_>], src: &[u8], source: &str, out: &mut Vec<RouteHit>) {
+    let prefixes = router_prefixes(nodes, src);
     let fastapi = source.to_ascii_lowercase().contains("fastapi");
-    walk(root, &mut |n| {
+    each(nodes, &mut |n| {
         if n.kind() != "decorated_definition" {
             return;
         }

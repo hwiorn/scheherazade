@@ -24,8 +24,8 @@ static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
 static ATTR_METHOD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"method\s*=\s*"(\w+)""#).expect("static regex"));
 
-pub(super) fn extract(root: Node<'_>, src: &[u8]) -> Vec<RouteHit> {
-    let attr_framework = if String::from_utf8_lossy(src).contains("rocket") {
+pub(super) fn extract(root: Node<'_>, src: &[u8], source: &str) -> Vec<RouteHit> {
+    let attr_framework = if source.contains("rocket") {
         "rocket"
     } else {
         "actix"

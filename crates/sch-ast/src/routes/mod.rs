@@ -15,7 +15,9 @@ use sch_core::routes::{
     route_symbol_name,
 };
 use sch_core::{EdgeKind, SymbolRecord};
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use tree_sitter::Node;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,11 +67,17 @@ pub fn extract_routes(
         ("ruby", Some(root)) if rails::is_routes_file(rel_path) => {
             routes_only(rails::extract(root, src))
         }
-        ("python", Some(root)) => routes_only(python::extract(root, src, rel_path)),
-        ("javascript" | "jsx" | "typescript" | "tsx", Some(root)) => {
+        ("python", Some(root))
+            if rel_path.ends_with("urls.py") || PYTHON_HINT.is_match(source) =>
+        {
+            routes_only(python::extract(root, src, source, rel_path))
+        }
+        ("javascript" | "jsx" | "typescript" | "tsx", Some(root)) if JS_HINT.is_match(source) => {
             js::extract(root, src, rel_path)
         }
-        ("rust", Some(root)) => routes_only(rust_lang::extract(root, src)),
+        ("rust", Some(root)) if RUST_HINT.is_match(source) => {
+            routes_only(rust_lang::extract(root, src, source))
+        }
         ("java" | "kotlin", _) => routes_only(spring::extract(source)),
         _ => RouteExtraction::default(),
     }
@@ -204,13 +212,57 @@ pub(crate) fn string_value(n: Node<'_>, src: &[u8]) -> Option<String> {
     None
 }
 
-pub(crate) fn walk(node: Node<'_>, f: &mut impl FnMut(Node<'_>)) {
-    f(node);
+/// Pre-order walk of the subtree at `node`, reusing one cursor (no per-node allocation).
+pub(crate) fn walk<'t>(node: Node<'t>, f: &mut impl FnMut(Node<'t>)) {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(child, f);
+    loop {
+        f(cursor.node());
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
+
+/// The nodes of the given kinds, in pre-order, gathered in one walk so each extractor reads
+/// the tree once.
+pub(crate) fn collect<'t>(root: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    walk(root, &mut |n| {
+        if kinds.contains(&n.kind()) {
+            out.push(n);
+        }
+    });
+    out
+}
+
+pub(crate) fn each<'t>(nodes: &[Node<'t>], f: &mut impl FnMut(Node<'t>)) {
+    for &n in nodes {
+        f(n);
+    }
+}
+
+static PYTHON_HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"urlpatterns|\broute\s*\(|\.(?:get|post|put|patch|delete|head|options|api_route)\s*\(\s*['"](?:/|['"])|\.register\s*\(|add_url_rule|view_func|esource\s*\("#,
+    )
+    .expect("static regex")
+});
+static JS_HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\.(?:get|post|put|patch|delete|all|head|use|route)\s*\(\s*['"`]/"#)
+        .expect("static regex")
+});
+static RUST_HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.\s*route\s*\(|resource\s*\(|#\[\s*(?:\w+::)*(?:get|post|put|patch|delete|head|options)\b")
+        .expect("static regex")
+});
 
 #[cfg(test)]
 mod tests {

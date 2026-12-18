@@ -5,7 +5,9 @@
 //! colbymchenry/codegraph, MIT): route head L446, chained form L478-510, handler choice L769,
 //! mount composition L520-590, mount target L870, route receivers L243.
 
-use super::{MountHit, RouteExtraction, RouteHit, hit_at, node_text, string_value, walk};
+use super::{
+    MountHit, RouteExtraction, RouteHit, collect, each, hit_at, node_text, string_value, walk,
+};
 use regex::Regex;
 use sch_core::routes::{ANY_METHOD, HandlerRef};
 use std::collections::{HashMap, HashSet};
@@ -41,10 +43,21 @@ static ROUTER_TYPE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn extract(root: Node<'_>, src: &[u8], rel_path: &str) -> RouteExtraction {
-    let receivers = receivers(root, src);
-    let imports = import_specs(root, src);
+    let nodes = collect(
+        root,
+        &[
+            "call_expression",
+            "variable_declarator",
+            "required_parameter",
+            "optional_parameter",
+            "public_field_definition",
+            "import_statement",
+        ],
+    );
+    let receivers = receivers(&nodes, src);
+    let imports = import_specs(&nodes, src);
     let mut out = RouteExtraction::default();
-    walk(root, &mut |n| {
+    each(&nodes, &mut |n| {
         if n.kind() != "call_expression" {
             return;
         }
@@ -216,9 +229,9 @@ fn body_calls(func: Node<'_>, src: &[u8]) -> Vec<String> {
 
 /// Names this file registers routes on: `app`/`router`, anything made by `express()` or
 /// `Router()`, and anything typed `Router`/`IRouter`/`Express`/`Application`.
-fn receivers(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+fn receivers(nodes: &[Node<'_>], src: &[u8]) -> HashSet<String> {
     let mut out = HashSet::new();
-    walk(root, &mut |n| {
+    each(nodes, &mut |n| {
         let name_node = n
             .child_by_field_name("name")
             .or_else(|| n.child_by_field_name("pattern"));
@@ -246,9 +259,9 @@ fn receivers(root: Node<'_>, src: &[u8]) -> HashSet<String> {
 
 /// Local name -> module specifier, from `import x from './m'`, `import * as x`, `import {a as x}`
 /// and `const x = require('./m')`.
-fn import_specs(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+fn import_specs(nodes: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    walk(root, &mut |n| match n.kind() {
+    each(nodes, &mut |n| match n.kind() {
         "import_statement" => {
             let Some(spec) = n
                 .child_by_field_name("source")
