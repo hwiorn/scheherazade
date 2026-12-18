@@ -31,6 +31,11 @@ const EDGE_LABEL_SCALE: f64 = 0.9;
 const EDGE_LABEL_CAP: usize = 40;
 const EDGE_LABEL_MIN_PX: f64 = 34.0;
 
+/// Pixels beyond the viewport edge still drawn, so shapes do not pop at the border
+/// (`html_large.py:599` uses 48 for edges and `html_large.py:660` 20 for nodes).
+const EDGE_CULL_MARGIN_PX: f64 = 48.0;
+const NODE_CULL_MARGIN_PX: f64 = 20.0;
+
 /// Tunables shared with the page script, injected as `CFG` so Rust owns every threshold.
 fn script_config() -> serde_json::Value {
     serde_json::json!({
@@ -51,6 +56,8 @@ fn script_config() -> serde_json::Value {
         "edgeLabelScale": EDGE_LABEL_SCALE,
         "edgeLabelCap": EDGE_LABEL_CAP,
         "edgeLabelMinPx": EDGE_LABEL_MIN_PX,
+        "edgeCullMarginPx": EDGE_CULL_MARGIN_PX,
+        "nodeCullMarginPx": NODE_CULL_MARGIN_PX,
     })
 }
 

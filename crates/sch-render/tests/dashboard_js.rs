@@ -226,7 +226,7 @@ fn large_graph_overview_shows_cluster_labels_and_cross_cluster_edges_only() {
         &nodes,
         &edges,
         json!([
-            { "name": "overview", "setup": "CFG.largeGraphNodes = 10; scale = 0.4; ox = 0; oy = 0;" },
+            { "name": "overview", "setup": "CFG.largeGraphNodes = 10; scale = 0.4; ox = 500; oy = 350;" },
             { "name": "zoomed", "setup": "scale = 1.0;" },
             { "name": "small-graph", "setup": "CFG.largeGraphNodes = 5000; scale = 0.4;" }
         ]),
@@ -265,7 +265,7 @@ fn large_graph_caps_cluster_labels_by_zoom() {
         &nodes,
         &edges,
         json!([
-            { "name": "overview", "setup": "CFG.largeGraphNodes = 10; scale = 0.4; ox = 0; oy = 0;" },
+            { "name": "overview", "setup": "CFG.largeGraphNodes = 10; scale = 0.4; ox = 500; oy = 350;" },
             { "name": "mid", "setup": "scale = 1.0;" },
             { "name": "close", "setup": "scale = 2.0;" }
         ]),
@@ -284,7 +284,7 @@ fn edge_labels_appear_only_for_the_focused_node_and_only_when_zoomed_in() {
         &nodes,
         &edges,
         json!([
-            { "name": "none-focused", "setup": "scale = 1.2; ox = 0; oy = 0; selectedId = null;" },
+            { "name": "none-focused", "setup": "scale = 1.2; ox = 500; oy = 350; selectedId = null;" },
             { "name": "focused", "setup": "selectedId = 0;" },
             { "name": "focused-low-zoom", "setup": "scale = 0.8;" }
         ]),
@@ -308,7 +308,7 @@ fn hiding_a_cluster_removes_its_nodes_edges_labels_and_hit_targets_and_dims_its_
         &nodes,
         &edges,
         json!([
-            { "name": "all", "setup": "scale = 1.0; ox = 0; oy = 0;", "probe": legend },
+            { "name": "all", "setup": "scale = 1.0; ox = 500; oy = 350;", "probe": legend },
             { "name": "hidden", "setup": "setClusterHidden('crates/c1', true);",
               "probe": "[hitTest(nodes[20].x, nodes[20].y) === null, [...document.getElementById('legend').children].map(c => [c.className, c.style.opacity])]" },
             { "name": "restored", "setup": "setClusterHidden('crates/c1', false);" }
@@ -384,4 +384,49 @@ fn graphs_above_the_large_threshold_arrive_packed_and_stay_where_the_server_put_
         got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-9),
         "page positions differ from the server layout"
     );
+}
+
+#[test]
+fn only_nodes_and_edges_that_touch_the_viewport_are_drawn() {
+    // viewport at scale 1, origin 0 is x 0..1000, y 0..700
+    let at = |id: i64, x: f64, y: f64| {
+        let mut n = node(
+            id,
+            &format!("s{id}"),
+            &format!("crates/solo{id}/src/lib.rs"),
+            1,
+        );
+        n.x = Some(x);
+        n.y = Some(y);
+        n
+    };
+    let nodes = vec![
+        at(1, 100.0, 100.0),
+        at(2, 300.0, 200.0),
+        at(3, 5000.0, 100.0),
+        at(4, 5100.0, 150.0),
+        at(5, -5000.0, 300.0),
+        at(6, 100.0, -5000.0),
+        at(7, 200.0, -5100.0),
+    ];
+    let edges = vec![
+        edge(1, 2, "EXTRACTED"), // both inside
+        edge(2, 3, "EXTRACTED"), // one endpoint inside
+        edge(3, 4, "EXTRACTED"), // both right of the viewport
+        edge(5, 3, "EXTRACTED"), // enters from the left, leaves to the right
+        edge(6, 7, "EXTRACTED"), // both above the viewport
+    ];
+    let Some(out) = run_scenarios(
+        "cull",
+        &nodes,
+        &edges,
+        json!([{ "name": "view", "setup": "scale = 1; ox = 500; oy = 350;" }]),
+    ) else {
+        return;
+    };
+    assert_eq!(
+        out[0]["calls"]["arc"], 2,
+        "only the two nodes in view are drawn"
+    );
+    assert_eq!(segments(&out[0]), 3, "{}", out[0]);
 }

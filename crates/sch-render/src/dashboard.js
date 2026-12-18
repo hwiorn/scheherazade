@@ -268,6 +268,10 @@ function draw() {
     : scale < CFG.overviewScale ? CFG.clusterLabelCaps[0]
     : scale < CFG.labelCapScale ? CFG.clusterLabelCaps[1] : CFG.clusterLabelCaps[2];
 
+  // Viewport in world units, widened by a pixel margin (Graphify html_large.py:599-640 culls the same way).
+  const edgeMargin = CFG.edgeCullMarginPx / scale, nodeMargin = CFG.nodeCullMarginPx / scale;
+  const vx0 = -ox / scale, vx1 = (w - ox) / scale, vy0 = -oy / scale, vy1 = (h - oy) / scale;
+
   // 1. Subtle cluster halos
   const cBounds = new Map();
   for (const n of nodes) {
@@ -313,6 +317,10 @@ function draw() {
     const isDirect = activeId != null && (e.src === activeId || e.dst === activeId);
     if (egoOnly && focus && !isDirect) continue;
     if (crossOnly && !isDirect && (a.cluster === b.cluster || ei % edgeSample !== 0)) continue;
+    if (!isDirect && (
+      (a.x < vx0 - edgeMargin && b.x < vx0 - edgeMargin) || (a.x > vx1 + edgeMargin && b.x > vx1 + edgeMargin) ||
+      (a.y < vy0 - edgeMargin && b.y < vy0 - edgeMargin) || (a.y > vy1 + edgeMargin && b.y > vy1 + edgeMargin)
+    )) continue;
     const dashed = isDashed(e);
     if (isDirect) {
       const col = e.dst === activeId ? '#f0b429' : '#38bdf8';
@@ -341,6 +349,7 @@ function draw() {
     if (hiddenClusters.has(n.cluster)) continue;
     if (clusterFilter && n.cluster !== clusterFilter) continue;
     if (egoOnly && focus && !focus.has(n.id)) continue;
+    if (n.x < vx0 - nodeMargin || n.x > vx1 + nodeMargin || n.y < vy0 - nodeMargin || n.y > vy1 + nodeMargin) continue;
     const hitQ = !q || n.label.toLowerCase().includes(q) || n.file_path.toLowerCase().includes(q);
     const inFocus = !focus || focus.has(n.id);
     const emphasized = hitQ && inFocus;
