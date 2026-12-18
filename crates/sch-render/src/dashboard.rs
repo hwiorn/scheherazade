@@ -1,4 +1,10 @@
-use crate::{DASH_OFF, DASH_ON, RenderEdge, RenderNode, SOLID_PROVENANCES, escape_html};
+use crate::{
+    DASH_OFF, DASH_ON, LABEL_DEGREE_FRACTION, NODE_SIZE_BASE, NODE_SIZE_SPAN, RenderEdge,
+    RenderNode, SOLID_PROVENANCES, escape_html,
+};
+
+/// Maps Graphify's 10..40 node size onto canvas units (radius 4..16, the range the dashboard used).
+const DASHBOARD_RADIUS_SCALE: f64 = 0.4;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const DASHBOARD_JS: &str = include_str!("dashboard.js");
@@ -9,6 +15,10 @@ fn script_config() -> serde_json::Value {
         "solidProvenances": SOLID_PROVENANCES,
         "dashOn": DASH_ON,
         "dashOff": DASH_OFF,
+        "nodeSizeBase": NODE_SIZE_BASE,
+        "nodeSizeSpan": NODE_SIZE_SPAN,
+        "nodeRadiusScale": DASHBOARD_RADIUS_SCALE,
+        "labelDegreeFraction": LABEL_DEGREE_FRACTION,
     })
 }
 

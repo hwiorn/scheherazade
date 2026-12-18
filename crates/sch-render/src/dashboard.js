@@ -8,6 +8,7 @@ let clusters = new Map(), clusterFilter = null;
 let scale = 1, ox = 0, oy = 0;
 let dragging = false, dragNode = null, lx = 0, ly = 0, moved = false;
 let hoveredId = null, selectedId = null, egoOnly = false;
+let maxDegree = 1;
 
 function clusterOf(fp) {
   if (!fp) return 'root';
@@ -16,6 +17,16 @@ function clusterOf(fp) {
     return parts.slice(0, 2).join('/');
   }
   return parts[0] || 'root';
+}
+
+// Graphify html.py:735 sizes by 10 + 30 * deg / max_deg; CFG.nodeRadiusScale maps that onto canvas units.
+function nodeRadius(n) {
+  return (CFG.nodeSizeBase + CFG.nodeSizeSpan * (n.degree || 0) / maxDegree) * CFG.nodeRadiusScale;
+}
+
+// Graphify html.py:741 labels only nodes whose degree reaches a fraction of the maximum.
+function labelEligible(n) {
+  return (n.degree || 0) >= maxDegree * CFG.labelDegreeFraction;
 }
 
 function isDashed(e) {
@@ -55,7 +66,7 @@ function runClusterForceLayout() {
     n.x = cc.x + Math.cos(angle) * rad;
     n.y = cc.y + Math.sin(angle) * rad;
     n.vx = 0; n.vy = 0;
-    n.r = Math.min(15, 5.5 + Math.sqrt(n.degree || 0) * 1.9);
+    n.r = nodeRadius(n);
   }
 
   // Fast deterministic force relaxation (repulsion + edge springs + cluster gravity)
@@ -161,10 +172,11 @@ async function loadAll() {
   }
   clusters = new Map();
   let cIdx = 0;
+  maxDegree = (gr.nodes || []).reduce((m, n) => Math.max(m, n.degree || 0), 1);
   nodes = (gr.nodes || []).map(n => {
     const c = clusterOf(n.file_path);
     if (!clusters.has(c)) { clusters.set(c, PALETTE[cIdx++ % PALETTE.length]); }
-    return { ...n, cluster: c, color: clusters.get(c), x: 0, y: 0, r: 8 };
+    return { ...n, cluster: c, color: clusters.get(c), x: 0, y: 0, r: nodeRadius(n) };
   });
   edges = gr.edges || [];
   byId = new Map(nodes.map(n => [n.id, n]));
@@ -292,7 +304,9 @@ function draw() {
     ctx.fill(); ctx.stroke();
     ctx.globalAlpha = 1.0;
 
-    if (emphasized) visible.push({ n, prio: isSel ? 1000 : ((q && hitQ) ? 500 : (n.degree || 0)) });
+    if (emphasized && (isSel || (focus && focus.has(n.id)) || (q && hitQ) || labelEligible(n))) {
+      visible.push({ n, prio: isSel ? 1000 : ((q && hitQ) ? 500 : (n.degree || 0)) });
+    }
   }
 
   // 4. Collision-free labels (LOD by zoom + AABB overlap check)

@@ -749,7 +749,7 @@ impl McpServer {
                     std::fs::write(&p, org)?;
                     p
                 } else {
-                    let nodes: Vec<RenderNode> = syms
+                    let mut nodes: Vec<RenderNode> = syms
                         .into_iter()
                         .take(60)
                         .map(|s| RenderNode {
@@ -771,6 +771,7 @@ impl McpServer {
                             confidence: e.confidence as f32,
                         })
                         .collect();
+                    sch_render::assign_degrees(&mut nodes, &redges);
                     let svg = render_graph_svg(title, &nodes, &redges);
                     let p = out_dir.join("graph.svg");
                     std::fs::write(&p, svg)?;

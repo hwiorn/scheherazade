@@ -41,6 +41,38 @@ pub(crate) const DASH_OFF: f32 = 4.0;
 const SOLID_EDGE_OPACITY: f32 = 0.75;
 const DASHED_EDGE_OPACITY: f32 = 0.35;
 
+/// Node radius before scaling: `10 + 30 * degree / max_degree` (Graphify `exporters/html.py:735`).
+pub(crate) const NODE_SIZE_BASE: f64 = 10.0;
+pub(crate) const NODE_SIZE_SPAN: f64 = 30.0;
+
+/// A node is labelled only when its degree reaches this share of the maximum degree
+/// (Graphify `exporters/html.py:741`, 15%).
+pub(crate) const LABEL_DEGREE_FRACTION: f64 = 0.15;
+
+/// Maps Graphify's 10..40 node size onto the 960x640 SVG canvas (radius 5..20).
+const SVG_RADIUS_SCALE: f64 = 0.5;
+
+fn node_size(degree: usize, max_degree: usize) -> f64 {
+    NODE_SIZE_BASE + NODE_SIZE_SPAN * degree as f64 / max_degree.max(1) as f64
+}
+
+fn shows_label(degree: usize, max_degree: usize) -> bool {
+    degree as f64 >= max_degree.max(1) as f64 * LABEL_DEGREE_FRACTION
+}
+
+/// Recompute every node's degree from `edges` (edges naming an unknown node are ignored).
+pub fn assign_degrees(nodes: &mut [RenderNode], edges: &[RenderEdge]) {
+    let known: std::collections::HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+    let mut degree: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for e in edges.iter().filter(|e| known.contains(&e.src) && known.contains(&e.dst)) {
+        *degree.entry(e.src).or_default() += 1;
+        *degree.entry(e.dst).or_default() += 1;
+    }
+    for n in nodes {
+        n.degree = degree.get(&n.id).copied().unwrap_or(0);
+    }
+}
+
 impl RenderEdge {
     /// True when the relation is not verified and must be drawn dashed.
     pub fn is_dashed(&self) -> bool {
@@ -103,17 +135,23 @@ pub fn render_graph_svg(title: &str, nodes: &[RenderNode], edges: &[RenderEdge])
         }
     }
 
+    let max_degree = nodes.iter().map(|n| n.degree).max().unwrap_or(0);
     for node in nodes {
         if let Some(&(x, y)) = pos.get(&node.id) {
-            let r = (10 + node.degree.min(14)) as f64;
+            let r = node_size(node.degree, max_degree) * SVG_RADIUS_SCALE;
             svg.push_str(&format!(
                 r##"<circle cx="{x:.1}" cy="{y:.1}" r="{r:.1}" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
-<text x="{:.1}" y="{:.1}" fill="#f8fafc" font-size="11" text-anchor="middle">{}</text>
-"##,
-                x,
-                y + r + 14.0,
-                escape_html(&node.label)
+"##
             ));
+            if shows_label(node.degree, max_degree) {
+                svg.push_str(&format!(
+                    r##"<text x="{:.1}" y="{:.1}" fill="#f8fafc" font-size="11" text-anchor="middle">{}</text>
+"##,
+                    x,
+                    y + r + 14.0,
+                    escape_html(&node.label)
+                ));
+            }
         }
     }
 
@@ -210,6 +248,58 @@ mod tests {
         assert!(lines[0].contains(r#"stroke-opacity="0.75""#), "{}", lines[0]);
         assert!(lines[1].contains(r#"stroke-opacity="0.35""#), "{}", lines[1]);
         assert!(lines[1].contains("<title>calls [INFERRED 1.00]</title>"));
+    }
+
+    fn circle_radii(svg: &str) -> Vec<f64> {
+        svg.lines()
+            .filter(|l| l.starts_with("<circle"))
+            .map(|l| {
+                let r = l.split(r#" r=""#).nth(1).unwrap();
+                r[..r.find('"').unwrap()].parse().unwrap()
+            })
+            .collect()
+    }
+
+    fn node_labels(svg: &str) -> Vec<String> {
+        svg.lines()
+            .filter(|l| l.contains("text-anchor=\"middle\""))
+            .map(|l| l.split('>').nth(1).unwrap().split('<').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn svg_node_radius_grows_linearly_with_degree_share() {
+        let nodes = vec![node(1, "hub", 20), node(2, "mid", 10), node(3, "leaf", 0)];
+        let radii = circle_radii(&render_graph_svg("t", &nodes, &[]));
+        let expect = |deg: f64| (NODE_SIZE_BASE + NODE_SIZE_SPAN * deg / 20.0) * SVG_RADIUS_SCALE;
+        assert_eq!(radii, vec![expect(20.0), expect(10.0), expect(0.0)]);
+        assert!(radii[0] > radii[1] && radii[1] > radii[2]);
+    }
+
+    #[test]
+    fn svg_labels_only_nodes_at_or_above_a_share_of_the_max_degree() {
+        // max degree 20 -> threshold 3.0 : 3 is labelled, 2 is not
+        let nodes = vec![
+            node(1, "hub", 20),
+            node(2, "edge3", 3),
+            node(3, "below2", 2),
+            node(4, "leaf", 1),
+        ];
+        assert_eq!(
+            node_labels(&render_graph_svg("t", &nodes, &[])),
+            vec!["hub", "edge3"]
+        );
+    }
+
+    #[test]
+    fn assign_degrees_counts_both_endpoints_of_every_edge() {
+        let mut nodes = vec![node(1, "a", 0), node(2, "b", 0), node(3, "c", 0)];
+        let edges = vec![edge(1, 2, "EXTRACTED"), edge(1, 3, "INFERRED"), edge(1, 9, "EXTRACTED")];
+        assign_degrees(&mut nodes, &edges);
+        assert_eq!(
+            nodes.iter().map(|n| n.degree).collect::<Vec<_>>(),
+            vec![2, 1, 1]
+        );
     }
 
     #[test]
