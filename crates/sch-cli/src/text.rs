@@ -16,12 +16,20 @@ pub fn symbol_line(path: &str, line: u32, kind: &str, name: &str, id: i64) -> St
     format!("{path}:{line} {kind} {name} #{id}")
 }
 
-/// `truncated: N more` when `shown` of `total` results were returned.
-pub fn truncated_note(total: usize, shown: usize) -> Option<String> {
-    (total > shown).then(|| format!("truncated: {} more", total - shown))
+/// Banner for a clipped result list, placed at the TOP of a response so a clipped answer is never
+/// read as a complete one (Graphify serve.py:1906 `_cut_lines_to_budget`, serve.py:1860). `remedy`
+/// names what returns everything, like serve.py's `token_budget=<full>`; `at_least` marks a total
+/// that is itself a lower bound.
+pub fn truncation_banner(unit: &str, shown: usize, total: usize, at_least: bool, remedy: &str) -> Option<String> {
+    (total > shown).then(|| {
+        let plus = if at_least { "+" } else { "" };
+        format!("[!] TRUNCATED: showing {shown} of {total}{plus} {unit}; {remedy}\n")
+    })
 }
 
-pub fn freshness_note(freshness: &FreshnessEnvelope) -> Option<String> {
+/// `pending:` banner naming files whose edits the index has not absorbed yet, so the answer below
+/// is read as the last indexed snapshot rather than the working tree.
+pub fn pending_banner(freshness: &FreshnessEnvelope) -> Option<String> {
     if !freshness.stale {
         return None;
     }
@@ -32,15 +40,14 @@ pub fn freshness_note(freshness: &FreshnessEnvelope) -> Option<String> {
         .map(String::as_str)
         .collect();
     let extra = freshness.stale_files.len().saturating_sub(shown.len());
-    let mut note = format!("stale: {}", shown.join(", "));
+    let mut note = format!("pending: {}", shown.join(", "));
     if extra > 0 {
         note.push_str(&format!(" (+{extra} more)"));
     }
+    note.push_str("; results describe the indexed snapshot, not these edits\n");
     Some(note)
 }
 
-/// LSP `Location[]` as `path:line:col` (1-based, project-relative), or the explanatory note
-/// when the server has nothing yet.
 pub fn reference_lines(locations: &Value, project_root: &Path) -> Vec<String> {
     let list = locations.as_array().map(Vec::as_slice).unwrap_or(&[]);
     list.iter()
@@ -77,7 +84,7 @@ pub fn clip_to_lines(text: &str, max_bytes: usize) -> &str {
     }
 }
 
-/// One symbol as `explore` presents it.
+/// One matched symbol as `explore` renders it.
 pub struct ExploreSymbol {
     pub id: i64,
     pub path: String,
@@ -87,20 +94,37 @@ pub struct ExploreSymbol {
     pub start_line: u32,
     pub end_line: u32,
     pub body: String,
-    /// `path:line name`, one hop.
-    pub callers: Vec<String>,
+    /// `path:call_site_lines name` rows, `~` after the name for inferred and `?` for ambiguous edges.
+    /// `None` when the caller asked for outgoing edges only.
+    pub callers: Option<Vec<String>>,
     pub callees: Vec<String>,
+    /// Direct callers that live in test files.
+    pub tests: Vec<String>,
+    /// Textual call sites no graph caller accounts for.
+    pub unlinked: Vec<String>,
     pub impact_symbols: usize,
     pub impact_files: usize,
 }
 
+/// One line saying an empty caller list proves nothing, shown once per response.
+const EMPTY_CALLERS_CAVEAT: &str =
+    "note: no callers in the graph is not proof of unused (dynamic dispatch, reflection, macros)\n";
+
 fn relation_lines(sym: &ExploreSymbol) -> String {
     let mut out = String::new();
-    if !sym.callers.is_empty() {
-        out.push_str(&format!("<- {}\n", sym.callers.join(", ")));
+    match &sym.callers {
+        Some(callers) if callers.is_empty() => out.push_str("<- none\n"),
+        Some(callers) => out.push_str(&format!("<- {}\n", callers.join(", "))),
+        None => {}
     }
     if !sym.callees.is_empty() {
         out.push_str(&format!("-> {}\n", sym.callees.join(", ")));
+    }
+    if !sym.tests.is_empty() {
+        out.push_str(&format!("tests: {}\n", sym.tests.join(", ")));
+    }
+    if !sym.unlinked.is_empty() {
+        out.push_str(&format!("unlinked: {}\n", sym.unlinked.join(", ")));
     }
     out
 }
@@ -125,8 +149,8 @@ fn file_header(sym: &ExploreSymbol) -> String {
 const IMPACT_LINE_SYMBOLS: usize = 5;
 /// Longest query echoed in the header.
 const HEADER_QUERY_CHARS: usize = 60;
-/// Room kept for the closing `truncated:` note.
-const NOTE_RESERVE: usize = 120;
+/// Room kept for the truncation banner when the answer does not fit.
+const BANNER_RESERVE: usize = 120;
 
 fn impact_line(symbols: &[ExploreSymbol]) -> String {
     if symbols.is_empty() {
@@ -143,23 +167,30 @@ fn impact_line(symbols: &[ExploreSymbol]) -> String {
     format!("impact (callers, symbols/files): {}\n", parts.join(", "))
 }
 
-/// Render the symbols (best match first) grouped by file, with one-hop relations, a one-line
-/// blast-radius summary and explicit truncation notes. The result never exceeds `budget`
-/// bytes; the impact line is the first thing dropped when space runs out, and the note says so.
-pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: usize) -> String {
+/// What one layout pass produced: the text and what it had to give up to fit.
+struct Layout {
+    text: String,
+    shown: usize,
+    cuts: Vec<&'static str>,
+}
+
+/// Lay symbols out grouped by file (best match first) inside `budget` characters. The first
+/// symbol is the one the query named, so it renders first and its body is clipped before it is
+/// ever dropped (serve.py:1860: seed nodes render first and are never cut).
+fn layout(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: usize) -> Layout {
     let shown_query: String = query.chars().take(HEADER_QUERY_CHARS).collect();
     let head = format!("explore {shown_query:?}: {total_matches} matches\n");
     let mut impact = impact_line(symbols);
-    let mut cuts: Vec<String> = Vec::new();
-    if head.len() + impact.len() + NOTE_RESERVE > budget {
+    let caveat = if symbols.iter().any(|s| s.callers.as_ref().is_some_and(Vec::is_empty)) { EMPTY_CALLERS_CAVEAT } else { "" };
+    let mut cuts: Vec<&'static str> = Vec::new();
+    if head.len() + impact.len() + caveat.len() > budget / 2 && budget != usize::MAX {
         if !impact.is_empty() {
-            cuts.push("impact line dropped".to_string());
+            cuts.push("impact line dropped");
         }
         impact.clear();
     }
-    let avail = budget.saturating_sub(head.len() + impact.len() + NOTE_RESERVE);
+    let avail = budget.saturating_sub(head.len() + impact.len() + caveat.len());
 
-    // Group by file, keeping the rank of each file's best symbol and lines in file order.
     let mut order: Vec<&str> = Vec::new();
     for s in symbols {
         if !order.contains(&s.path.as_str()) {
@@ -167,9 +198,15 @@ pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usi
         }
     }
     let mut ordered: Vec<&ExploreSymbol> = Vec::with_capacity(symbols.len());
-    for path in &order {
+    for (n, path) in order.iter().enumerate() {
         let mut group: Vec<&ExploreSymbol> = symbols.iter().filter(|s| s.path == *path).collect();
         group.sort_by_key(|s| s.start_line);
+        if n == 0
+            && let Some(pos) = group.iter().position(|s| s.id == symbols[0].id)
+        {
+            let seed = group.remove(pos);
+            group.insert(0, seed);
+        }
         ordered.extend(group);
     }
 
@@ -179,7 +216,7 @@ pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usi
     for sym in &ordered {
         let header = if sym.path == last_path { String::new() } else { file_header(sym) };
         let full = format!("{header}{}", symbol_block(sym, &sym.body, ""));
-        if body.len() + full.len() <= avail {
+        if body.len().saturating_add(full.len()) <= avail {
             body.push_str(&full);
             shown += 1;
             last_path = &sym.path;
@@ -196,21 +233,70 @@ pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usi
             body.push_str(&header);
             body.push_str(&symbol_block(sym, clipped, &marker));
             shown += 1;
-            cuts.push("last body cut to fit budget_chars".to_string());
+            cuts.push("last body cut");
+        } else if shown == 0 {
+            // The named symbol never disappears: a pointer to its location is the least it gets.
+            body.push_str(&header);
+            body.push_str(&format!(
+                "{}-{} {} {} #{}\n{marker}",
+                sym.start_line, sym.end_line, sym.kind, sym.name, sym.id
+            ));
+            shown += 1;
+            cuts.push("body cut");
         }
         break;
     }
+    let mut text = head;
+    text.push_str(&body);
+    text.push_str(&impact);
+    text.push_str(caveat);
+    Layout { text, shown, cuts }
+}
 
-    let omitted = total_matches.saturating_sub(shown);
-    if omitted > 0 {
-        cuts.insert(0, format!("{omitted} more symbols not shown"));
+/// Render `explore`: the answer inside `budget` characters, with a banner on top when anything
+/// was left out. `preface` (the pending banner) counts against the budget.
+///
+/// Deviation from serve.py:1860, which keeps its banner outside the budget: `budget_chars` is a
+/// hard ceiling here, so the banner is reserved inside it.
+pub fn render_explore(
+    query: &str,
+    symbols: &[ExploreSymbol],
+    total_matches: usize,
+    budget: usize,
+    preface: &str,
+) -> String {
+    let full = layout(query, symbols, total_matches, usize::MAX);
+    let needed = preface.len() + full.text.len();
+    if needed <= budget && total_matches <= symbols.len() {
+        return format!("{preface}{}", full.text);
     }
-    let mut out = head;
-    out.push_str(&body);
-    out.push_str(&impact);
-    if !cuts.is_empty() {
-        out.push_str(&format!("truncated: {}\n", cuts.join("; ")));
+    let compose = |fit: &Layout| -> String {
+        let mut fixes: Vec<String> = Vec::new();
+        if needed > budget {
+            fixes.push(format!("budget_chars={needed}"));
+        }
+        if total_matches > symbols.len() {
+            fixes.push(format!("max_symbols={total_matches}"));
+        }
+        let detail = if fit.cuts.is_empty() { String::new() } else { format!(" ({})", fit.cuts.join(", ")) };
+        format!(
+            "[!] TRUNCATED: showing {} of {total_matches} symbols{detail}; {} returns all\n",
+            fit.shown,
+            fixes.join(" and ")
+        )
+    };
+    // Lay out once under a guessed banner size, then again under the banner's real size.
+    let mut fit = if needed <= budget {
+        full
+    } else {
+        layout(query, symbols, total_matches, budget.saturating_sub(preface.len() + BANNER_RESERVE))
+    };
+    let mut banner = compose(&fit);
+    if needed > budget {
+        fit = layout(query, symbols, total_matches, budget.saturating_sub(preface.len() + banner.len()));
+        banner = compose(&fit);
     }
+    let out = format!("{preface}{banner}{}", fit.text);
     clip_to_lines(&out, budget).to_string()
 }
 
@@ -229,8 +315,10 @@ mod tests {
             start_line: line,
             end_line: line + body.lines().count() as u32,
             body: body.into(),
-            callers: vec![format!("src/c.rs:{line} caller_of_{name}")],
+            callers: Some(vec![format!("src/c.rs:{line} caller_of_{name}")]),
             callees: vec![],
+            tests: vec![],
+            unlinked: vec![],
             impact_symbols: 2,
             impact_files: 1,
         }
@@ -242,21 +330,24 @@ mod tests {
     }
 
     #[test]
-    fn truncated_note_counts_the_hidden_results() {
-        assert_eq!(truncated_note(25, 20).as_deref(), Some("truncated: 5 more"));
-        assert_eq!(truncated_note(20, 20), None);
+    fn truncation_banner_names_the_remedy_and_marks_lower_bounds() {
+        let banner = truncation_banner("symbols", 20, 25, false, "max_results=25 returns all").unwrap();
+        assert_eq!(banner, "[!] TRUNCATED: showing 20 of 25 symbols; max_results=25 returns all\n");
+        assert!(truncation_banner("lines", 20, 1020, true, "x").unwrap().contains("of 1020+ lines"));
+        assert_eq!(truncation_banner("symbols", 20, 20, false, "x"), None);
     }
 
     #[test]
-    fn stale_note_caps_the_file_list() {
+    fn pending_banner_caps_the_file_list() {
         let fresh = FreshnessEnvelope { stale: false, stale_files: vec![] };
-        assert_eq!(freshness_note(&fresh), None);
+        assert_eq!(pending_banner(&fresh), None);
         let stale = FreshnessEnvelope {
             stale: true,
             stale_files: (0..13).map(|i| format!("f{i}.rs")).collect(),
         };
-        let note = freshness_note(&stale).unwrap();
-        assert!(note.starts_with("stale: f0.rs") && note.ends_with("(+3 more)"), "{note}");
+        let note = pending_banner(&stale).unwrap();
+        assert!(note.starts_with("pending: f0.rs") && note.contains("(+3 more)"), "{note}");
+        assert!(note.contains("indexed snapshot") && note.ends_with('\n'), "{note}");
         assert!(!note.contains("f10.rs"));
     }
 
@@ -288,16 +379,16 @@ mod tests {
             sym(2, "src/a.rs", "alpha", 3, "fn alpha() {}"),
             sym(3, "src/b.rs", "gamma", 2, "fn gamma() {}"),
         ];
-        let out = render_explore("beta", &symbols, 3, 4000);
+        let out = render_explore("beta", &symbols, 3, 4000, "");
         let b = out.find("## src/b.rs rev=0123456789abcdef").unwrap();
         let a = out.find("## src/a.rs").unwrap();
         assert!(b < a, "file of the best match comes first: {out}");
         assert_eq!(out.matches("## src/b.rs").count(), 1, "{out}");
-        assert!(out.find("fn gamma #3").unwrap() < out.find("fn beta #1").unwrap(), "lines in file order: {out}");
+        assert!(out.find("fn beta #1").unwrap() < out.find("fn gamma #3").unwrap(), "the named symbol renders first: {out}");
         assert!(out.contains("<- src/c.rs:10 caller_of_beta"), "{out}");
         assert!(out.contains("impact (callers, symbols/files): beta 2/1, alpha 2/1, gamma 2/1"), "{out}");
         let many: Vec<ExploreSymbol> = (0..8).map(|i| sym(i, "src/a.rs", &format!("s{i}"), i as u32 * 5 + 1, "fn s() {}")).collect();
-        let line = render_explore("s", &many, 8, 4000);
+        let line = render_explore("s", &many, 8, 4000, "");
         assert!(line.contains("s4 2/1, +3 more\n"), "{line}");
         assert!(!out.contains("truncated"), "{out}");
     }
@@ -310,25 +401,59 @@ mod tests {
             sym(2, "src/a.rs", "beta", 300, &big),
         ];
         for budget in [MIN_EXPLORE_BUDGET_CHARS, 700, 1500, 3000] {
-            let out = render_explore("alpha", &symbols, 9, budget);
+            let out = render_explore("alpha", &symbols, 9, budget, "");
             assert!(out.len() <= budget, "budget {budget} exceeded: {}", out.len());
-            assert!(out.contains("truncated:"), "silent cut at {budget}: {out}");
+            assert!(out.starts_with("[!] TRUNCATED: showing "), "banner must lead the answer at {budget}: {out}");
+            assert!(out.contains("max_symbols=9"), "{out}");
+            assert!(out.contains("fn alpha") || out.contains(" alpha #1"), "the seed must survive at {budget}: {out}");
             assert!(out.contains("explore \"alpha\": 9 matches"));
         }
         let long_query = "x".repeat(500);
-        let out = render_explore(&long_query, &symbols, 2, MIN_EXPLORE_BUDGET_CHARS);
+        let out = render_explore(&long_query, &symbols, 2, MIN_EXPLORE_BUDGET_CHARS, "");
         assert!(out.len() <= MIN_EXPLORE_BUDGET_CHARS, "{} chars: {out}", out.len());
-        assert!(out.contains("truncated:"), "{out}");
-        let roomy = render_explore("alpha", &symbols[..1], 1, 20_000);
-        assert!(!roomy.contains("truncated"), "nothing was cut: {roomy}");
+        assert!(out.starts_with("[!] TRUNCATED"), "{out}");
+        let roomy = render_explore("alpha", &symbols[..1], 1, 20_000, "");
+        assert!(!roomy.contains("TRUNCATED"), "nothing was cut: {roomy}");
         assert!(roomy.contains(big.trim_end()));
     }
 
     #[test]
     fn explore_body_cut_points_to_read_ranges() {
         let big = "    let x = 1;\n".repeat(100);
-        let out = render_explore("alpha", &[sym(1, "src/a.rs", "alpha", 5, &big)], 1, 600);
+        let out = render_explore("alpha", &[sym(1, "src/a.rs", "alpha", 5, &big)], 1, 600, "");
         assert!(out.contains("<--body truncated: read_ranges src/a.rs:5-105-->"), "{out}");
         assert!(out.len() <= 600);
+    }
+
+    #[test]
+    fn the_banner_names_the_budget_that_returns_everything_and_that_budget_really_does() {
+        let big = "    let x = 1;\n".repeat(60);
+        let symbols = vec![sym(1, "src/a.rs", "alpha", 1, &big), sym(2, "src/a.rs", "beta", 300, &big)];
+        let cut = render_explore("alpha", &symbols, 2, 900, "");
+        let needed: usize = cut
+            .split("budget_chars=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("banner lacks budget_chars: {cut}"));
+        let all = render_explore("alpha", &symbols, 2, needed, "");
+        assert!(!all.contains("TRUNCATED") && all.contains(" beta #2"), "{all}");
+        assert!(all.len() <= needed);
+    }
+
+    #[test]
+    fn pending_preface_counts_against_the_budget_and_empty_callers_get_one_caveat() {
+        let mut orphan = sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}");
+        orphan.callers = Some(vec![]);
+        let mut other = sym(2, "src/a.rs", "beta", 9, "fn beta() {}");
+        other.callers = Some(vec![]);
+        let out = render_explore("alpha", &[orphan, other], 2, 1500, "pending: a.rs\n");
+        assert!(out.starts_with("pending: a.rs\n"), "{out}");
+        assert_eq!(out.matches("<- none").count(), 2, "{out}");
+        assert_eq!(out.matches("not proof of unused").count(), 1, "{out}");
+        let mut out_only = sym(3, "src/a.rs", "gamma", 1, "fn gamma() {}");
+        out_only.callers = None;
+        let text = render_explore("gamma", &[out_only], 1, 1500, "");
+        assert!(!text.contains("<-"), "{text}");
     }
 }

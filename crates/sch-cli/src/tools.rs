@@ -10,6 +10,8 @@ pub const SERVER_INSTRUCTIONS: &str = "Code navigation over a symbol index. \
 Use explore first: one call returns matching symbols' source, callers, callees and blast radius. \
 Use find_symbol for a bare list of ids and locations, get_symbols_overview for one file, \
 find_referencing_symbols for LSP references, read_ranges for exact lines. \
+explore options: terse rows, to=<symbol> path, fields=a,b over #ids, direction/edge_types/depth. \
+~ inferred and ? ambiguous marks; unlinked = textual calls the graph lacks. \
 line is 1-based, character is a 0-based column. A wrong argument name fails and lists the expected ones. \
 Tools outside SCHEHERAZADE_TOOL_PROFILE (core|edit|full) are refused with the profile to set.";
 
@@ -108,11 +110,17 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "explore",
             tier: ToolProfile::Core,
-            description: "Symbols matching a name, file path or phrase: source, callers, impact.",
+            description: "Symbols by name, path or phrase: source, callers, tests, impact.",
             properties: json!({
                 "query": { "type": "string" },
                 "max_symbols": { "type": "integer" },
-                "budget_chars": { "type": "integer" }
+                "budget_chars": { "type": "integer" },
+                "terse": {},
+                "direction": {},
+                "edge_types": {},
+                "depth": {},
+                "to": {},
+                "fields": {}
             }),
             required: &["query"],
             ops: &[],
@@ -158,7 +166,12 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             name: "analyze_impact",
             tier: ToolProfile::Core,
             description: "Blast radius and cycles of a symbol_id from find_symbol.",
-            properties: json!({ "symbol_id": { "type": "integer" } }),
+            properties: json!({
+                "symbol_id": { "type": "integer" },
+                "depth": {},
+                "direction": {},
+                "edge_types": {}
+            }),
             required: &["symbol_id"],
             ops: &[],
             always_load: false,
@@ -190,7 +203,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "edit_symbol",
             tier: ToolProfile::Edit,
-            description: "Rev-locked, syntax-checked symbol edit: replace, insert or rename.",
+            description: "Rev-locked, syntax-checked symbol edit.",
             properties: json!({
                 "symbol_id": { "type": "integer" },
                 "rev": { "type": "string" },
@@ -228,7 +241,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "locate_and_expand",
             tier: ToolProfile::Full,
-            description: "Two-phase search: action locate returns ids, expand shows context.",
+            description: "Two-phase search: locate returns ids, expand shows context.",
             properties: json!({
                 "action": { "type": "string" },
                 "query": { "type": "string" },
@@ -263,7 +276,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "mason",
             tier: ToolProfile::Full,
-            description: "Mason LSP packages: op status, or ensure a package.",
+            description: "Mason LSP packages.",
             properties: json!({ "package": { "type": "string" } }),
             required: &["op"],
             ops: &[("status", &[]), ("ensure", &["package"])],
@@ -272,7 +285,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "emacs",
             tier: ToolProfile::Full,
-            description: "Emacs bridge: open, magit_status, get_context, ediff_review.",
+            description: "Emacs bridge; op selects the action.",
             properties: json!({
                 "file_path": { "type": "string" },
                 "line": { "type": "integer" },
