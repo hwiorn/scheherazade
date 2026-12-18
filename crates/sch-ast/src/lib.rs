@@ -1,5 +1,6 @@
 pub mod dynamic;
 pub mod routes;
+pub mod xlang;
 
 use anyhow::Result;
 use sch_core::{EdgeKind, SchError, SymbolRecord};
@@ -95,6 +96,10 @@ pub fn extract_file(
                 routes::into_symbols(extraction, file_id, rel_path, deprioritize_weight);
             symbols.extend(route_symbols);
             edge_hints.extend(route_hints);
+            edge_hints.extend(xlang::into_hints(
+                xlang::extract_call_sites(lang, source, Some(tree.root_node())),
+                &symbols,
+            ));
             return Ok(FileExtraction {
                 symbols,
                 edge_hints,
@@ -108,6 +113,8 @@ pub fn extract_file(
         routes::into_symbols(route_extraction, file_id, rel_path, deprioritize_weight);
     fallback.symbols.extend(route_symbols);
     fallback.edge_hints.extend(route_hints);
+    let call_hints = xlang::into_hints(xlang::extract_call_sites(lang, source, None), &fallback.symbols);
+    fallback.edge_hints.extend(call_hints);
     Ok(fallback)
 }
 
