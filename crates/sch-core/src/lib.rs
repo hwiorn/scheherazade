@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub mod sizing;
+
 #[derive(Debug, Error)]
 pub enum SchError {
     #[error("revision conflict on {path}: expected {expected}, found {actual}")]
@@ -175,10 +177,45 @@ pub struct DocLine {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A file the watcher saw change that the index does not reflect yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEdit {
+    pub path: String,
+    /// Milliseconds since the most recent event for this path.
+    pub age_ms: u64,
+    /// True while a sync that started after the last event is running, so the next
+    /// completed sync absorbs the edit.
+    pub indexing: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Whether the index reflects the working tree.
+///
+/// `stale_files` lists only what is wrong (`extract_failed:<path>`, `<indexing_in_progress>`),
+/// never the files a sync successfully refreshed, so it stays small on a cold index.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FreshnessEnvelope {
     pub stale: bool,
     pub stale_files: Vec<String>,
+    /// Files parsed by the sync that produced this envelope.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub synced_files: usize,
+    /// Files whose re-extraction failed; their last good records are kept. Capped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extract_failed: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extract_failed_count: usize,
+    /// Edits seen by the watcher and not yet indexed, oldest first. Capped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_edits: Vec<PendingEdit>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_count: usize,
+    /// Why deletions were not applied (shrink guard), when they were refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions_refused: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

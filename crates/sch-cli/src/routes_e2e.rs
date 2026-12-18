@@ -1,6 +1,6 @@
 //! End-to-end: index a mixed-framework project and read routes back through the store and graph.
 
-use crate::indexer::sync_index_force;
+use crate::indexer::{sync_index_force, sync_paths};
 use sch_core::Config;
 use sch_graph::GraphEngine;
 use sch_store::{RouteStatus, Store};
@@ -86,4 +86,41 @@ fn routes_are_indexed_resolved_prefixed_and_reachable_from_handlers_and_urls() {
         audit_callers.contains(&"POST /users".to_string()),
         "inline handler body calls attach to the route: {audit_callers:?}"
     );
+}
+
+#[test]
+fn a_scoped_sync_keeps_route_bindings_and_route_to_handler_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "src/app.js",
+        "import usersRouter from './routes/users';\nconst app = express();\napp.use('/api', usersRouter);\n",
+    );
+    write(
+        root,
+        "src/routes/users.js",
+        "const router = express.Router();\nfunction listUsers(req, res) {}\nrouter.get('/users', listUsers);\n",
+    );
+    let cfg = Config::for_project(root);
+    let mut store = Store::open(&cfg.db_path).unwrap();
+    sync_index_force(&cfg, &mut store).unwrap();
+    let before = store.route_counts().unwrap();
+    assert_eq!((before.total, before.resolved), (1, 1));
+
+    write(
+        root,
+        "src/routes/users.js",
+        "const router = express.Router();\nfunction listUsers(req, res) { helper(); }\nfunction helper() {}\nrouter.get('/users', listUsers);\n",
+    );
+    sync_paths(&cfg, &mut store, &["src/routes/users.js".to_string()]).unwrap();
+
+    let after = store.route_counts().unwrap();
+    assert_eq!((after.total, after.resolved), (1, 1), "the binding survives a scoped sync");
+    let list = store.get_symbols_by_exact_name("listUsers", 5).unwrap()[0].clone();
+    let routes = store.routes_for_handler(list.id).unwrap();
+    assert_eq!(routes[0].path, "/api/users", "the mount prefix is still applied");
+    let eng = GraphEngine::from_store(&store).unwrap();
+    let names: Vec<String> = eng.callers(list.id, 1).into_iter().map(|n| n.name).collect();
+    assert!(names.contains(&"GET /users".to_string()), "{names:?}");
 }

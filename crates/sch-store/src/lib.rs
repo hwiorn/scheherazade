@@ -151,6 +151,13 @@ where
     }
 }
 
+/// Largest `IN (...)` list sent in one statement, below SQLite's variable limit.
+const SQL_IN_CHUNK: usize = 500;
+
+fn sql_placeholders(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -854,6 +861,208 @@ impl Store {
                  ON CONFLICT(key) DO UPDATE SET value = '0'",
                 [],
             )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The name of every symbol defined in the given files, one entry per symbol.
+    pub fn symbol_names_for_files(&self, paths: &[String]) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for chunk in paths.chunks(SQL_IN_CHUNK) {
+            let sql = format!(
+                "SELECT s.name FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE f.path IN ({})",
+                sql_placeholders(chunk.len())
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                names.push(row?);
+            }
+        }
+        Ok(names)
+    }
+
+    /// `(file path, symbol name)` of every symbol whose extracted edges point into the given
+    /// files: the callers that lose an edge when those files' symbols are replaced.
+    pub fn edge_sources_into_files(&self, paths: &[String]) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for chunk in paths.chunks(SQL_IN_CHUNK) {
+            let sql = format!(
+                "SELECT DISTINCT sf.path, s.name
+                 FROM edges e
+                 JOIN symbols d ON d.id = e.dst_id
+                 JOIN files df ON df.id = d.file_id
+                 JOIN symbols s ON s.id = e.src_id
+                 JOIN files sf ON sf.id = s.file_id
+                 WHERE e.provenance = 'EXTRACTED' AND df.path IN ({})",
+                sql_placeholders(chunk.len())
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every symbol defined in the given files.
+    pub fn symbols_for_files(&self, paths: &[String]) -> Result<Vec<SymbolRecord>> {
+        self.symbols_where("f.path", paths)
+    }
+
+    /// Every symbol with one of the given names, whatever file defines it.
+    pub fn symbols_by_names(&self, names: &[String]) -> Result<Vec<SymbolRecord>> {
+        self.symbols_where("s.name", names)
+    }
+
+    fn symbols_where(&self, column: &str, values: &[String]) -> Result<Vec<SymbolRecord>> {
+        let mut out = Vec::new();
+        for chunk in values.chunks(SQL_IN_CHUNK) {
+            let sql = format!(
+                "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                        s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                        s.is_test, s.deprioritize_weight
+                 FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE {column} IN ({})",
+                sql_placeholders(chunk.len())
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_symbol)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_edge_hint(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEdgeHint> {
+        Ok(StoredEdgeHint {
+            file_path: r.get(0)?,
+            src_name: r.get(1)?,
+            dst_name: r.get(2)?,
+            kind: EdgeKind::from_str_lossy(&r.get::<_, String>(3)?),
+        })
+    }
+
+    /// The edge hints written by the given files.
+    pub fn edge_hints_for_files(&self, paths: &[String]) -> Result<Vec<StoredEdgeHint>> {
+        let mut out = Vec::new();
+        for chunk in paths.chunks(SQL_IN_CHUNK) {
+            let sql = format!(
+                "SELECT f.path, h.src_name, h.dst_name, h.kind
+                 FROM edge_hints h JOIN files f ON f.id = h.file_id
+                 WHERE f.path IN ({})",
+                sql_placeholders(chunk.len())
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_edge_hint)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hints that name one of `names` as their target, bare (`name`) or module-qualified
+    /// (`module::name`): the hints whose resolution can change when a symbol of that name
+    /// appears, disappears or moves.
+    pub fn edge_hints_for_dst_names(&self, names: &[String]) -> Result<Vec<StoredEdgeHint>> {
+        let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for chunk in names.chunks(SQL_IN_CHUNK) {
+            let sql = format!(
+                "SELECT f.path, h.src_name, h.dst_name, h.kind
+                 FROM edge_hints h JOIN files f ON f.id = h.file_id
+                 WHERE h.dst_name IN ({})",
+                sql_placeholders(chunk.len())
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_edge_hint)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, h.src_name, h.dst_name, h.kind
+             FROM edge_hints h JOIN files f ON f.id = h.file_id
+             WHERE h.dst_name LIKE '%::%'",
+        )?;
+        for row in stmt.query_map([], Self::map_edge_hint)? {
+            let hint = row?;
+            if hint
+                .dst_name
+                .rsplit_once("::")
+                .is_some_and(|(_, last)| wanted.contains(last))
+            {
+                out.push(hint);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace the extracted edges that start at `src_ids` with `edges` and mark the graph
+    /// consistent again, in one IMMEDIATE transaction. Communities are left alone.
+    pub fn replace_extracted_edges_from(&mut self, src_ids: &[i64], edges: &[EdgeRecord]) -> Result<()> {
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for chunk in src_ids.chunks(SQL_IN_CHUNK) {
+                let sql = format!(
+                    "DELETE FROM edges WHERE provenance = 'EXTRACTED' AND src_id IN ({})",
+                    sql_placeholders(chunk.len())
+                );
+                tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+            }
+            {
+                let mut ins_edge = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO edges (src_id, dst_id, kind, provenance, confidence)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for e in edges {
+                    ins_edge.execute(params![
+                        e.src_id,
+                        e.dst_id,
+                        e.kind.as_str(),
+                        e.provenance.as_str(),
+                        e.confidence,
+                    ])?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '0')
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Replace all communities in one transaction.
+    pub fn replace_communities(&mut self, communities: &[(i64, i64, f64)]) -> Result<()> {
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM communities", [])?;
+            {
+                let mut ins_comm = tx.prepare_cached(
+                    "INSERT INTO communities (symbol_id, community_id, centrality_score) VALUES (?1, ?2, ?3)",
+                )?;
+                for &(symbol_id, community_id, centrality) in communities {
+                    ins_comm.execute(params![symbol_id, community_id, centrality])?;
+                }
+            }
             tx.commit()?;
             Ok(())
         })

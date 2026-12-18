@@ -339,11 +339,16 @@ mod tests {
 
     #[test]
     fn pending_banner_caps_the_file_list() {
-        let fresh = FreshnessEnvelope { stale: false, stale_files: vec![] };
+        let fresh = FreshnessEnvelope {
+            stale: false,
+            stale_files: vec![],
+            ..Default::default()
+        };
         assert_eq!(pending_banner(&fresh), None);
         let stale = FreshnessEnvelope {
             stale: true,
             stale_files: (0..13).map(|i| format!("f{i}.rs")).collect(),
+            ..Default::default()
         };
         let note = pending_banner(&stale).unwrap();
         assert!(note.starts_with("pending: f0.rs") && note.contains("(+3 more)"), "{note}");
