@@ -88,6 +88,15 @@ scheherazade mason ensure rust-analyzer pyright lua-language-server
 scheherazade mason upgrade rust-analyzer
 scheherazade mason uninstall pyright
 
+# Which installers this host has and which language servers are installable now
+scheherazade mason doctor
+
+# Real-execution coverage: store which functions each test ran, then ask which tests a change needs
+scheherazade --project . coverage collect --runner pytest --python .venv/bin/python -- tests
+scheherazade --project . coverage collect --runner lcov-dir --dir cov --granularity file
+scheherazade --project . coverage tests-for --merge-base origin/main [--fail-on-uncovered]
+scheherazade --project . coverage tests-for --files src/calc.py   # or --symbols <id,id>
+
 # Tree-sitter grammar management (75+ built-in + custom --repo/--rev/--subdir)
 scheherazade treesit status [--dir ~/.emacs.d/tree-sitter]
 scheherazade treesit ensure c java kotlin lua zig
@@ -103,23 +112,37 @@ scheherazade --project . lsp-gateway \
 
 ## MCP Tools
 
-`tools/list` stays small on purpose: the default `core` profile lists 7 tools (about 1.9k characters). Select a larger surface with `SCHEHERAZADE_TOOL_PROFILE`; calling a tool outside the active profile fails with the profile to set.
+`tools/list` stays small on purpose: the default `core` profile lists 8 tools (2,498 characters; `edit` 2,953, `full` 4,694). Select a larger surface with `SCHEHERAZADE_TOOL_PROFILE`; calling a tool outside the active profile fails with the profile to set.
 
 | Tool | Profile | Purpose |
 |---|---|---|
-| `explore` | core | One call: matching symbols' verbatim source grouped by file, one-hop callers/callees, blast-radius counts. `query` is a name, file path or phrase; `max_symbols` (5), `budget_chars` (6000, hard cap). |
-| `find_symbol` | core | Symbol list as `path:line kind name #id` lines (+ `rev` per file); `include_body`, `max_results` (20). |
-| `find_referencing_symbols` | core | LSP references as `path:line:col`; `line` is 1-based, `character` a 0-based column. |
+| `explore` | core | One call: matching symbols' verbatim source grouped by file, one-hop callers/callees, linked tests, blast-radius counts. `query` is a name, file path, phrase, a URL path (`/api/users`) or `METHOD /path`; `max_symbols` (5), `budget_chars` (6000, hard cap). A handler shows `route: GET /api/users (src/routes/users.js:3)`; a URL query prints the route and its handler as `-> file:line name #id`, or `unresolved: <reason>`. The `tests:` line lists `test_id (covered)` rows from coverage runs first (`(covered, stale: collected before HEAD)` when the run predates HEAD), then call-edge tests. |
+| `find_symbol` | core | Symbol list as `path:line kind name #id` lines (+ `rev` per file; handlers add `route:` lines); `include_body`, `max_results` (20). A URL query lists the matching routes. |
+| `find_referencing_symbols` | core | LSP references as `path:line:col` plus graph callers and routes; `line` is 1-based, `character` a 0-based column. The language server may need up to a few minutes on a first call in a large workspace and answers `no references yet` or a partial list meanwhile; retry. |
 | `get_symbols_overview` | core | One file's symbols under its `rev`. |
-| `analyze_impact` | core | Blast radius and cycles for a `symbol_id` (JSON). |
+| `analyze_impact` | core | Blast radius and cycles for a `symbol_id` (JSON: `tests` with covered rows first, `routes`, `unlinked`). |
 | `search_documents` | core | Search indexed Markdown/Org/PDF/Office/HWP lines. |
 | `read_ranges` | core | Exact line ranges of a file. |
-| `edit_symbol` | edit | `op` = `replace` / `insert_before` / `insert_after` (rev-locked, syntax-checked, `text`) or `rename` (LSP). |
-| `query_graph`, `locate_and_expand`, `slim_log`, `index_status`, `render_view` | full | Graph queries, two-phase search, log folding, index stats, SVG/Org/HTML render. |
+| `find_code` | core | ast-grep structural search over rust, python, typescript, tsx, javascript, go, ruby. `pattern` or `rule` (YAML/JSON), `language`, `path` (inside the project root), `max_results` (20), `context`. `op` = `search` (default), `dump` (`code`, `format` cst/ast/pattern) or `test` (`code`, `rule`) to author rules without searching. A bare Rust function signature parses as `function_signature_item`: give the function a body, or use `pattern: {context, selector}` in a rule. |
+| `edit_symbol` | edit | `op` = `replace` / `insert_before` / `insert_after` (rev-locked, syntax-checked, `text`) or `rename` (LSP; returns the workspace edit). |
+| `query_graph`, `locate_and_expand`, `slim_log`, `index_status`, `render_view` | full | Graph queries, two-phase search, log folding, index stats, SVG/Org/HTML render. `index_status` caps every list (`skipped_oversize`, stale files, pending edits) to 10 entries plus a `_count`. |
 | `mason` | full | `op` = `status` / `ensure` (`package`). |
 | `emacs` | full | `op` = `open` / `magit_status` / `get_context` / `ediff_review`. |
 
 `SCHEHERAZADE_TOOL_PROFILE` is `core` (default), `edit` (core + `edit_symbol`) or `full`. List responses carry an explicit `truncated: N more` line when `max_results` cuts them. `--enable-basic-tools` adds `read_file` in any profile.
+
+A one-line `pending:` banner leads an answer when the index lags the working tree: `pending: src/a.rs (1.2s), src/b.rs (30s) (+3 more); extract_failed: x.rs; deletions refused: <why>; synced 40 files; results describe the indexed snapshot, not these edits`.
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `SCHEHERAZADE_TOOL_PROFILE` | `core` (default), `edit` or `full`. |
+| `SCHEHERAZADE_NO_WATCH` | `1` turns the file watcher off; the index then catches up with a tree walk per request. |
+| `SCHEHERAZADE_WATCH_DEBOUNCE_MS` | Quiet time before the watcher syncs pending edits (default 2000, clamped to 100..60000). |
+| `SCHEHERAZADE_INDEX_THREADS` | Indexing workers. The default is sized from the cgroup-aware CPU and memory budget and is at most 4; an explicit value is accepted up to 16. |
+| `SCHEHERAZADE_INSTALL_TIMEOUT_SECS` | Seconds an installer (`mason ensure`, language-server install) may run before it is terminated (default 600). |
+| `SCHEHERAZADE_LSP_INSTALL` | `background` (default; MCP answers `installing, retry` while a missing language server installs) or `blocking` (wait for the install). |
 
 Upgrading from the 21-tool surface: `mason_*` became `mason`, `emacs_*` became `emacs`, `replace_symbol_body` / `insert_*_symbol` / `rename_symbol` became `edit_symbol` (shared `text` argument), `limit` became `max_results`, and the default profile is now `core`.
 
@@ -136,7 +159,9 @@ Upgrading from the 21-tool surface: `mason_*` became `mason`, `emacs_*` became `
 | `sch-lsp` | LSP stdio client + `lsp-gateway` multi-backend multiplexer & diagnostics merger |
 | `sch-emacs` | Bidirectional Unix Domain Socket IPC (`ediff`, context push, jump, pins) |
 | `sch-render` | SVG, Org-mode, and interactive HTML/JS dashboard renderer |
-| `sch-cli` | CLI, MCP stdio server (explore + 14 other tools behind profiles), rayon chunked indexer, 75-lang `treesit` builder |
+| `sch-structural` | ast-grep (`ast-grep-core` 0.36.3) structural search, rule dump and test, path-confined to the project root |
+| `sch-coverage` | Per-test coverage collection (pytest, lcov-dir, command), `tests_for` selection over stored `test_cover` rows |
+| `sch-cli` | CLI, MCP stdio server (explore + 15 other tools behind profiles), rayon chunked indexer, 75-lang `treesit` builder |
 
 ## Local CI & Releases
 
