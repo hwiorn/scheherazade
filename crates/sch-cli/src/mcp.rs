@@ -1,9 +1,9 @@
+use crate::text;
 use crate::tools::{SERVER_INSTRUCTIONS, ToolSpec, catalog};
 use crate::indexer::{read_file_lines_range, sync_index, sync_index_force};
 use anyhow::Result;
 use sch_core::{
-    ToolProfile,
-    Config, EdiffReview, apply_atomic_edit, compute_rev, detect_language, estimate_tokens,
+    Config, EdiffReview, FreshnessEnvelope, SymbolRecord, ToolProfile, apply_atomic_edit, compute_rev, detect_language, estimate_tokens,
     safe_resolve_path, slim_log,
 };
 use sch_emacs::{EmacsBridge, default_socket_path, start_ondemand_http_dashboard};
@@ -14,7 +14,6 @@ use sch_render::{RenderEdge, RenderNode, render_graph_svg, render_org_report};
 use sch_store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -117,6 +116,9 @@ impl McpServer {
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 self.bridge.emit_event(format!("mcp tools/call: {name}"));
                 match self.dispatch_tool(name, args).await {
+                    Ok(Value::String(text)) => Ok(json!({
+                        "content": [{ "type": "text", "text": text }]
+                    })),
                     Ok(val) => Ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string(&shape_response(val)).unwrap_or_default() }]
                     })),
@@ -176,6 +178,50 @@ impl McpServer {
         Ok(())
     }
 
+    /// The verbatim source of `s`, or a marker explaining why it is not returned: already sent in
+    /// this session, over the response budget, or the file changed since the index snapshot.
+    fn symbol_body(
+        &self,
+        store: &Store,
+        s: &SymbolRecord,
+        rev: &str,
+        tool: &str,
+        freshness: &mut FreshnessEnvelope,
+        total_bytes: &mut usize,
+    ) -> Result<String> {
+        if store.is_seen(&self.session_id, s.file_id, rev, s.byte_start, s.byte_end)? {
+            return Ok("<--removed duplicated-->".to_string());
+        }
+        if *total_bytes >= self.config.max_response_bytes {
+            return Ok(format!(
+                "<--budget cap reached: use read_ranges {}:{}-{}-->",
+                s.file_path, s.start_line, s.end_line
+            ));
+        }
+        let raw = std::fs::read_to_string(self.config.project_root.join(&s.file_path))
+            .unwrap_or_default();
+        if rev.is_empty() || compute_rev(raw.as_bytes()) != rev {
+            freshness.stale = true;
+            if !freshness.stale_files.iter().any(|p| p == &s.file_path) {
+                freshness.stale_files.push(s.file_path.clone());
+            }
+            return Ok("<--stale: file changed on disk since index snapshot-->".to_string());
+        }
+        let slice = raw
+            .get(s.byte_start..s.byte_end.min(raw.len()))
+            .unwrap_or("")
+            .to_string();
+        *total_bytes += slice.len();
+        let _ = store.mark_seen(&self.session_id, s.file_id, rev, s.byte_start, s.byte_end);
+        let _ = store.record_savings(
+            &self.session_id,
+            tool,
+            estimate_tokens(&raw),
+            estimate_tokens(&slice),
+        );
+        Ok(slice)
+    }
+
     pub async fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
         self.check_profile(name)?;
         self.validate_args(name, &args)?;
@@ -190,28 +236,23 @@ impl McpServer {
                     let rev = s.get_file(file_path)?.map(|f| f.rev).unwrap_or_default();
                     Ok((syms, rev))
                 })?;
-                if snap_stale {
-                    freshness.stale = true;
-                    if !freshness
-                        .stale_files
-                        .iter()
-                        .any(|s| s == "<indexing_in_progress>")
-                    {
-                        freshness
-                            .stale_files
-                            .push("<indexing_in_progress>".to_string());
-                    }
+                note_snapshot_stale(&mut freshness, snap_stale);
+                let mut out = if syms.is_empty() {
+                    format!("{file_path}: no symbols indexed (path must be project-relative)\n")
+                } else {
+                    format!("{file_path} rev={rev}\n")
+                };
+                for s in syms.iter().take(OVERVIEW_MAX_SYMBOLS) {
+                    out.push_str(&format!(
+                        "{}-{} {} {} #{}\n",
+                        s.start_line, s.end_line, s.kind, s.name, s.id
+                    ));
                 }
-                let summary: Vec<Value> = syms
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "id": s.id, "name": s.name, "kind": s.kind,
-                            "signature": s.signature, "lines": [s.start_line, s.end_line]
-                        })
-                    })
-                    .collect();
-                let returned_str = serde_json::to_string(&summary)?;
+                push_notes(
+                    &mut out,
+                    text::truncated_note(syms.len(), OVERVIEW_MAX_SYMBOLS),
+                    &freshness,
+                );
                 let full_size = std::fs::metadata(self.config.project_root.join(file_path))
                     .map(|m| m.len() as i64 / 4)
                     .unwrap_or(0);
@@ -219,130 +260,52 @@ impl McpServer {
                     &self.session_id,
                     name,
                     full_size,
-                    estimate_tokens(&returned_str),
+                    estimate_tokens(&out),
                 );
-                Ok(
-                    json!({ "file_path": file_path, "rev": rev, "freshness": freshness, "symbols": summary }),
-                )
+                Ok(Value::String(out))
             }
             "find_symbol" => {
                 let query = args["query"].as_str().unwrap_or("");
                 let include_body = args["include_body"].as_bool().unwrap_or(false);
-                let include_seen = args["include_seen"].as_bool().unwrap_or(false);
-                let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+                let limit = max_results_arg(&args);
 
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
                 let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
-                if snap_stale {
-                    freshness.stale = true;
-                    if !freshness
-                        .stale_files
-                        .iter()
-                        .any(|s| s == "<indexing_in_progress>")
-                    {
-                        freshness
-                            .stale_files
-                            .push("<indexing_in_progress>".to_string());
-                    }
-                }
-                let syms = eng.search_symbols_in_snapshot(query, limit);
+                note_snapshot_stale(&mut freshness, snap_stale);
+                let all = eng.search_symbols_in_snapshot(query, usize::MAX);
+                let total = all.len();
 
-                let mut items = Vec::new();
+                let mut out = String::new();
+                let mut revs: Vec<(String, String)> = Vec::new();
                 let mut total_bytes = 0usize;
-                for s in syms {
+                for s in all.iter().take(limit) {
                     let rev = eng.file_rev(s.file_id).unwrap_or_default().to_string();
-                    let callers: Vec<String> = eng
-                        .callers(s.id, 1)
-                        .into_iter()
-                        .take(5)
-                        .map(|c| format!("{} ({}:{})", c.name, c.file_path, c.start_line))
-                        .collect();
-                    let callees: Vec<String> = eng
-                        .callees(s.id, 1)
-                        .into_iter()
-                        .take(5)
-                        .map(|c| format!("{} ({}:{})", c.name, c.file_path, c.start_line))
-                        .collect();
-
-                    let body = if !include_body {
-                        None
-                    } else if !include_seen
-                        && store.is_seen(
-                            &self.session_id,
-                            s.file_id,
+                    out.push_str(&text::symbol_line(
+                        &s.file_path, s.start_line, &s.kind, &s.name, s.id,
+                    ));
+                    out.push('\n');
+                    if include_body {
+                        let body = self.symbol_body(
+                            &store,
+                            s,
                             &rev,
-                            s.byte_start,
-                            s.byte_end,
-                        )?
-                    {
-                        Some("<--removed duplicated-->".to_string())
-                    } else if total_bytes >= self.config.max_response_bytes {
-                        Some(format!(
-                            "<--budget cap reached: use read_ranges {}:{}-{}-->",
-                            s.file_path, s.start_line, s.end_line
-                        ))
-                    } else {
-                        let abs = self.config.project_root.join(&s.file_path);
-                        let raw = std::fs::read_to_string(&abs).unwrap_or_default();
-                        if rev.is_empty() || sch_core::compute_rev(raw.as_bytes()) != rev {
-                            freshness.stale = true;
-                            if !freshness.stale_files.iter().any(|p| p == &s.file_path) {
-                                freshness.stale_files.push(s.file_path.clone());
-                            }
-                            Some(
-                                "<--stale: file changed on disk since index snapshot-->"
-                                    .to_string(),
-                            )
-                        } else {
-                            let slice = raw
-                                .get(s.byte_start..s.byte_end.min(raw.len()))
-                                .unwrap_or("")
-                                .to_string();
-                            total_bytes += slice.len();
-                            let _ = store.mark_seen(
-                                &self.session_id,
-                                s.file_id,
-                                &rev,
-                                s.byte_start,
-                                s.byte_end,
-                            );
-                            let _ = store.record_savings(
-                                &self.session_id,
-                                name,
-                                estimate_tokens(&raw),
-                                estimate_tokens(&slice),
-                            );
-                            Some(slice)
-                        }
-                    };
-
-                    let mut item = json!({
-                        "id": s.id,
-                        "name": s.name,
-                        "fqname": s.fqname,
-                        "kind": s.kind,
-                        "file_path": s.file_path,
-                        "rev": rev,
-                        "lines": [s.start_line, s.end_line],
-                        "signature": s.signature,
-                    });
-                    let mut anchor = serde_json::Map::new();
-                    if !callers.is_empty() {
-                        anchor.insert("callers".to_string(), json!(callers));
+                            name,
+                            &mut freshness,
+                            &mut total_bytes,
+                        )?;
+                        out.push_str(body.trim_end_matches('\n'));
+                        out.push('\n');
                     }
-                    if !callees.is_empty() {
-                        anchor.insert("callees".to_string(), json!(callees));
+                    if !revs.iter().any(|(p, _)| p == &s.file_path) {
+                        revs.push((s.file_path.clone(), rev));
                     }
-                    if !anchor.is_empty() {
-                        item["cot_anchor"] = Value::Object(anchor);
-                    }
-                    if let Some(body) = body {
-                        item["body"] = json!(body);
-                    }
-                    items.push(item);
                 }
-                Ok(json!({ "freshness": freshness, "results": items }))
+                for (path, rev) in &revs {
+                    out.push_str(&format!("rev {path} {rev}\n"));
+                }
+                push_notes(&mut out, text::truncated_note(total, limit), &freshness);
+                Ok(Value::String(out))
             }
             "find_referencing_symbols" => {
                 let rel = args["file_path"].as_str().ok_or_else(|| {
@@ -350,23 +313,35 @@ impl McpServer {
                 })?;
                 let line = args["line"].as_u64().unwrap_or(1) as u32;
                 let ch = args["character"].as_u64().unwrap_or(0) as u32;
+                let limit = max_results_arg(&args);
                 let abs = safe_resolve_path(&self.config.project_root, rel)?;
                 let (_, lang) = detect_language(&abs);
                 let refs = self
                     .lsp_pool
                     .references(&lang, &abs, line.saturating_sub(1), ch)
                     .await?;
-                let mut out = compact_locations(&refs, &self.config.project_root);
-                out["file_path"] = json!(rel);
-                out["lang"] = json!(lang);
-                Ok(out)
+                let positions = text::reference_lines(&refs, &self.config.project_root);
+                let mut out = String::new();
+                if positions.is_empty() {
+                    out.push_str(text::no_references_note());
+                    out.push('\n');
+                }
+                for position in positions.iter().take(limit) {
+                    out.push_str(position);
+                    out.push('\n');
+                }
+                if let Some(note) = text::truncated_note(positions.len(), limit) {
+                    out.push_str(&note);
+                    out.push('\n');
+                }
+                Ok(Value::String(out))
             }
             "query_graph" => {
                 let mode = args["mode"].as_str().unwrap_or("god_nodes");
                 let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
                 let target_id = args["target_id"].as_i64().unwrap_or(0);
                 let depth = args["depth"].as_u64().unwrap_or(2) as usize;
-                let limit = args["limit"].as_u64().unwrap_or(15) as usize;
+                let limit = args["max_results"].as_u64().unwrap_or(15) as usize;
 
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
@@ -478,24 +453,33 @@ impl McpServer {
             }
             "search_documents" => {
                 let query = args["query"].as_str().unwrap_or("");
-                let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+                let limit = max_results_arg(&args);
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
+                let probe = limit + DOC_OVERFLOW_PROBE;
                 let (hits, snap_stale) =
-                    store.with_read_snapshot(|s| s.search_doc_lines(query, limit))?;
-                if snap_stale {
-                    freshness.stale = true;
-                    if !freshness
-                        .stale_files
-                        .iter()
-                        .any(|s| s == "<indexing_in_progress>")
-                    {
-                        freshness
-                            .stale_files
-                            .push("<indexing_in_progress>".to_string());
+                    store.with_read_snapshot(|s| s.search_doc_lines(query, probe))?;
+                note_snapshot_stale(&mut freshness, snap_stale);
+                let mut out = String::new();
+                for hit in hits.iter().take(limit) {
+                    let section = if hit.section_path.is_empty() {
+                        &hit.page_or_sheet
+                    } else {
+                        &hit.section_path
+                    };
+                    out.push_str(&format!("{}:{}", hit.file_path, hit.line_no));
+                    if !section.is_empty() {
+                        out.push_str(&format!(" ({section})"));
                     }
+                    out.push_str(&format!(" {}\n", hit.text.trim()));
                 }
-                Ok(json!({ "freshness": freshness, "hits": hits }))
+                if hits.is_empty() {
+                    out.push_str("no matches\n");
+                }
+                let more = text::truncated_note(hits.len(), limit)
+                    .map(|n| if hits.len() >= probe { format!("{n}+") } else { n });
+                push_notes(&mut out, more, &freshness);
+                Ok(Value::String(out))
             }
             "read_ranges" => {
                 let file_path = args["file_path"].as_str().ok_or_else(|| {
@@ -881,30 +865,32 @@ fn shape_response(mut val: Value) -> Value {
     val
 }
 
-/// Convert an LSP `Location[]` into `path:line:col` strings (1-based, project-relative).
-fn compact_locations(locations: &Value, project_root: &Path) -> Value {
-    let items = locations.as_array().cloned().unwrap_or_default();
-    let refs: Vec<String> = items
-        .iter()
-        .filter_map(|loc| {
-            let uri = loc["uri"].as_str()?;
-            let path = uri.strip_prefix("file://").unwrap_or(uri);
-            let shown = Path::new(path)
-                .strip_prefix(project_root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| path.to_string());
-            let line = loc["range"]["start"]["line"].as_u64()? + 1;
-            let col = loc["range"]["start"]["character"].as_u64()? + 1;
-            Some(format!("{shown}:{line}:{col}"))
-        })
-        .collect();
-    if refs.is_empty() {
-        json!({
-            "references": [],
-            "note": "no references yet: the language server may still be indexing (retry in ~30s), or check that line is 1-based, character a 0-based column on the symbol name, and the file saved"
-        })
-    } else {
-        json!({ "references": refs })
+const OVERVIEW_MAX_SYMBOLS: usize = 100;
+/// Extra document hits fetched past `max_results` so the truncation note can say how many
+/// more exist without loading an unbounded result set.
+const DOC_OVERFLOW_PROBE: usize = 1000;
+
+fn max_results_arg(args: &Value) -> usize {
+    args["max_results"]
+        .as_u64()
+        .map_or(text::DEFAULT_MAX_RESULTS, |n| n as usize)
+}
+
+fn note_snapshot_stale(freshness: &mut FreshnessEnvelope, snap_stale: bool) {
+    if !snap_stale {
+        return;
+    }
+    freshness.stale = true;
+    if !freshness.stale_files.iter().any(|s| s == "<indexing_in_progress>") {
+        freshness.stale_files.push("<indexing_in_progress>".to_string());
+    }
+}
+
+/// Append the truncation and staleness notes that close a text response.
+fn push_notes(out: &mut String, truncated: Option<String>, freshness: &FreshnessEnvelope) {
+    for note in [truncated, text::freshness_note(freshness)].into_iter().flatten() {
+        out.push_str(&note);
+        out.push('\n');
     }
 }
 
@@ -938,30 +924,26 @@ mod tests {
         let cfg = Config::for_project(dir.path());
         let srv = McpServer::new(cfg).await.unwrap();
 
-        // First find_symbol returns body
+        // First find_symbol returns the body
         let r1 = srv
             .dispatch_tool("find_symbol", json!({"query":"beta","include_body":true}))
             .await
             .unwrap();
-        let body1 = r1["results"][0]["body"].as_str().unwrap();
-        assert!(body1.contains("alpha()"));
+        assert!(r1.as_str().unwrap().contains("alpha()"));
 
-        // Second find_symbol with include_seen=false (default) deduplicates
+        // Second find_symbol deduplicates
         let r2 = srv
             .dispatch_tool("find_symbol", json!({"query":"beta","include_body":true}))
             .await
             .unwrap();
-        assert_eq!(
-            r2["results"][0]["body"].as_str().unwrap(),
-            "<--removed duplicated-->"
-        );
+        assert!(r2.as_str().unwrap().contains("<--removed duplicated-->"));
 
         // Document search finds Org line
         let doc = srv
             .dispatch_tool("search_documents", json!({"query":"SQLite"}))
             .await
             .unwrap();
-        assert_eq!(doc["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(doc.as_str().unwrap().lines().filter(|l| l.contains("SQLite")).count(), 1);
     }
 
     async fn fixture_server() -> (tempfile::TempDir, Arc<McpServer>) {
@@ -990,11 +972,26 @@ mod tests {
             .collect()
     }
 
-    /// `(symbol_id, rev)` of the first symbol matching `query`, as an agent would read them.
+    /// `(symbol_id, rev)` of the first symbol matching `query`, read from the text lines an
+    /// agent sees: `path:line kind name #id` and `rev <path> <rev>`.
     async fn symbol_ref(srv: &McpServer, query: &str) -> (i64, String) {
         let found = srv.dispatch_tool("find_symbol", json!({ "query": query })).await.unwrap();
-        let item = &found["results"][0];
-        (item["id"].as_i64().unwrap(), item["rev"].as_str().unwrap().to_string())
+        let text = found.as_str().expect("find_symbol returns text").to_string();
+        let first = text.lines().next().unwrap();
+        let id = first.rsplit_once(" #").unwrap().1.parse().unwrap();
+        let path = first.split(':').next().unwrap();
+        let rev_line = text.lines().find(|l| l.starts_with(&format!("rev {path} "))).unwrap();
+        (id, rev_line.rsplit(' ').next().unwrap().to_string())
+    }
+
+    async fn many_functions_server(count: usize) -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let src: String = (0..count).map(|i| format!("pub fn widget_{i:02}() -> i32 {{ {i} }}\n")).collect();
+        std::fs::write(dir.path().join("src/lib.rs"), src).unwrap();
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Full;
+        (dir, McpServer::new(cfg).await.unwrap())
     }
 
     async fn call_text(srv: &McpServer, name: &str, args: Value) -> String {
@@ -1009,9 +1006,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_output_is_compact_json_without_indentation() {
+    async fn json_tool_output_is_compact_without_indentation() {
         let (_dir, srv) = fixture_server().await;
-        let text = call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        let (id, _) = symbol_ref(&srv, "alpha").await;
+        let text = call_text(&srv, "analyze_impact", json!({"symbol_id": id})).await;
         assert!(!text.contains('\n'), "pretty-printed output wastes tokens: {text}");
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(text, serde_json::to_string(&parsed).unwrap());
@@ -1020,17 +1018,14 @@ mod tests {
     #[tokio::test]
     async fn fresh_index_omits_freshness_envelope() {
         let (_dir, srv) = fixture_server().await;
-        srv.dispatch_tool("find_symbol", json!({"query":"beta"}))
-            .await
-            .unwrap();
-        let val = srv
-            .dispatch_tool("find_symbol", json!({"query":"beta"}))
-            .await
-            .unwrap();
-        let text = call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        let (id, _) = symbol_ref(&srv, "alpha").await;
+        let val = srv.dispatch_tool("analyze_impact", json!({"symbol_id": id})).await.unwrap();
+        let text = call_text(&srv, "analyze_impact", json!({"symbol_id": id})).await;
         let shaped: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(val["freshness"]["stale"], json!(false));
         assert!(shaped.get("freshness").is_none(), "clean freshness must be omitted: {text}");
+        let lines = call_text(&srv, "find_symbol", json!({"query":"alpha"})).await;
+        assert!(!lines.contains("stale"), "clean index adds no stale line: {lines}");
     }
 
     #[tokio::test]
@@ -1047,20 +1042,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_symbol_items_omit_empty_fields() {
+    async fn find_symbol_answers_with_compact_text_lines() {
         let (_dir, srv) = fixture_server().await;
-        let val = srv
-            .dispatch_tool("find_symbol", json!({"query":"alpha"}))
-            .await
-            .unwrap();
-        let item = &val["results"][0];
-        assert!(item.get("body").is_none(), "null body must be omitted: {item}");
-        let anchor = &item["cot_anchor"];
-        for key in ["callers", "callees"] {
-            if let Some(list) = anchor.get(key) {
-                assert!(!list.as_array().unwrap().is_empty(), "empty {key} must be omitted");
-            }
-        }
+        let text = call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
+        let first = text.lines().next().unwrap();
+        assert!(first.starts_with("src/lib.rs:2 ") && first.contains(" beta #"), "{text}");
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "must not be JSON: {text}");
+        let rev_line = text.lines().find(|l| l.starts_with("rev src/lib.rs ")).unwrap();
+        assert_eq!(rev_line.rsplit(' ').next().unwrap().len(), 16, "{text}");
+        assert!(!text.contains("pub fn beta"), "no body unless include_body: {text}");
+
+        let with_body = call_text(&srv, "find_symbol", json!({"query":"beta","include_body":true})).await;
+        assert!(with_body.contains("pub fn beta() -> i32 { alpha() }"), "{with_body}");
+        let again = call_text(&srv, "find_symbol", json!({"query":"beta","include_body":true})).await;
+        assert!(again.contains("<--removed duplicated-->") && !again.contains("pub fn beta"), "{again}");
+    }
+
+    #[tokio::test]
+    async fn find_symbol_caps_results_and_says_how_many_were_cut() {
+        let (_dir, srv) = many_functions_server(25).await;
+        let text = call_text(&srv, "find_symbol", json!({"query":"widget"})).await;
+        assert_eq!(text.lines().filter(|l| l.contains(" widget_")).count(), 20, "{text}");
+        assert!(text.contains("truncated: 5 more"), "{text}");
+        let few = call_text(&srv, "find_symbol", json!({"query":"widget","max_results":3})).await;
+        assert_eq!(few.lines().filter(|l| l.contains(" widget_")).count(), 3, "{few}");
+        assert!(few.contains("truncated: 22 more"), "{few}");
+        let all = call_text(&srv, "find_symbol", json!({"query":"widget","max_results":50})).await;
+        assert!(!all.contains("truncated"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn symbols_overview_lists_text_lines_under_the_file_rev() {
+        let (_dir, srv) = fixture_server().await;
+        let text = call_text(&srv, "get_symbols_overview", json!({"file_path":"src/lib.rs"})).await;
+        let head = text.lines().next().unwrap();
+        assert!(head.starts_with("src/lib.rs rev=") && head.len() == "src/lib.rs rev=".len() + 16, "{text}");
+        assert!(text.contains("1-1 ") && text.contains(" alpha #"), "{text}");
+        assert!(text.contains("2-2 ") && text.contains(" beta #"), "{text}");
+        let empty = call_text(&srv, "get_symbols_overview", json!({"file_path":"src/none.rs"})).await;
+        assert!(empty.contains("no symbols"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn search_documents_answers_with_text_lines_and_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes: String = (0..25).map(|i| format!("* SQLite chapter {i}\n")).collect();
+        std::fs::write(dir.path().join("NOTES.org"), notes).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        let srv = McpServer::new(Config::for_project(dir.path())).await.unwrap();
+        call_text(&srv, "find_symbol", json!({"query":"alpha"})).await; // first call builds the index
+        let text = call_text(&srv, "search_documents", json!({"query":"SQLite"})).await;
+        assert!(text.lines().next().unwrap().starts_with("NOTES.org:"), "{text}");
+        assert!(text.contains("SQLite chapter"), "{text}");
+        assert_eq!(text.lines().filter(|l| l.contains("SQLite chapter")).count(), 20, "{text}");
+        assert!(text.contains("truncated: 5 more"), "{text}");
+        let none = call_text(&srv, "search_documents", json!({"query":"zzzz-absent"})).await;
+        assert!(none.contains("no matches"), "{none}");
     }
 
     #[tokio::test]
@@ -1249,27 +1287,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(empty.contains("allow_empty"), "{empty}");
-    }
-
-    #[test]
-    fn lsp_locations_become_compact_one_based_positions() {
-        let root = std::path::Path::new("/proj");
-        let locations = json!([
-            { "uri": "file:///proj/src/a.rs", "range": { "start": { "line": 9, "character": 4 }, "end": { "line": 9, "character": 10 } } },
-            { "uri": "file:///elsewhere/b.rs", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } } }
-        ]);
-        let out = compact_locations(&locations, root);
-        assert_eq!(out["references"], json!(["src/a.rs:10:5", "/elsewhere/b.rs:1:1"]));
-        assert!(out.get("note").is_none());
-    }
-
-    #[test]
-    fn empty_lsp_result_explains_itself() {
-        let root = std::path::Path::new("/proj");
-        for empty in [json!(null), json!([])] {
-            let out = compact_locations(&empty, root);
-            assert_eq!(out["references"], json!([]));
-            assert!(out["note"].as_str().unwrap().contains("1-based"), "{out}");
-        }
     }
 }

@@ -134,7 +134,8 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             properties: json!({
                 "file_path": { "type": "string" },
                 "line": { "type": "integer" },
-                "character": { "type": "integer" }
+                "character": { "type": "integer" },
+                "max_results": { "type": "integer" }
             }),
             required: &["file_path", "line", "character"],
             ops: &[],

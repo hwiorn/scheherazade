@@ -1,5 +1,6 @@
 mod indexer;
 mod mcp;
+mod text;
 mod tools;
 mod treesit;
 
