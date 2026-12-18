@@ -23,7 +23,7 @@ fn has_index(config: &Config) -> bool {
 }
 
 pub async fn run(
-    config: Config,
+    mut config: Config,
     query: &str,
     budget_chars: Option<u64>,
     no_index: bool,
@@ -32,6 +32,7 @@ pub async fn run(
         eprintln!("scheherazade explore: no index for this project yet (--no-index)");
         return Ok(EXIT_NO_INDEX);
     }
+    config.frozen_index = no_index;
     let mut args = json!({ "query": query });
     if let Some(budget) = budget_chars {
         args["budget_chars"] = Value::from(budget);
@@ -42,9 +43,13 @@ pub async fn run(
         other => other.to_string(),
     };
     print!("{text}");
-    Ok(if text.starts_with(NO_MATCH_PREFIX) {
-        EXIT_NO_MATCH
-    } else {
-        0
-    })
+    Ok(if is_no_match(&text) { EXIT_NO_MATCH } else { 0 })
+}
+
+/// The no-match line is the answer's first line, or its second when a one-line pending banner
+/// comes first; an answer with matches opens with its own header instead.
+fn is_no_match(text: &str) -> bool {
+    text.lines()
+        .take(2)
+        .any(|line| line.starts_with(NO_MATCH_PREFIX))
 }

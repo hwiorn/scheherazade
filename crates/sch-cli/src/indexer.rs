@@ -433,6 +433,7 @@ const STAT_TRUST_GRANULARITY_NS: i64 = 2_000_000_000;
 /// legitimately all go.
 const SHRINK_GUARD_MIN_FILES: usize = 8;
 const IN_PROGRESS: &str = "<indexing_in_progress>";
+const NOT_REFRESHED: &str = "<index not refreshed>";
 
 fn stat_signature_trusted(indexed_at_secs: i64, mtime_ns: i64) -> bool {
     mtime_ns.saturating_add(STAT_TRUST_GRANULARITY_NS)
@@ -569,6 +570,13 @@ fn run_sync(
     opts: SyncOptions,
     scope: Option<&[String]>,
 ) -> Result<FreshnessEnvelope> {
+    if config.frozen_index {
+        return Ok(FreshnessEnvelope {
+            stale: true,
+            stale_files: vec![NOT_REFRESHED.to_string()],
+            ..Default::default()
+        });
+    }
     // A healthy watcher keeps the index current, so a request needs no walk.
     if !opts.bypass_ttl
         && scope.is_none()

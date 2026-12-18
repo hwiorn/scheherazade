@@ -153,3 +153,46 @@ fn a_budget_below_the_minimum_is_an_error_not_an_empty_success() {
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("budget_chars"));
 }
+
+fn add_file_after_indexing(d: &tempfile::TempDir) {
+    std::fs::write(
+        d.path().join("late.py"),
+        "def late_added_fn():\n    return 1\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn no_index_flag_never_walks_or_syncs_the_tree() {
+    let d = indexed_project();
+    add_file_after_indexing(&d);
+    let o = sch(d.path(), &["explore", "late_added_fn", "--no-index"]);
+    assert_eq!(
+        o.status.code(),
+        Some(4),
+        "--no-index must answer from the existing snapshot, not index the new file: {}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn without_the_flag_the_same_new_file_is_synced_and_found() {
+    let d = indexed_project();
+    add_file_after_indexing(&d);
+    let o = sch(d.path(), &["explore", "late_added_fn"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("late_added_fn"));
+}
+
+#[test]
+fn no_index_answers_carry_the_snapshot_caveat() {
+    let d = indexed_project();
+    let o = sch(d.path(), &["explore", "validate_catalog", "--no-index"]);
+    assert_eq!(o.status.code(), Some(0));
+    let printed = stdout(&o);
+    assert!(
+        printed.starts_with("pending: <index not refreshed>"),
+        "{printed}"
+    );
+    assert!(printed.contains("indexed snapshot"), "{printed}");
+}

@@ -249,6 +249,8 @@ pub struct Config {
     pub max_response_bytes: usize,
     pub enable_basic_tools: bool,
     pub deprioritize_patterns: Vec<String>,
+    /// Serve the index as it is: no tree walk and no sync before a read (`explore --no-index`).
+    pub frozen_index: bool,
 }
 
 impl Config {
@@ -274,6 +276,7 @@ impl Config {
                 ".d.ts".to_string(),
                 "fixtures/".to_string(),
             ],
+            frozen_index: false,
         }
     }
 
