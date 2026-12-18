@@ -1,3 +1,4 @@
+mod name_match;
 pub mod routes;
 
 use anyhow::Result;
@@ -197,10 +198,15 @@ impl GraphEngine {
         if limit == 0 {
             return Vec::new();
         }
+        let probe = name_match::NameProbe::new(query);
         let mut hits: Vec<(u32, SymbolRecord)> = self
             .symbols
             .values()
-            .filter_map(|s| name_score(query, s).map(|score| (score, s.clone())))
+            .filter_map(|s| {
+                probe
+                    .score(&s.name, &s.fqname, &s.signature)
+                    .map(|score| (score, s.clone()))
+            })
             .collect();
         hits.sort_by(|(sa, a), (sb, b)| {
             sb.cmp(sa)
@@ -223,15 +229,15 @@ impl GraphEngine {
         if wanted.chars().count() < MIN_SUGGEST_CHARS {
             return None;
         }
-        let allowed = (wanted.chars().count() / 3).max(1);
+        let wanted_len = wanted.chars().count();
+        let allowed = (wanted_len / 3).max(1);
         self.symbols
             .values()
             .filter_map(|s| {
-                let name = squash(&s.name);
-                if name.chars().count().abs_diff(wanted.chars().count()) > allowed {
+                if squashed_len(&s.name).abs_diff(wanted_len) > allowed {
                     return None;
                 }
-                let dist = edit_distance(&wanted, &name);
+                let dist = edit_distance(&wanted, &squash(&s.name));
                 (dist <= allowed).then_some((dist, s))
             })
             .min_by(|(da, a), (db, b)| {
@@ -940,6 +946,14 @@ fn squash(s: &str) -> String {
         .collect()
 }
 
+/// Length of `squash(s)` without building it.
+fn squashed_len(s: &str) -> usize {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .count()
+}
+
 /// Split `snake_case`, `kebab-case` and `camelCase` identifiers into lowercase words.
 fn split_words(s: &str) -> Vec<String> {
     let mut words = Vec::new();
@@ -963,44 +977,6 @@ fn split_words(s: &str) -> Vec<String> {
         words.push(cur);
     }
     words
-}
-
-/// Tiered relevance of `sym` for `query`, or `None` when it does not match at all:
-/// exact name 1000, same name ignoring case and separators 800, qualified (`Type::name`,
-/// `path::name`) 500, name prefix 100, all query words among the name's words 10,
-/// substring of the name 2, substring of the signature or fqname 1.
-fn name_score(query: &str, sym: &SymbolRecord) -> Option<u32> {
-    if sym.name == query {
-        return Some(SCORE_EXACT);
-    }
-    let q = query.to_lowercase();
-    let name = sym.name.to_lowercase();
-    let squashed = squash(query);
-    if !squashed.is_empty() && squashed == squash(&sym.name) {
-        return Some(SCORE_NORMALIZED);
-    }
-    let qualified = q.contains("::") || q.contains('.') || q.contains('/');
-    if qualified {
-        let fq = sym.fqname.to_lowercase();
-        if fq == q || fq.ends_with(&format!("::{q}")) || fq.ends_with(&format!(".{q}")) {
-            return Some(SCORE_QUALIFIED);
-        }
-    }
-    if name.starts_with(&q) {
-        return Some(SCORE_PREFIX);
-    }
-    let q_words = split_words(query);
-    if q_words.len() > 1 || (q_words.len() == 1 && q_words[0] != q) {
-        let name_words = split_words(&sym.name);
-        if !q_words.is_empty() && q_words.iter().all(|w| name_words.contains(w)) {
-            return Some(SCORE_WORDS);
-        }
-    }
-    if name.contains(&q) {
-        return Some(SCORE_NAME_SUBSTRING);
-    }
-    (sym.signature.to_lowercase().contains(&q) || sym.fqname.to_lowercase().contains(&q))
-        .then_some(SCORE_OTHER_SUBSTRING)
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
