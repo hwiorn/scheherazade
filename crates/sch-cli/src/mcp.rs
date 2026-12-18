@@ -143,107 +143,107 @@ impl McpServer {
         let mut tools = vec![
             tool_def(
                 "get_symbols_overview",
-                "Symbol skeleton of a file (id, kind, name, signature, lines) plus file rev. file_path (required).",
+                "Symbol skeleton of a file: id, kind, name, signature, lines, plus file rev.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" } }, "required": ["file_path"] }),
             ),
             tool_def(
                 "find_symbol",
-                "Search symbols. query: name/fqname substring (required). limit: default 10. include_body: return source, default false. include_seen: resend already-sent bodies, default false. Results list id, lines, callers/callees.",
+                "Search symbols by name/fqname substring. Defaults: limit 10, include_body false, include_seen false (true resends bodies already sent). Lists id, lines, callers/callees.",
                 json!({ "type": "object", "properties": { "query": { "type": "string" }, "include_body": { "type": "boolean" }, "include_seen": { "type": "boolean" }, "limit": { "type": "integer" } }, "required": ["query"] }),
             ),
             tool_def(
                 "find_referencing_symbols",
-                "LSP references. file_path, line (1-based), character (0-based column): all required. Returns path:line:col; the first call per language starts the LSP server (slow).",
+                "LSP references at a position; line is 1-based, character a 0-based column. Returns path:line:col. The first call per language starts the server and may need ~30s to index.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" }, "character": { "type": "integer" } }, "required": ["file_path", "line", "character"] }),
             ),
             tool_def(
                 "query_graph",
-                "Graph query. mode: callers|callees|shortest_path|subgraph|god_nodes (required). symbol_id, target_id (shortest_path end), depth (default 2), limit (default 15).",
+                "Graph query. mode: callers|callees|shortest_path|subgraph|god_nodes. target_id ends shortest_path. Defaults: depth 2, limit 15.",
                 json!({ "type": "object", "properties": { "mode": { "type": "string" }, "symbol_id": { "type": "integer" }, "target_id": { "type": "integer" }, "depth": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["mode"] }),
             ),
             tool_def(
                 "analyze_impact",
-                "Blast radius and cycles of a symbol. symbol_id (required), depth, limit.",
+                "Blast radius and cycles of a symbol; symbol_id comes from find_symbol.",
                 json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "depth": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["symbol_id"] }),
             ),
             tool_def(
                 "locate_and_expand",
-                "Two-phase search. action: locate|expand (required). locate: query gives short ids. expand: id gives context; context_lines: lines around.",
+                "Two-phase search. action=locate: query gives short ids. action=expand: id gives context plus context_lines around it.",
                 json!({ "type": "object", "properties": { "action": { "type": "string" }, "query": { "type": "string" }, "id": { "type": "string" }, "context_lines": { "type": "integer" } }, "required": ["action"] }),
             ),
             tool_def(
                 "search_documents",
-                "Search indexed Markdown/Org/PDF/Office/HWP docs. query (required), limit.",
+                "Search indexed Markdown/Org/PDF/Office/HWP docs.",
                 json!({ "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["query"] }),
             ),
             tool_def(
                 "read_ranges",
-                "Read 1-20 line ranges (32 KiB budget). file_path and ranges [[start,end],...] 1-based inclusive: required.",
+                "Read 1-20 line ranges of a file (32 KiB budget); ranges are [[start,end]], 1-based inclusive.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "ranges": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } } }, "required": ["file_path", "ranges"] }),
             ),
             tool_def(
                 "slim_log",
-                "Fold repetitive logs, pin the primary file:line fault first. raw_log (required), max_lines.",
+                "Fold repetitive logs and pin the primary file:line fault first.",
                 json!({ "type": "object", "properties": { "raw_log": { "type": "string" }, "max_lines": { "type": "integer" } }, "required": ["raw_log"] }),
             ),
             tool_def(
                 "replace_symbol_body",
-                "Atomic body replace with rev lock and syntax check. symbol_id, rev (from find_symbol), replacement: required. allow_empty: permit empty.",
+                "Atomic body replace with rev lock and syntax check; symbol_id and rev come from find_symbol. allow_empty permits an empty replacement.",
                 json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "replacement": { "type": "string" }, "allow_empty": { "type": "boolean" } }, "required": ["symbol_id", "rev", "replacement"] }),
             ),
             tool_def(
                 "insert_before_symbol",
-                "Insert code before a symbol (rev lock, syntax check). symbol_id, rev, snippet: required.",
+                "Insert snippet before a symbol (rev lock, syntax check).",
                 json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "snippet": { "type": "string" } }, "required": ["symbol_id", "rev", "snippet"] }),
             ),
             tool_def(
                 "insert_after_symbol",
-                "Insert code after a symbol (rev lock, syntax check). symbol_id, rev, snippet: required.",
+                "Insert snippet after a symbol (rev lock, syntax check).",
                 json!({ "type": "object", "properties": { "symbol_id": { "type": "integer" }, "rev": { "type": "string" }, "snippet": { "type": "string" } }, "required": ["symbol_id", "rev", "snippet"] }),
             ),
             tool_def(
                 "rename_symbol",
-                "LSP cross-file rename. file_path, line (1-based), character (0-based), new_name: required.",
+                "LSP cross-file rename; line is 1-based, character a 0-based column.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" }, "character": { "type": "integer" }, "new_name": { "type": "string" } }, "required": ["file_path", "line", "character", "new_name"] }),
             ),
             tool_def(
                 "mason_status",
-                "Installed mason LSP packages and active pool. No arguments.",
+                "Installed mason LSP packages and active pool.",
                 json!({ "type": "object", "properties": {} }),
             ),
             tool_def(
                 "mason_ensure",
-                "Install/verify a mason LSP package. package (required).",
+                "Install/verify a mason LSP package by registry name.",
                 json!({ "type": "object", "properties": { "package": { "type": "string" } }, "required": ["package"] }),
             ),
             tool_def(
                 "emacs_open",
-                "Open a file in Emacs. file_path (required), line (1-based).",
+                "Open a file at a 1-based line in Emacs.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "line": { "type": "integer" } }, "required": ["file_path"] }),
             ),
             tool_def(
                 "emacs_magit_status",
-                "Open Magit status in Emacs. No arguments.",
+                "Open Magit status in Emacs.",
                 json!({ "type": "object", "properties": {} }),
             ),
             tool_def(
                 "emacs_get_context",
-                "Live Emacs buffer, cursor, region. No arguments.",
+                "Live Emacs buffer, cursor and region.",
                 json!({ "type": "object", "properties": {} }),
             ),
             tool_def(
                 "emacs_ediff_review",
-                "Start an Emacs ediff review. file_path, proposed_content (required), wait_secs.",
+                "Start an Emacs ediff review of proposed_content; wait_secs bounds the wait.",
                 json!({ "type": "object", "properties": { "file_path": { "type": "string" }, "proposed_content": { "type": "string" }, "wait_secs": { "type": "integer" } }, "required": ["file_path", "proposed_content"] }),
             ),
             tool_def(
                 "render_view",
-                "Render the code graph as svg|org|html. format (required), title, open_in_emacs.",
+                "Render the code graph as svg|org|html.",
                 json!({ "type": "object", "properties": { "format": { "type": "string" }, "title": { "type": "string" }, "open_in_emacs": { "type": "boolean" } }, "required": ["format"] }),
             ),
             tool_def(
                 "index_status",
-                "Index stats, token savings, skipped oversize files. No arguments.",
+                "Index stats, token savings, skipped oversize files.",
                 json!({ "type": "object", "properties": {} }),
             ),
         ];
@@ -987,10 +987,10 @@ const CORE_HIDDEN_TOOLS: &[&str] = &[
 const MAX_STALE_FILES_IN_RESPONSE: usize = 10;
 
 /// Size ceiling for the full `tools/list` payload; every tool schema costs context on every turn.
-const FULL_SCHEMA_BUDGET_CHARS: usize = 6000;
+const FULL_SCHEMA_BUDGET_CHARS: usize = 5600;
 
 /// Same ceiling for `ToolProfile::Core`, which drops the Emacs, mason and render tools.
-const CORE_SCHEMA_BUDGET_CHARS: usize = 4500;
+const CORE_SCHEMA_BUDGET_CHARS: usize = 4250;
 
 /// Trim a tool result before it reaches the model: a clean freshness envelope carries no
 /// information, and a stale one is capped so a cold index cannot return the whole file list.
@@ -1037,7 +1037,7 @@ fn compact_locations(locations: &Value, project_root: &Path) -> Value {
     if refs.is_empty() {
         json!({
             "references": [],
-            "note": "no references: check that line is 1-based, character is a 0-based column on the symbol name, and the file is saved"
+            "note": "no references yet: the language server may still be indexing (retry in ~30s), or check that line is 1-based, character a 0-based column on the symbol name, and the file saved"
         })
     } else {
         json!({ "references": refs })
@@ -1246,21 +1246,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn descriptions_name_every_argument_and_the_line_base() {
+    async fn descriptions_state_index_bases_and_defaults() {
         let (_dir, srv) = fixture_server().await;
         for tool in srv.tool_schemas() {
             let name = tool["name"].as_str().unwrap();
             let desc = tool["description"].as_str().unwrap();
-            for key in tool["inputSchema"]["properties"].as_object().unwrap().keys() {
-                assert!(desc.contains(key.as_str()), "{name} description must mention '{key}': {desc}");
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            if props.contains_key("line") && name != "emacs_open" || props.contains_key("character") {
+                assert!(desc.contains("1-based"), "{name} must state the line base: {desc}");
+            }
+            if props.contains_key("character") {
+                assert!(desc.contains("0-based"), "{name} must state the column base: {desc}");
             }
         }
-        let refs = srv
+        let find = srv
             .tool_schemas()
             .into_iter()
-            .find(|t| t["name"] == "find_referencing_symbols")
+            .find(|t| t["name"] == "find_symbol")
             .unwrap();
-        assert!(refs["description"].as_str().unwrap().contains("1-based"));
+        let desc = find["description"].as_str().unwrap();
+        assert!(desc.contains("include_body false"), "body default must be stated: {desc}");
+        assert!(desc.contains("limit 10"), "{desc}");
     }
 
     #[tokio::test]
