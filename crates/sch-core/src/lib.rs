@@ -258,20 +258,54 @@ fn env_u64(key: &str) -> Option<u64> {
     std::env::var(key).ok()?.trim().parse().ok()
 }
 
-/// Which MCP tools `tools/list` exposes. `Core` hides editor and package-manager tools that
-/// an editor-agnostic host never calls, saving their schema tokens on every turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Which MCP tools `tools/list` exposes and `tools/call` accepts. Profiles nest:
+/// `Core` (navigation) is inside `Edit` (plus atomic symbol edits), which is inside `Full`
+/// (plus graph, log, index, mason, Emacs and render tools).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ToolProfile {
-    Full,
+    #[default]
     Core,
+    Edit,
+    Full,
 }
 
 impl ToolProfile {
-    /// `SCHEHERAZADE_TOOL_PROFILE=core` selects `Core`; anything else keeps every tool.
+    pub const ENV_VAR: &'static str = "SCHEHERAZADE_TOOL_PROFILE";
+
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "core" => Ok(Self::Core),
+            "edit" => Ok(Self::Edit),
+            "full" => Ok(Self::Full),
+            other => Err(format!(
+                "{}='{other}' is not a profile; use core|edit|full",
+                Self::ENV_VAR
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Edit => "edit",
+            Self::Full => "full",
+        }
+    }
+
+    /// True when a tool that needs `required` is available under `self`.
+    pub fn includes(self, required: ToolProfile) -> bool {
+        self >= required
+    }
+
+    /// Unset or empty selects `Core`. An invalid value also selects `Core`, but says so on stderr
+    /// because stdout carries the MCP stream.
     pub fn from_env() -> Self {
-        match std::env::var("SCHEHERAZADE_TOOL_PROFILE") {
-            Ok(v) if v.trim().eq_ignore_ascii_case("core") => Self::Core,
-            _ => Self::Full,
+        match std::env::var(Self::ENV_VAR) {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).unwrap_or_else(|e| {
+                eprintln!("scheherazade: {e}; falling back to core");
+                Self::Core
+            }),
+            _ => Self::Core,
         }
     }
 }
@@ -600,6 +634,24 @@ pub fn slim_log(raw: &str, max_lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_profile_parses_known_names_and_rejects_the_rest() {
+        assert_eq!(ToolProfile::parse("core"), Ok(ToolProfile::Core));
+        assert_eq!(ToolProfile::parse(" Edit "), Ok(ToolProfile::Edit));
+        assert_eq!(ToolProfile::parse("FULL"), Ok(ToolProfile::Full));
+        let err = ToolProfile::parse("everything").unwrap_err();
+        assert!(err.contains("SCHEHERAZADE_TOOL_PROFILE") && err.contains("core|edit|full"));
+    }
+
+    #[test]
+    fn tool_profiles_nest_core_inside_edit_inside_full() {
+        assert!(ToolProfile::Full.includes(ToolProfile::Edit));
+        assert!(ToolProfile::Edit.includes(ToolProfile::Core));
+        assert!(!ToolProfile::Core.includes(ToolProfile::Edit));
+        assert!(!ToolProfile::Edit.includes(ToolProfile::Full));
+        assert_eq!(ToolProfile::default(), ToolProfile::Core);
+    }
 
     #[test]
     fn rev_is_deterministic_and_atomic_edit_enforces_lock() {

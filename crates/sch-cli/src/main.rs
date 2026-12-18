@@ -1,5 +1,6 @@
 mod indexer;
 mod mcp;
+mod tools;
 mod treesit;
 
 #[global_allocator]

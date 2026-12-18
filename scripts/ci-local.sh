@@ -39,7 +39,16 @@ MCP_OUT="$(printf '%s\n%s\n' \
   | "$BIN" --project "$TMP_PROJ" mcp)"
 
 echo "$MCP_OUT" | grep -q '"scheherazade"'
-echo "$MCP_OUT" | grep -q '"emacs_ediff_review"'
-echo "$MCP_OUT" | grep -q '"mason_ensure"'
+echo "$MCP_OUT" | grep -q '"find_symbol"'
+if echo "$MCP_OUT" | grep -q '"mason"'; then
+  echo "default profile must not list full-profile tools" >&2
+  exit 1
+fi
+FULL_OUT="$(printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  | SCHEHERAZADE_TOOL_PROFILE=full "$BIN" --project "$TMP_PROJ" mcp)"
+echo "$FULL_OUT" | grep -q '"emacs"'
+echo "$FULL_OUT" | grep -q '"mason"'
 
 echo "==> Local CI PASSED."
