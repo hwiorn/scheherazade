@@ -823,7 +823,8 @@ impl McpServer {
                     .unwrap_or_default();
                 let mut out = json!({ "freshness": freshness, "stats": stats, "savings": savings });
                 if !skipped.is_empty() {
-                    out["skipped_oversize"] = json!(skipped);
+                    out["skipped_oversize_count"] = json!(skipped.len());
+                    out["skipped_oversize"] = json!(&skipped[..skipped.len().min(MAX_STALE_FILES_IN_RESPONSE)]);
                 }
                 Ok(out)
             }
@@ -861,6 +862,15 @@ fn shape_response(mut val: Value) -> Value {
             if total > MAX_STALE_FILES_IN_RESPONSE {
                 files.truncate(MAX_STALE_FILES_IN_RESPONSE);
                 fresh.insert("stale_count".to_string(), json!(total));
+            }
+        }
+        for (list, total_key) in [("pending_edits", "pending_count"), ("extract_failed", "extract_failed_count")] {
+            let Some(items) = fresh.get_mut(list).and_then(Value::as_array_mut) else { continue };
+            let total = items.len();
+            if total > MAX_STALE_FILES_IN_RESPONSE {
+                items.truncate(MAX_STALE_FILES_IN_RESPONSE);
+                let reported = fresh.get(total_key).and_then(Value::as_u64).unwrap_or(0) as usize;
+                fresh.insert(total_key.to_string(), json!(reported.max(total)));
             }
         }
     }
@@ -1849,5 +1859,61 @@ mod tests {
             assert!(out.contains("route: GET /health (config/routes.rb:2) -> unresolved: "), "{tool}: {out}");
             assert!(out.contains("OpsController"), "{tool}: the stored reason: {out}");
         }
+    }
+
+    #[tokio::test]
+    async fn index_status_on_a_cold_3000_file_index_is_bounded_to_two_kilobytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for i in 0..3000 {
+            let padding = if i % 3 == 0 { "// padding padding padding padding\n".repeat(20) } else { String::new() };
+            std::fs::write(dir.path().join(format!("src/file_{i:04}.rs")), format!("{padding}pub fn f{i}() {{}}\n")).unwrap();
+        }
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Full;
+        cfg.max_code_file_bytes = 400;
+        let srv = McpServer::new(cfg).await.unwrap();
+        let text = call_text(&srv, "index_status", json!({})).await;
+        assert!(text.len() <= 2048, "cold index_status is {} bytes: {text}", text.len());
+        let status: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(status["skipped_oversize"].as_array().unwrap().len(), 10, "{text}");
+        assert_eq!(status["skipped_oversize_count"], json!(1000), "{text}");
+        assert_eq!(status["stats"]["files"], json!(2000), "only the files under the size cap are indexed: {text}");
+    }
+
+    #[tokio::test]
+    async fn freshness_lists_are_capped_with_their_totals() {
+        let shaped = shape_response(json!({
+            "freshness": {
+                "stale": true,
+                "stale_files": (0..40).map(|i| format!("f{i}.rs")).collect::<Vec<_>>(),
+                "pending_edits": (0..20).map(|i| json!({"path": format!("p{i}.rs"), "age_ms": i, "indexing": false})).collect::<Vec<_>>(),
+                "pending_count": 55,
+                "extract_failed": (0..20).map(|i| format!("x{i}.rs")).collect::<Vec<_>>(),
+                "extract_failed_count": 31
+            }
+        }));
+        let fresh = &shaped["freshness"];
+        assert_eq!(fresh["stale_files"].as_array().unwrap().len(), 10);
+        assert_eq!(fresh["stale_count"], json!(40));
+        assert_eq!(fresh["pending_edits"].as_array().unwrap().len(), 10);
+        assert_eq!(fresh["pending_count"], json!(55), "the total survives the cut");
+        assert_eq!(fresh["extract_failed"].as_array().unwrap().len(), 10);
+        assert_eq!(fresh["extract_failed_count"], json!(31));
+    }
+
+    #[tokio::test]
+    async fn text_answers_lead_with_the_pending_edits_banner_with_ages() {
+        let (_dir, srv) = fixture_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"alpha"})).await;
+        assert!(!found.starts_with("pending:"), "{found}");
+        let fresh = FreshnessEnvelope {
+            stale: true,
+            pending_edits: vec![sch_core::PendingEdit { path: "src/lib.rs".into(), age_ms: 1500, indexing: false }],
+            pending_count: 1,
+            ..Default::default()
+        };
+        let banner = text::pending_banner(&fresh).unwrap();
+        assert!(banner.starts_with("pending: src/lib.rs (1.5s); "), "{banner}");
     }
 }
