@@ -38,7 +38,7 @@ fn symbol_at(eng: &GraphEngine, rel: &str, line: u32, word: Option<&str>) -> Opt
         .cloned()
 }
 
-fn graph_section(eng: &GraphEngine, target: &SymbolRecord, ev: &Evidence, limit: usize) -> String {
+fn graph_section(root: &std::path::Path, eng: &GraphEngine, target: &SymbolRecord, ev: &Evidence, limit: usize) -> String {
     let mut out = format!("graph #{} {} callers (~ inferred, ? ambiguous):\n", target.id, target.name);
     if ev.callers.is_empty() {
         out.push_str(&format!("none; {EMPTY_CALLERS_CAVEAT}\n"));
@@ -50,7 +50,7 @@ fn graph_section(eng: &GraphEngine, target: &SymbolRecord, ev: &Evidence, limit:
     if ev.callers.len() > limit {
         out.push_str(&format!("+{} more callers (max_results)\n", ev.callers.len() - limit));
     }
-    let tests = test_rows(eng, ev, target.id);
+    let tests = test_rows(root, eng, ev, target.id);
     if !tests.is_empty() {
         out.push_str(&format!("tests: {}\n", tests.join(", ")));
     }
@@ -106,7 +106,7 @@ impl McpServer {
         if let Some(t) = &target {
             let scan = answers::scan_for(&self.config.project_root, &store, &[t])?;
             let ev = answers::evidence(&eng, &scan, t);
-            out.push_str(&graph_section(&eng, t, &ev, limit));
+            out.push_str(&graph_section(&self.config.project_root, &eng, t, &ev, limit));
         }
         let banner = text::truncation_banner(
             "references",
@@ -148,7 +148,7 @@ impl McpServer {
                 json!(format!("TRUNCATED: raise limit to {} to list every affected symbol", impact.as_ref().map_or(0, |i| i.total_affected_symbols))),
             );
         }
-        let tests = test_rows(&eng, &ev, target.id);
+        let tests = test_rows(&self.config.project_root, &eng, &ev, target.id);
         if !tests.is_empty() {
             obj.insert("tests".into(), json!(tests));
         }

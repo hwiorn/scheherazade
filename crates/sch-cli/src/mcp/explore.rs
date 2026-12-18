@@ -278,7 +278,7 @@ impl McpServer {
                 body,
                 callers,
                 callees,
-                tests: cut_rows(test_rows(&eng, &ev, s.id)),
+                tests: cut_rows(test_rows(&self.config.project_root, &eng, &ev, s.id)),
                 unlinked,
                 impact_symbols: affected.len(),
                 impact_files: impact_files.len(),
@@ -362,7 +362,7 @@ impl McpServer {
         for n in eng.callees(target.id, 1) {
             let _ = writeln!(out, "callee {}", node_row(&n));
         }
-        for t in test_rows(eng, &ev, target.id) {
+        for t in test_rows(&self.config.project_root, eng, &ev, target.id) {
             let _ = writeln!(out, "test {t}");
         }
         if ev.shared_name > 0 {

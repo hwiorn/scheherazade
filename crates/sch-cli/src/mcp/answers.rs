@@ -147,12 +147,34 @@ pub(super) fn unlinked_rows(unlinked: &[Hit]) -> Vec<String> {
     rows
 }
 
-/// Direct callers that are tests, as `path:lines name` rows (terse.py:753 `cmd_tests`).
-pub(super) fn test_rows(eng: &GraphEngine, ev: &Evidence, target_id: i64) -> Vec<String> {
+/// First line of a `#[cfg(test)]` item in a Rust file; everything below it is test code by
+/// Rust convention. Graphify's path rules (paths.py:375) cannot see these tests, and the
+/// extractor emits no `mod tests` symbol, so the file is asked directly.
+fn cfg_test_line(root: &Path, rel: &str) -> Option<u32> {
+    if !rel.ends_with(".rs") {
+        return None;
+    }
+    let content = std::fs::read_to_string(root.join(rel)).ok()?;
+    content
+        .lines()
+        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
+        .map(|i| i as u32 + 1)
+}
+
+/// Direct callers that are tests, as `path:lines name` rows (terse.py:753 `cmd_tests`): callers
+/// in test paths, flagged by the extractor, or below a `#[cfg(test)]` line of their file.
+pub(super) fn test_rows(root: &Path, eng: &GraphEngine, ev: &Evidence, target_id: i64) -> Vec<String> {
     let test_ids: Vec<i64> = eng.tests_for(target_id, 1).into_iter().map(|n| n.id).collect();
+    let mut cfg_lines: std::collections::HashMap<String, Option<u32>> = std::collections::HashMap::new();
     ev.callers
         .iter()
-        .filter(|c| test_ids.contains(&c.node.id))
+        .filter(|c| {
+            test_ids.contains(&c.node.id)
+                || cfg_lines
+                    .entry(c.node.file_path.clone())
+                    .or_insert_with(|| cfg_test_line(root, &c.node.file_path))
+                    .is_some_and(|first| c.node.start_line > first)
+        })
         .map(CallerRow::render)
         .collect()
 }

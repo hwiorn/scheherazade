@@ -1360,7 +1360,8 @@ mod tests {
              pub fn runner() -> i32 {\n    validate_args(1)\n}\n\
              pub fn sneaky() -> i32 {\n    wrap!(validate_args (2))\n}\n\
              pub fn dup() -> i32 { 1 }\n\
-             pub fn uses_dup() -> i32 { dup() }\n",
+             pub fn uses_dup() -> i32 { dup() }\n\
+             #[cfg(test)]\nmod tests {\n    #[test]\n    fn inline_check() {\n        super::validate_args(7);\n    }\n}\n",
         )
         .unwrap();
         std::fs::write(dir.path().join("src/other.rs"), "pub fn dup() -> i32 { 2 }\n").unwrap();
@@ -1422,7 +1423,11 @@ mod tests {
             .collect();
         assert!(confidences.contains(&("runner", "inferred")) || confidences.contains(&("runner", "extracted")), "{out}");
         assert!(confidences.contains(&("checks_validation", "inferred")), "{out}");
-        assert_eq!(out["tests"], json!(["tests/it.rs:2 checks_validation~"]), "{out}");
+        assert_eq!(
+            out["tests"],
+            json!(["tests/it.rs:2 checks_validation~", "src/lib.rs:14 inline_check"]),
+            "a tests/ file and a #[cfg(test)] module in a source file: {out}"
+        );
         assert_eq!(out["unlinked"], json!(["src/lib.rs:6"]), "{out}");
         let walk: Value = serde_json::from_str(
             &call_text(&srv, "analyze_impact", json!({"symbol_id": id, "direction":"out"})).await,
