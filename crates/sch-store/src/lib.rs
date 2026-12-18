@@ -938,7 +938,26 @@ impl Store {
         self.symbols_where("s.name", names)
     }
 
+    /// The types and classes (`impl`, `trait`, `class`, `interface`) the given files define:
+    /// what says which type each method of those files belongs to.
+    pub fn container_symbols_for_files(&self, paths: &[String]) -> Result<Vec<SymbolRecord>> {
+        self.symbols_where_filtered(
+            "f.path",
+            paths,
+            "AND s.kind IN ('impl', 'trait', 'class', 'interface')",
+        )
+    }
+
     fn symbols_where(&self, column: &str, values: &[String]) -> Result<Vec<SymbolRecord>> {
+        self.symbols_where_filtered(column, values, "")
+    }
+
+    fn symbols_where_filtered(
+        &self,
+        column: &str,
+        values: &[String],
+        extra: &str,
+    ) -> Result<Vec<SymbolRecord>> {
         let mut out = Vec::new();
         for chunk in values.chunks(SQL_IN_CHUNK) {
             let sql = format!(
@@ -946,7 +965,7 @@ impl Store {
                         s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
                         s.is_test, s.deprioritize_weight
                  FROM symbols s JOIN files f ON f.id = s.file_id
-                 WHERE {column} IN ({})",
+                 WHERE {column} IN ({}) {extra}",
                 sql_placeholders(chunk.len())
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -990,9 +1009,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Hints that name one of `names` as their target, bare (`name`) or module-qualified
-    /// (`module::name`): the hints whose resolution can change when a symbol of that name
-    /// appears, disappears or moves.
+    /// Hints that name one of `names` as their target, bare (`name`) or qualified in any form
+    /// `sch_core::calls` defines (`a::name`, `./x#name`, `self.name`): the hints whose
+    /// resolution can change when a symbol of that name appears, disappears or moves.
     pub fn edge_hints_for_dst_names(&self, names: &[String]) -> Result<Vec<StoredEdgeHint>> {
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
         let mut out = Vec::new();
@@ -1015,15 +1034,11 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT f.path, h.src_name, h.dst_name, h.kind
              FROM edge_hints h JOIN files f ON f.id = h.file_id
-             WHERE h.dst_name LIKE '%::%'",
+             WHERE h.dst_name LIKE '%::%' OR h.dst_name LIKE '%.%' OR h.dst_name LIKE '%#%'",
         )?;
         for row in stmt.query_map([], Self::map_edge_hint)? {
             let hint = row?;
-            if hint
-                .dst_name
-                .rsplit_once("::")
-                .is_some_and(|(_, last)| wanted.contains(last))
-            {
+            if wanted.contains(sch_core::calls::leaf_name(&hint.dst_name)) {
                 out.push(hint);
             }
         }
