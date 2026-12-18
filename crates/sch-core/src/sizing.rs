@@ -19,6 +19,9 @@ const WORKER_BYTES: u64 = 256 * 1024 * 1024;
 const MEMORY_SHARE_PERCENT: u64 = 70;
 /// Largest explicit thread count accepted from the environment (`resolver-pool.ts:205`).
 const MAX_EXPLICIT_THREADS: usize = 16;
+/// Default ceiling for indexing workers: the machine is shared, and measured peak RSS grows with
+/// the thread count (4 threads ~313 MB vs 16 threads ~530 MB on a 3,000-file repo).
+pub const DEFAULT_MAX_THREADS: usize = 4;
 /// cgroup v1 reports "no limit" as a value near `PAGE_COUNTER_MAX`
 /// (`memory-budget.ts:71`).
 const V1_UNLIMITED_FLOOR: u64 = 1 << 60;
@@ -133,14 +136,14 @@ fn explicit_threads(raw: &str) -> Option<usize> {
     Some(n.clamp(1, MAX_EXPLICIT_THREADS))
 }
 
-/// Number of indexing workers. An explicit valid override wins outright. Otherwise the smaller
-/// of half the CPUs (the machine is shared with the editor and other agents) and what the
-/// available memory carries; always at least one.
+/// Number of indexing workers. An explicit valid override wins outright. Otherwise the smallest
+/// of half the CPUs (the machine is shared with the editor and other agents), `DEFAULT_MAX_THREADS`
+/// and what the available memory carries; always at least one.
 pub fn index_threads(res: &Resources, explicit: Option<&str>) -> usize {
     if let Some(n) = explicit.and_then(explicit_threads) {
         return n;
     }
-    let cpu_cap = (res.cpus / 2).max(1);
+    let cpu_cap = (res.cpus / 2).clamp(1, DEFAULT_MAX_THREADS);
     let mem_cap = res.mem_available.map_or(usize::MAX, |m| {
         (m / 100 * MEMORY_SHARE_PERCENT / WORKER_BYTES) as usize
     });
@@ -264,6 +267,14 @@ mod tests {
         assert_eq!(index_threads(&res, None), 4);
         let one = Resources { cpus: 1, mem_available: gib(64) };
         assert_eq!(index_threads(&one, None), 1);
+    }
+
+    #[test]
+    fn default_never_exceeds_four_workers_even_on_a_big_host() {
+        let res = Resources { cpus: 64, mem_available: gib(256) };
+        assert_eq!(index_threads(&res, None), DEFAULT_MAX_THREADS);
+        assert_eq!(DEFAULT_MAX_THREADS, 4);
+        assert_eq!(index_threads(&res, Some("8")), 8, "an explicit override still wins");
     }
 
     #[test]
