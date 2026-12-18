@@ -20,7 +20,13 @@ pub fn symbol_line(path: &str, line: u32, kind: &str, name: &str, id: i64) -> St
 /// read as a complete one (Graphify serve.py:1906 `_cut_lines_to_budget`, serve.py:1860). `remedy`
 /// names what returns everything, like serve.py's `token_budget=<full>`; `at_least` marks a total
 /// that is itself a lower bound.
-pub fn truncation_banner(unit: &str, shown: usize, total: usize, at_least: bool, remedy: &str) -> Option<String> {
+pub fn truncation_banner(
+    unit: &str,
+    shown: usize,
+    total: usize,
+    at_least: bool,
+    remedy: &str,
+) -> Option<String> {
     (total > shown).then(|| {
         let plus = if at_least { "+" } else { "" };
         format!("[!] TRUNCATED: showing {shown} of {total}{plus} {unit}; {remedy}\n")
@@ -181,7 +187,14 @@ fn layout(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: 
     let shown_query: String = query.chars().take(HEADER_QUERY_CHARS).collect();
     let head = format!("explore {shown_query:?}: {total_matches} matches\n");
     let mut impact = impact_line(symbols);
-    let caveat = if symbols.iter().any(|s| s.callers.as_ref().is_some_and(Vec::is_empty)) { EMPTY_CALLERS_CAVEAT } else { "" };
+    let caveat = if symbols
+        .iter()
+        .any(|s| s.callers.as_ref().is_some_and(Vec::is_empty))
+    {
+        EMPTY_CALLERS_CAVEAT
+    } else {
+        ""
+    };
     let mut cuts: Vec<&'static str> = Vec::new();
     if head.len() + impact.len() + caveat.len() > budget / 2 && budget != usize::MAX {
         if !impact.is_empty() {
@@ -214,7 +227,11 @@ fn layout(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: 
     let mut shown = 0usize;
     let mut last_path = "";
     for sym in &ordered {
-        let header = if sym.path == last_path { String::new() } else { file_header(sym) };
+        let header = if sym.path == last_path {
+            String::new()
+        } else {
+            file_header(sym)
+        };
         let full = format!("{header}{}", symbol_block(sym, &sym.body, ""));
         if body.len().saturating_add(full.len()) <= avail {
             body.push_str(&full);
@@ -278,7 +295,11 @@ pub fn render_explore(
         if total_matches > symbols.len() {
             fixes.push(format!("max_symbols={total_matches}"));
         }
-        let detail = if fit.cuts.is_empty() { String::new() } else { format!(" ({})", fit.cuts.join(", ")) };
+        let detail = if fit.cuts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", fit.cuts.join(", "))
+        };
         format!(
             "[!] TRUNCATED: showing {} of {total_matches} symbols{detail}; {} returns all\n",
             fit.shown,
@@ -289,11 +310,21 @@ pub fn render_explore(
     let mut fit = if needed <= budget {
         full
     } else {
-        layout(query, symbols, total_matches, budget.saturating_sub(preface.len() + BANNER_RESERVE))
+        layout(
+            query,
+            symbols,
+            total_matches,
+            budget.saturating_sub(preface.len() + BANNER_RESERVE),
+        )
     };
     let mut banner = compose(&fit);
     if needed > budget {
-        fit = layout(query, symbols, total_matches, budget.saturating_sub(preface.len() + banner.len()));
+        fit = layout(
+            query,
+            symbols,
+            total_matches,
+            budget.saturating_sub(preface.len() + banner.len()),
+        );
         banner = compose(&fit);
     }
     let out = format!("{preface}{banner}{}", fit.text);
@@ -326,14 +357,25 @@ mod tests {
 
     #[test]
     fn symbol_line_is_path_line_kind_name_id() {
-        assert_eq!(symbol_line("src/a.rs", 12, "fn", "alpha", 7), "src/a.rs:12 fn alpha #7");
+        assert_eq!(
+            symbol_line("src/a.rs", 12, "fn", "alpha", 7),
+            "src/a.rs:12 fn alpha #7"
+        );
     }
 
     #[test]
     fn truncation_banner_names_the_remedy_and_marks_lower_bounds() {
-        let banner = truncation_banner("symbols", 20, 25, false, "max_results=25 returns all").unwrap();
-        assert_eq!(banner, "[!] TRUNCATED: showing 20 of 25 symbols; max_results=25 returns all\n");
-        assert!(truncation_banner("lines", 20, 1020, true, "x").unwrap().contains("of 1020+ lines"));
+        let banner =
+            truncation_banner("symbols", 20, 25, false, "max_results=25 returns all").unwrap();
+        assert_eq!(
+            banner,
+            "[!] TRUNCATED: showing 20 of 25 symbols; max_results=25 returns all\n"
+        );
+        assert!(
+            truncation_banner("lines", 20, 1020, true, "x")
+                .unwrap()
+                .contains("of 1020+ lines")
+        );
         assert_eq!(truncation_banner("symbols", 20, 20, false, "x"), None);
     }
 
@@ -351,8 +393,14 @@ mod tests {
             ..Default::default()
         };
         let note = pending_banner(&stale).unwrap();
-        assert!(note.starts_with("pending: f0.rs") && note.contains("(+3 more)"), "{note}");
-        assert!(note.contains("indexed snapshot") && note.ends_with('\n'), "{note}");
+        assert!(
+            note.starts_with("pending: f0.rs") && note.contains("(+3 more)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("indexed snapshot") && note.ends_with('\n'),
+            "{note}"
+        );
         assert!(!note.contains("f10.rs"));
     }
 
@@ -389,10 +437,26 @@ mod tests {
         let a = out.find("## src/a.rs").unwrap();
         assert!(b < a, "file of the best match comes first: {out}");
         assert_eq!(out.matches("## src/b.rs").count(), 1, "{out}");
-        assert!(out.find("fn beta #1").unwrap() < out.find("fn gamma #3").unwrap(), "the named symbol renders first: {out}");
+        assert!(
+            out.find("fn beta #1").unwrap() < out.find("fn gamma #3").unwrap(),
+            "the named symbol renders first: {out}"
+        );
         assert!(out.contains("<- src/c.rs:10 caller_of_beta"), "{out}");
-        assert!(out.contains("impact (callers, symbols/files): beta 2/1, alpha 2/1, gamma 2/1"), "{out}");
-        let many: Vec<ExploreSymbol> = (0..8).map(|i| sym(i, "src/a.rs", &format!("s{i}"), i as u32 * 5 + 1, "fn s() {}")).collect();
+        assert!(
+            out.contains("impact (callers, symbols/files): beta 2/1, alpha 2/1, gamma 2/1"),
+            "{out}"
+        );
+        let many: Vec<ExploreSymbol> = (0..8)
+            .map(|i| {
+                sym(
+                    i,
+                    "src/a.rs",
+                    &format!("s{i}"),
+                    i as u32 * 5 + 1,
+                    "fn s() {}",
+                )
+            })
+            .collect();
         let line = render_explore("s", &many, 8, 4000, "");
         assert!(line.contains("s4 2/1, +3 more\n"), "{line}");
         assert!(!out.contains("truncated"), "{out}");
@@ -407,15 +471,29 @@ mod tests {
         ];
         for budget in [MIN_EXPLORE_BUDGET_CHARS, 700, 1500, 3000] {
             let out = render_explore("alpha", &symbols, 9, budget, "");
-            assert!(out.len() <= budget, "budget {budget} exceeded: {}", out.len());
-            assert!(out.starts_with("[!] TRUNCATED: showing "), "banner must lead the answer at {budget}: {out}");
+            assert!(
+                out.len() <= budget,
+                "budget {budget} exceeded: {}",
+                out.len()
+            );
+            assert!(
+                out.starts_with("[!] TRUNCATED: showing "),
+                "banner must lead the answer at {budget}: {out}"
+            );
             assert!(out.contains("max_symbols=9"), "{out}");
-            assert!(out.contains("fn alpha") || out.contains(" alpha #1"), "the seed must survive at {budget}: {out}");
+            assert!(
+                out.contains("fn alpha") || out.contains(" alpha #1"),
+                "the seed must survive at {budget}: {out}"
+            );
             assert!(out.contains("explore \"alpha\": 9 matches"));
         }
         let long_query = "x".repeat(500);
         let out = render_explore(&long_query, &symbols, 2, MIN_EXPLORE_BUDGET_CHARS, "");
-        assert!(out.len() <= MIN_EXPLORE_BUDGET_CHARS, "{} chars: {out}", out.len());
+        assert!(
+            out.len() <= MIN_EXPLORE_BUDGET_CHARS,
+            "{} chars: {out}",
+            out.len()
+        );
         assert!(out.starts_with("[!] TRUNCATED"), "{out}");
         let roomy = render_explore("alpha", &symbols[..1], 1, 20_000, "");
         assert!(!roomy.contains("TRUNCATED"), "nothing was cut: {roomy}");
@@ -426,14 +504,20 @@ mod tests {
     fn explore_body_cut_points_to_read_ranges() {
         let big = "    let x = 1;\n".repeat(100);
         let out = render_explore("alpha", &[sym(1, "src/a.rs", "alpha", 5, &big)], 1, 600, "");
-        assert!(out.contains("<--body truncated: read_ranges src/a.rs:5-105-->"), "{out}");
+        assert!(
+            out.contains("<--body truncated: read_ranges src/a.rs:5-105-->"),
+            "{out}"
+        );
         assert!(out.len() <= 600);
     }
 
     #[test]
     fn the_banner_names_the_budget_that_returns_everything_and_that_budget_really_does() {
         let big = "    let x = 1;\n".repeat(60);
-        let symbols = vec![sym(1, "src/a.rs", "alpha", 1, &big), sym(2, "src/a.rs", "beta", 300, &big)];
+        let symbols = vec![
+            sym(1, "src/a.rs", "alpha", 1, &big),
+            sym(2, "src/a.rs", "beta", 300, &big),
+        ];
         let cut = render_explore("alpha", &symbols, 2, 900, "");
         let needed: usize = cut
             .split("budget_chars=")
@@ -442,7 +526,10 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or_else(|| panic!("banner lacks budget_chars: {cut}"));
         let all = render_explore("alpha", &symbols, 2, needed, "");
-        assert!(!all.contains("TRUNCATED") && all.contains(" beta #2"), "{all}");
+        assert!(
+            !all.contains("TRUNCATED") && all.contains(" beta #2"),
+            "{all}"
+        );
         assert!(all.len() <= needed);
     }
 

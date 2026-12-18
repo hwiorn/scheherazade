@@ -285,7 +285,10 @@ impl LspPool {
     ) -> Self {
         Self {
             workspace_root,
-            installer: BackgroundInstaller::new(Arc::clone(&mason), DEFAULT_MAX_CONCURRENT_INSTALLS),
+            installer: BackgroundInstaller::new(
+                Arc::clone(&mason),
+                DEFAULT_MAX_CONCURRENT_INSTALLS,
+            ),
             mason,
             install_mode,
             idle_timeout: Duration::from_secs(idle_timeout_secs),
@@ -499,8 +502,13 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
         let counter = work.path().join("runs");
-        let (pool, mason) =
-            pool_with_fake_lua_server(work.path(), tools.path(), &counter, "1", install::InstallMode::Background);
+        let (pool, mason) = pool_with_fake_lua_server(
+            work.path(),
+            tools.path(),
+            &counter,
+            "1",
+            install::InstallMode::Background,
+        );
         let file = work.path().join("a.lua");
 
         let started = std::time::Instant::now();
@@ -508,12 +516,22 @@ mod tests {
             pool.references("lua", &file, 0, 0),
             pool.references("lua", &file, 0, 0)
         );
-        assert!(started.elapsed() < Duration::from_millis(800), "first use blocked for {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "first use blocked for {:?}",
+            started.elapsed()
+        );
         for outcome in [first, second] {
             let err = outcome.unwrap_err();
-            let installing = err.downcast_ref::<install::LspInstalling>().expect("typed installing error");
+            let installing = err
+                .downcast_ref::<install::LspInstalling>()
+                .expect("typed installing error");
             assert_eq!(installing.package, "lua-language-server");
-            assert!(err.to_string().starts_with("installing lua-language-server; retry in ~"), "{err}");
+            assert!(
+                err.to_string()
+                    .starts_with("installing lua-language-server; retry in ~"),
+                "{err}"
+            );
         }
 
         for _ in 0..100 {
@@ -522,14 +540,27 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(mason.find_existing_binary("lua-language-server").is_some(), "background install never finished");
-        assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 1, "one install for two first calls");
+        assert!(
+            mason.find_existing_binary("lua-language-server").is_some(),
+            "background install never finished"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1,
+            "one install for two first calls"
+        );
 
         // The fake server exits immediately, so the call now fails inside the LSP handshake, which proves the
         // pool moved past installation and tried to spawn the installed binary.
         let err = pool.references("lua", &file, 0, 0).await.unwrap_err();
-        assert!(err.downcast_ref::<install::LspInstalling>().is_none(), "{err:#}");
-        assert!(err.downcast_ref::<install::LspInstallFailed>().is_none(), "{err:#}");
+        assert!(
+            err.downcast_ref::<install::LspInstalling>().is_none(),
+            "{err:#}"
+        );
+        assert!(
+            err.downcast_ref::<install::LspInstallFailed>().is_none(),
+            "{err:#}"
+        );
     }
 
     #[allow(clippy::await_holding_lock)] // the spawn guard must span the fake installer run
@@ -539,14 +570,25 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
         let counter = work.path().join("runs");
-        let (pool, mason) =
-            pool_with_fake_lua_server(work.path(), tools.path(), &counter, "0", install::InstallMode::Blocking);
+        let (pool, mason) = pool_with_fake_lua_server(
+            work.path(),
+            tools.path(),
+            &counter,
+            "0",
+            install::InstallMode::Blocking,
+        );
         let err = pool
             .references("lua", &work.path().join("a.lua"), 0, 0)
             .await
             .unwrap_err();
-        assert!(err.downcast_ref::<install::LspInstalling>().is_none(), "{err:#}");
-        assert!(mason.find_existing_binary("lua-language-server").is_some(), "blocking mode must finish the install");
+        assert!(
+            err.downcast_ref::<install::LspInstalling>().is_none(),
+            "{err:#}"
+        );
+        assert!(
+            mason.find_existing_binary("lua-language-server").is_some(),
+            "blocking mode must finish the install"
+        );
     }
 
     #[tokio::test]
@@ -557,6 +599,9 @@ mod tests {
             .references("cobol", &work.path().join("a.cob"), 0, 0)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("no default mason LSP mapping"), "{err:#}");
+        assert!(
+            err.to_string().contains("no default mason LSP mapping"),
+            "{err:#}"
+        );
     }
 }

@@ -8,8 +8,8 @@
 //! (Auryn `get_entities` hydrate, server.py:628, over the `#id`s other answers carry).
 
 use super::answers::{
-    self, CallerRow, Evidence, node_row, parse_direction, parse_edge_kinds, related_rows, suggestion_line,
-    test_rows, unlinked_rows,
+    self, CallerRow, Evidence, node_row, parse_direction, parse_edge_kinds, related_rows,
+    suggestion_line, test_rows, unlinked_rows,
 };
 use super::callsites;
 use super::{McpServer, note_snapshot_stale};
@@ -42,7 +42,17 @@ const AMBIGUOUS_LISTED: usize = 25;
 
 /// Attributes `fields` may name.
 const FIELD_NAMES: [&str; 11] = [
-    "name", "kind", "path", "line", "end_line", "signature", "fqname", "parent", "test", "rev", "source",
+    "name",
+    "kind",
+    "path",
+    "line",
+    "end_line",
+    "signature",
+    "fqname",
+    "parent",
+    "test",
+    "rev",
+    "source",
 ];
 
 /// Symbols for `query`, best first: the symbols of a file when `query` is its path, exact name
@@ -92,7 +102,10 @@ fn by_matching_words(eng: &GraphEngine, query: &str) -> Vec<SymbolRecord> {
 /// `#12 #15` or `#12,#15`: every token an id. Anything else is a name, path or phrase.
 fn id_query(query: &str) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
-    for token in query.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+    for token in query
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+    {
         let id = token.strip_prefix('#')?.parse::<i64>().ok()?;
         if !ids.contains(&id) {
             ids.push(id);
@@ -117,7 +130,10 @@ fn def_row(s: &SymbolRecord) -> String {
 
 /// A reference that did not resolve to exactly one definition: nothing is guessed (terse.py:413
 /// `_resolve_one`), the ambiguous case lists every candidate with its `#id` (Auryn server.py:304).
-fn single_or_refusal(eng: &GraphEngine, reference: &str) -> std::result::Result<SymbolRecord, String> {
+fn single_or_refusal(
+    eng: &GraphEngine,
+    reference: &str,
+) -> std::result::Result<SymbolRecord, String> {
     let mut found = eng.resolve_ref(reference);
     match found.len() {
         1 => Ok(found.remove(0)),
@@ -156,16 +172,28 @@ struct Options {
 
 impl Options {
     fn parse(args: &Value) -> Result<Self> {
-        let budget = args["budget_chars"].as_u64().map_or(DEFAULT_BUDGET_CHARS, |n| n as usize);
+        let budget = args["budget_chars"]
+            .as_u64()
+            .map_or(DEFAULT_BUDGET_CHARS, |n| n as usize);
         if budget < text::MIN_EXPLORE_BUDGET_CHARS {
-            bail!("explore: budget_chars {budget} is below the minimum {}", text::MIN_EXPLORE_BUDGET_CHARS);
+            bail!(
+                "explore: budget_chars {budget} is below the minimum {}",
+                text::MIN_EXPLORE_BUDGET_CHARS
+            );
         }
-        let fields = match args["fields"].as_str().map(str::trim).filter(|f| !f.is_empty()) {
+        let fields = match args["fields"]
+            .as_str()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
             None => None,
             Some(list) => {
                 let names: Vec<String> = list.split(',').map(|f| f.trim().to_lowercase()).collect();
                 if let Some(bad) = names.iter().find(|n| !FIELD_NAMES.contains(&n.as_str())) {
-                    bail!("explore: unknown field '{bad}'; expected a comma-separated subset of: {}", FIELD_NAMES.join(", "));
+                    bail!(
+                        "explore: unknown field '{bad}'; expected a comma-separated subset of: {}",
+                        FIELD_NAMES.join(", ")
+                    );
                 }
                 Some(names)
             }
@@ -173,7 +201,9 @@ impl Options {
         Ok(Self {
             max_symbols: args["max_symbols"]
                 .as_u64()
-                .map_or(DEFAULT_MAX_SYMBOLS, |n| (n as usize).clamp(1, MAX_SYMBOLS_CAP)),
+                .map_or(DEFAULT_MAX_SYMBOLS, |n| {
+                    (n as usize).clamp(1, MAX_SYMBOLS_CAP)
+                }),
             budget,
             terse: args["terse"].as_bool().unwrap_or(false),
             direction: args["direction"]
@@ -182,7 +212,11 @@ impl Options {
                 .transpose()?,
             kinds: parse_edge_kinds(args["edge_types"].as_str())?,
             depth: args["depth"].as_u64().map(|d| d as usize),
-            to: args["to"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from),
+            to: args["to"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from),
             fields,
         })
     }
@@ -228,7 +262,9 @@ impl McpServer {
         };
         if matches.is_empty() {
             let mut out = if missing.is_empty() {
-                format!("no symbols match {query:?}; try a shorter name, a file path, or search_documents\n")
+                format!(
+                    "no symbols match {query:?}; try a shorter name, a file path, or search_documents\n"
+                )
             } else {
                 missing_line(&missing)
             };
@@ -245,7 +281,15 @@ impl McpServer {
             return Ok(Value::String(with_pending(body, &freshness)));
         }
         if let Some(fields) = &opts.fields {
-            let body = self.hydrate_answer(&store, &eng, &matches, &missing, fields, tool, &mut freshness)?;
+            let body = self.hydrate_answer(
+                &store,
+                &eng,
+                &matches,
+                &missing,
+                fields,
+                tool,
+                &mut freshness,
+            )?;
             return Ok(Value::String(with_pending(body, &freshness)));
         }
 
@@ -257,12 +301,16 @@ impl McpServer {
             let rev = eng.file_rev(s.file_id).unwrap_or_default().to_string();
             let body = self.symbol_body(&store, s, &rev, tool, &mut freshness, &mut total_bytes)?;
             let affected = eng.callers(s.id, IMPACT_DEPTH);
-            let impact_files: HashSet<&str> = affected.iter().map(|n| n.file_path.as_str()).collect();
+            let impact_files: HashSet<&str> =
+                affected.iter().map(|n| n.file_path.as_str()).collect();
             let ev = answers::evidence(&eng, &scan, s);
             let (callers, callees) = relation_views(&eng, s, &ev, &opts);
             let mut unlinked = unlinked_rows(&ev.unlinked);
             if ev.shared_name > 0 {
-                unlinked.push(format!("skipped (name shared by {} other definitions)", ev.shared_name));
+                unlinked.push(format!(
+                    "skipped (name shared by {} other definitions)",
+                    ev.shared_name
+                ));
             }
             if ev.partial {
                 unlinked.push("scan partial (byte cap)".to_string());
@@ -311,20 +359,49 @@ impl McpServer {
             let mut source = None;
             for f in fields {
                 match f.as_str() {
-                    "name" => { let _ = write!(out, " name={}", s.name); }
-                    "kind" => { let _ = write!(out, " kind={}", s.kind); }
-                    "path" => { let _ = write!(out, " path={}", s.file_path); }
-                    "line" => { let _ = write!(out, " line={}", s.start_line); }
-                    "end_line" => { let _ = write!(out, " end_line={}", s.end_line); }
-                    "signature" => { let _ = write!(out, " signature={}", s.signature.trim()); }
-                    "fqname" => { let _ = write!(out, " fqname={}", s.fqname); }
+                    "name" => {
+                        let _ = write!(out, " name={}", s.name);
+                    }
+                    "kind" => {
+                        let _ = write!(out, " kind={}", s.kind);
+                    }
+                    "path" => {
+                        let _ = write!(out, " path={}", s.file_path);
+                    }
+                    "line" => {
+                        let _ = write!(out, " line={}", s.start_line);
+                    }
+                    "end_line" => {
+                        let _ = write!(out, " end_line={}", s.end_line);
+                    }
+                    "signature" => {
+                        let _ = write!(out, " signature={}", s.signature.trim());
+                    }
+                    "fqname" => {
+                        let _ = write!(out, " fqname={}", s.fqname);
+                    }
                     "parent" => match s.parent_id {
-                        Some(p) => { let _ = write!(out, " parent=#{p}"); }
+                        Some(p) => {
+                            let _ = write!(out, " parent=#{p}");
+                        }
                         None => out.push_str(" parent=none"),
                     },
-                    "test" => { let _ = write!(out, " test={}", s.is_test); }
-                    "rev" => { let _ = write!(out, " rev={rev}"); }
-                    _ => source = Some(self.symbol_body(store, s, &rev, tool, freshness, &mut total_bytes)?),
+                    "test" => {
+                        let _ = write!(out, " test={}", s.is_test);
+                    }
+                    "rev" => {
+                        let _ = write!(out, " rev={rev}");
+                    }
+                    _ => {
+                        source = Some(self.symbol_body(
+                            store,
+                            s,
+                            &rev,
+                            tool,
+                            freshness,
+                            &mut total_bytes,
+                        )?)
+                    }
                 }
             }
             out.push('\n');
@@ -366,7 +443,11 @@ impl McpServer {
             let _ = writeln!(out, "test {t}");
         }
         if ev.shared_name > 0 {
-            let _ = writeln!(out, "unlinked skipped: name shared by {} other definitions", ev.shared_name);
+            let _ = writeln!(
+                out,
+                "unlinked skipped: name shared by {} other definitions",
+                ev.shared_name
+            );
         } else if ev.unlinked.is_empty() && !ev.partial {
             out.push_str("scan agrees\n");
         } else {
@@ -403,12 +484,22 @@ impl McpServer {
         let scope = if opts.kinds.is_empty() {
             "any edge".to_string()
         } else {
-            opts.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("|")
+            opts.kinds
+                .iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join("|")
         };
         let ends = format!("#{} {} to #{} {}", from.id, from.name, to.id, to.name);
         let Some(hops) = eng.path_between(from.id, to.id, depth, directed, &opts.kinds) else {
-            let way = if directed { "directed" } else { "either direction" };
-            return Ok(format!("no path from {ends} within {depth} hops ({way}, {scope})\n"));
+            let way = if directed {
+                "directed"
+            } else {
+                "either direction"
+            };
+            return Ok(format!(
+                "no path from {ends} within {depth} hops ({way}, {scope})\n"
+            ));
         };
         let called: Vec<&SymbolRecord> = hops
             .iter()
@@ -418,12 +509,21 @@ impl McpServer {
         let scan = answers::scan_for(&self.config.project_root, store, &called)?;
         let mut out = format!("path {ends}: {} hops ({scope})\n", hops.len());
         for hop in &hops {
-            let (Some(a), Some(b)) = (eng.symbol(hop.from_id), eng.symbol(hop.to_id)) else { continue };
+            let (Some(a), Some(b)) = (eng.symbol(hop.from_id), eng.symbol(hop.to_id)) else {
+                continue;
+            };
             let (src, dst) = if hop.reversed { (b, a) } else { (a, b) };
             let site = (hop.kind == EdgeKind::Calls)
                 .then(|| {
-                    let span = callsites::Span { path: src.file_path.clone(), start: src.start_line, end: src.end_line };
-                    scan.hits(&dst.name).iter().find(|h| callsites::sites_in(std::slice::from_ref(h), &span).len() == 1).cloned()
+                    let span = callsites::Span {
+                        path: src.file_path.clone(),
+                        start: src.start_line,
+                        end: src.end_line,
+                    };
+                    scan.hits(&dst.name)
+                        .iter()
+                        .find(|h| callsites::sites_in(std::slice::from_ref(h), &span).len() == 1)
+                        .cloned()
                 })
                 .flatten();
             let (line, detail) = match site {
@@ -444,11 +544,17 @@ impl McpServer {
 
 fn missing_line(ids: &[i64]) -> String {
     let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
-    format!("missing: {} (no such symbol id; ids change when files are re-indexed)\n", list.join(" "))
+    format!(
+        "missing: {} (no such symbol id; ids change when files are re-indexed)\n",
+        list.join(" ")
+    )
 }
 
 fn with_pending(body: String, freshness: &FreshnessEnvelope) -> String {
-    format!("{}{body}", text::pending_banner(freshness).unwrap_or_default())
+    format!(
+        "{}{body}",
+        text::pending_banner(freshness).unwrap_or_default()
+    )
 }
 
 /// Caller and callee rows for `s`: the default 1-hop view with call sites, or the related-style
@@ -473,7 +579,10 @@ fn relation_views(
             .unwrap_or_default()
     };
     let callers = (direction != Direction::Out).then(|| walk(Direction::In));
-    let callees = if direction == Direction::In { Vec::new() } else { walk(Direction::Out) };
+    let callees = if direction == Direction::In {
+        Vec::new()
+    } else {
+        walk(Direction::Out)
+    };
     (callers, callees)
 }
-

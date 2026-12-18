@@ -41,19 +41,30 @@ fn read_tail(f: &mut fs::File, max: u64) -> String {
 }
 
 /// Runs `argv` in `cwd`; stdout and stderr go to temp files (bounded when read back).
-pub fn run_argv(argv: &[String], cwd: &Path, env: &[(String, String)], timeout: Duration) -> Result<RunResult> {
+pub fn run_argv(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Result<RunResult> {
     let (prog, args) = argv.split_first().ok_or_else(|| anyhow!("empty command"))?;
     let tmp = tempfile::tempdir().context("create temp dir for runner output")?;
     let (op, ep) = (tmp.path().join("out"), tmp.path().join("err"));
     let (out, err) = (fs::File::create(&op)?, fs::File::create(&ep)?);
     let mut cmd = Command::new(prog);
-    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(out).stderr(err);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err);
     for (k, v) in env {
         cmd.env(k, v);
     }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd.spawn().with_context(|| format!("failed to start `{prog}`"))?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to start `{prog}`"))?;
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -73,13 +84,22 @@ pub fn run_argv(argv: &[String], cwd: &Path, env: &[(String, String)], timeout: 
     if tail.trim().is_empty() {
         tail = read_tail(&mut of, TAIL_BYTES);
     }
-    Ok(RunResult { code: status.code(), stdout, tail: tail.trim().to_string() })
+    Ok(RunResult {
+        code: status.code(),
+        stdout,
+        tail: tail.trim().to_string(),
+    })
 }
 
 fn read_bounded(path: &Path) -> Result<String> {
-    let len = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?.len();
+    let len = fs::metadata(path)
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .len();
     if len > MAX_COVERAGE_BYTES {
-        bail!("{} is {len} bytes, over the {MAX_COVERAGE_BYTES} byte limit", path.display());
+        bail!(
+            "{} is {len} bytes, over the {MAX_COVERAGE_BYTES} byte limit",
+            path.display()
+        );
     }
     fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
@@ -95,7 +115,9 @@ pub fn check_runs(runner: &str, listed: usize, failed: usize) -> Result<()> {
         bail!("{runner}: the runner lists no tests");
     }
     if failed > 5.max(listed / 2) {
-        bail!("{runner}: {failed} of {listed} tests failed -- is this the environment the tests run in?");
+        bail!(
+            "{runner}: {failed} of {listed} tests failed -- is this the environment the tests run in?"
+        );
     }
     Ok(())
 }
@@ -109,7 +131,9 @@ pub fn collect_lcov_dir(dir: &Path, granularity: Granularity) -> Result<Vec<Test
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.starts_with('.'))
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
         })
         .collect();
     entries.sort();
@@ -125,10 +149,18 @@ pub fn collect_lcov_dir(dir: &Path, granularity: Granularity) -> Result<Vec<Test
             .ok_or_else(|| anyhow!("{}: test name is not valid UTF-8", p.display()))?
             .to_string();
         if !seen.insert(id.clone()) {
-            bail!("{}: two coverage files name the same test `{id}`", dir.display());
+            bail!(
+                "{}: two coverage files name the same test `{id}`",
+                dir.display()
+            );
         }
         let files = parse_auto(&read_bounded(&p)?).with_context(|| p.display().to_string())?;
-        out.push(TestCoverage { test_file: test_file_of(&id), test_id: id, granularity, files });
+        out.push(TestCoverage {
+            test_file: test_file_of(&id),
+            test_id: id,
+            granularity,
+            files,
+        });
     }
     Ok(out)
 }
@@ -148,26 +180,52 @@ pub fn collect_pytest(o: &PytestOpts) -> Result<Vec<TestCoverage>> {
     let tmp = tempfile::tempdir().context("create temp dir for pytest coverage")?;
     let data = tmp.path().join(".coverage");
     let env = vec![
-        ("COVERAGE_FILE".to_string(), data.to_string_lossy().into_owned()),
+        (
+            "COVERAGE_FILE".to_string(),
+            data.to_string_lossy().into_owned(),
+        ),
         ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
     ];
-    let mut argv: Vec<String> = [&o.python[..], "-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test", "--cov-report=", "-q"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut argv: Vec<String> = [
+        &o.python[..],
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "--cov=.",
+        "--cov-context=test",
+        "--cov-report=",
+        "-q",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     argv.extend(o.args.iter().cloned());
     let run = run_argv(&argv, &o.cwd, &env, o.timeout)?;
     match run.code {
         Some(0) | Some(1) => {}
         Some(5) => bail!("pytest collected no tests"),
-        c => bail!("pytest exited with code {}: {}", c.map_or("signal".into(), |c| c.to_string()), run.tail),
+        c => bail!(
+            "pytest exited with code {}: {}",
+            c.map_or("signal".into(), |c| c.to_string()),
+            run.tail
+        ),
     }
     if !data.exists() {
         bail!("pytest wrote no coverage (is pytest-cov installed?)");
     }
     let json = tmp.path().join("cov.json");
     let rep = run_argv(
-        &[o.python.clone(), "-m".into(), "coverage".into(), "json".into(), "--show-contexts".into(), "-q".into(), "-o".into(), json.to_string_lossy().into_owned()],
+        &[
+            o.python.clone(),
+            "-m".into(),
+            "coverage".into(),
+            "json".into(),
+            "--show-contexts".into(),
+            "-q".into(),
+            "-o".into(),
+            json.to_string_lossy().into_owned(),
+        ],
         &o.cwd,
         &env,
         o.timeout,
@@ -177,11 +235,18 @@ pub fn collect_pytest(o: &PytestOpts) -> Result<Vec<TestCoverage>> {
     }
     let per_test = parse_pytest_contexts(&read_bounded(&json)?)?;
     if per_test.is_empty() {
-        bail!("pytest ran but coverage.py recorded no per-test contexts (is --cov-context=test honoured?)");
+        bail!(
+            "pytest ran but coverage.py recorded no per-test contexts (is --cov-context=test honoured?)"
+        );
     }
     Ok(per_test
         .into_iter()
-        .map(|(id, files)| TestCoverage { test_file: test_file_of(&id), test_id: id, granularity: Granularity::Test, files })
+        .map(|(id, files)| TestCoverage {
+            test_file: test_file_of(&id),
+            test_id: id,
+            granularity: Granularity::Test,
+            files,
+        })
         .collect())
 }
 
@@ -198,7 +263,10 @@ pub struct CommandOpts {
 
 fn substitute(argv: &[String], id: &str, out: &Path) -> Vec<String> {
     argv.iter()
-        .map(|a| a.replace("{id}", id).replace("{coverage_out}", &out.to_string_lossy()))
+        .map(|a| {
+            a.replace("{id}", id)
+                .replace("{coverage_out}", &out.to_string_lossy())
+        })
         .collect()
 }
 
@@ -208,10 +276,19 @@ fn substitute(argv: &[String], id: &str, out: &Path) -> Vec<String> {
 pub fn collect_command(o: &CommandOpts) -> Result<Vec<TestCoverage>> {
     let listed = run_argv(&o.list, &o.cwd, &[], o.timeout)?;
     if listed.code != Some(0) {
-        bail!("list command exited with code {}: {}", listed.code.map_or("signal".into(), |c| c.to_string()), listed.tail);
+        bail!(
+            "list command exited with code {}: {}",
+            listed.code.map_or("signal".into(), |c| c.to_string()),
+            listed.tail
+        );
     }
     let mut ids: Vec<String> = Vec::new();
-    for l in listed.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for l in listed
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
         if !ids.iter().any(|i| i == l) {
             ids.push(l.to_string());
         }
@@ -235,8 +312,14 @@ pub fn collect_command(o: &CommandOpts) -> Result<Vec<TestCoverage>> {
             }
             continue;
         }
-        let files: FileCoverage = parse_auto(&read_bounded(&cov_path)?).with_context(|| format!("coverage of `{id}`"))?;
-        out.push(TestCoverage { test_file: test_file_of(id), test_id: id.clone(), granularity: o.granularity, files });
+        let files: FileCoverage =
+            parse_auto(&read_bounded(&cov_path)?).with_context(|| format!("coverage of `{id}`"))?;
+        out.push(TestCoverage {
+            test_file: test_file_of(id),
+            test_id: id.clone(),
+            granularity: o.granularity,
+            files,
+        });
     }
     check_runs("command", ids.len(), failed)?;
     if out.is_empty() {
@@ -260,63 +343,138 @@ mod tests {
     #[test]
     fn lcov_dir_names_tests_by_file_stem_and_mixes_formats() {
         let d = tempfile::tempdir().unwrap();
-        write(d.path(), "tests_a::test_one.info", "SF:src/calc.py\nDA:3,1\nend_of_record\n");
-        write(d.path(), "test_two.xml", "<coverage><sources><source>.</source></sources><packages><package><classes><class filename=\"src/calc.py\"><lines><line number=\"8\" hits=\"2\"/></lines></class></classes></package></packages></coverage>");
+        write(
+            d.path(),
+            "tests_a::test_one.info",
+            "SF:src/calc.py\nDA:3,1\nend_of_record\n",
+        );
+        write(
+            d.path(),
+            "test_two.xml",
+            "<coverage><sources><source>.</source></sources><packages><package><classes><class filename=\"src/calc.py\"><lines><line number=\"8\" hits=\"2\"/></lines></class></classes></package></packages></coverage>",
+        );
         write(d.path(), ".hidden", "ignored");
         fs::create_dir(d.path().join("sub")).unwrap();
         let t = collect_lcov_dir(d.path(), Granularity::Test).unwrap();
         let ids: Vec<&str> = t.iter().map(|t| t.test_id.as_str()).collect();
         assert_eq!(ids, vec!["test_two", "tests_a::test_one"]);
         assert_eq!(t[1].test_file.as_deref(), Some("tests_a"));
-        assert_eq!(t[0].files["src/calc.py"].iter().copied().collect::<Vec<_>>(), vec![8]);
+        assert_eq!(
+            t[0].files["src/calc.py"]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![8]
+        );
     }
 
     #[test]
     fn lcov_dir_errors_are_explicit() {
         let d = tempfile::tempdir().unwrap();
-        assert!(collect_lcov_dir(d.path(), Granularity::File).unwrap_err().to_string().contains("no coverage files"));
+        assert!(
+            collect_lcov_dir(d.path(), Granularity::File)
+                .unwrap_err()
+                .to_string()
+                .contains("no coverage files")
+        );
         write(d.path(), "bad.info", "this is not coverage");
-        let e = format!("{:#}", collect_lcov_dir(d.path(), Granularity::File).unwrap_err());
-        assert!(e.contains("bad.info") && e.contains("unrecognized coverage file"), "{e}");
+        let e = format!(
+            "{:#}",
+            collect_lcov_dir(d.path(), Granularity::File).unwrap_err()
+        );
+        assert!(
+            e.contains("bad.info") && e.contains("unrecognized coverage file"),
+            "{e}"
+        );
         assert!(collect_lcov_dir(&d.path().join("missing"), Granularity::File).is_err());
         write(d.path(), "bad.info", "SF:a\nend_of_record\n");
         write(d.path(), "bad.lcov", "SF:a\nend_of_record\n");
-        assert!(collect_lcov_dir(d.path(), Granularity::File).unwrap_err().to_string().contains("same test"));
+        assert!(
+            collect_lcov_dir(d.path(), Granularity::File)
+                .unwrap_err()
+                .to_string()
+                .contains("same test")
+        );
     }
 
     #[test]
     fn lcov_dir_keeps_requested_granularity() {
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "file_a.info", "SF:x.py\nDA:1,1\nend_of_record\n");
-        assert_eq!(collect_lcov_dir(d.path(), Granularity::File).unwrap()[0].granularity, Granularity::File);
+        assert_eq!(
+            collect_lcov_dir(d.path(), Granularity::File).unwrap()[0].granularity,
+            Granularity::File
+        );
     }
 
     #[test]
     fn run_argv_captures_output_code_and_env_without_a_shell() {
         let d = tempfile::tempdir().unwrap();
-        let r = run_argv(&s(&["printf", "%s;$HOME|", "a b"]), d.path(), &[], Duration::from_secs(5)).unwrap();
-        assert_eq!(r.stdout, "a b;$HOME|", "metacharacters are literal: no shell");
-        let r = run_argv(&s(&["sh", "-c", "echo $X >&2; exit 3"]), d.path(), &[("X".into(), "boom".into())], Duration::from_secs(5)).unwrap();
+        let r = run_argv(
+            &s(&["printf", "%s;$HOME|", "a b"]),
+            d.path(),
+            &[],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            r.stdout, "a b;$HOME|",
+            "metacharacters are literal: no shell"
+        );
+        let r = run_argv(
+            &s(&["sh", "-c", "echo $X >&2; exit 3"]),
+            d.path(),
+            &[("X".into(), "boom".into())],
+            Duration::from_secs(5),
+        )
+        .unwrap();
         assert_eq!(r.code, Some(3));
         assert_eq!(r.tail, "boom");
         assert!(run_argv(&[], d.path(), &[], Duration::from_secs(1)).is_err());
-        assert!(run_argv(&s(&["definitely-not-a-program-xyz"]), d.path(), &[], Duration::from_secs(1)).is_err());
+        assert!(
+            run_argv(
+                &s(&["definitely-not-a-program-xyz"]),
+                d.path(),
+                &[],
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn run_argv_times_out() {
         let d = tempfile::tempdir().unwrap();
-        let e = run_argv(&s(&["sleep", "5"]), d.path(), &[], Duration::from_millis(150)).unwrap_err();
+        let e = run_argv(
+            &s(&["sleep", "5"]),
+            d.path(),
+            &[],
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("timed out"), "{e}");
     }
 
     #[test]
     fn check_runs_refuses_wrong_environments() {
-        assert!(check_runs("r", 0, 0).unwrap_err().to_string().contains("lists no tests"));
+        assert!(
+            check_runs("r", 0, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("lists no tests")
+        );
         assert!(check_runs("r", 10, 5).is_ok());
         assert!(check_runs("r", 10, 6).is_err(), "6 > max(5, 10/2)");
-        assert!(check_runs("r", 20, 11).unwrap_err().to_string().contains("11 of 20 tests failed"));
-        assert!(check_runs("r", 6, 4).is_ok(), "reference: six tests with four failures are still ingested");
+        assert!(
+            check_runs("r", 20, 11)
+                .unwrap_err()
+                .to_string()
+                .contains("11 of 20 tests failed")
+        );
+        assert!(
+            check_runs("r", 6, 4).is_ok(),
+            "reference: six tests with four failures are still ingested"
+        );
     }
 
     fn cmd(cwd: &Path, list: &str, run: &str) -> CommandOpts {
@@ -332,13 +490,22 @@ mod tests {
     #[test]
     fn command_runner_runs_each_listed_test_alone() {
         let d = tempfile::tempdir().unwrap();
-        let o = cmd(d.path(), "printf 'tests/a.py::t1\\ntests/a.py::t2\\n\\ntests/a.py::t1\\n'",
-            "case \"$1\" in *t1) l=3;; *) l=8;; esac; printf 'SF:src/calc.py\\nDA:%s,1\\nend_of_record\\n' $l > \"$2\"");
+        let o = cmd(
+            d.path(),
+            "printf 'tests/a.py::t1\\ntests/a.py::t2\\n\\ntests/a.py::t1\\n'",
+            "case \"$1\" in *t1) l=3;; *) l=8;; esac; printf 'SF:src/calc.py\\nDA:%s,1\\nend_of_record\\n' $l > \"$2\"",
+        );
         let t = collect_command(&o).unwrap();
         assert_eq!(t.len(), 2, "duplicate ids run once");
         assert_eq!(t[0].test_id, "tests/a.py::t1");
         assert_eq!(t[0].test_file.as_deref(), Some("tests/a.py"));
-        assert_eq!(t[1].files["src/calc.py"].iter().copied().collect::<Vec<_>>(), vec![8]);
+        assert_eq!(
+            t[1].files["src/calc.py"]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![8]
+        );
         assert_eq!(t[0].granularity, Granularity::File);
     }
 
@@ -346,9 +513,17 @@ mod tests {
     fn command_runner_refuses_passing_test_without_coverage_and_failed_list() {
         let d = tempfile::tempdir().unwrap();
         let e = collect_command(&cmd(d.path(), "echo t1", "true")).unwrap_err();
-        assert!(e.to_string().contains("passed without writing its coverage"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("passed without writing its coverage"),
+            "{e}"
+        );
         let e = collect_command(&cmd(d.path(), "echo oops >&2; exit 4", "true")).unwrap_err();
-        assert!(e.to_string().contains("list command exited with code 4") && e.to_string().contains("oops"), "{e}");
+        assert!(
+            e.to_string().contains("list command exited with code 4")
+                && e.to_string().contains("oops"),
+            "{e}"
+        );
         let e = collect_command(&cmd(d.path(), "true", "true")).unwrap_err();
         assert!(e.to_string().contains("lists no tests"), "{e}");
     }
@@ -357,8 +532,11 @@ mod tests {
     fn command_runner_ids_are_single_argv_elements() {
         let d = tempfile::tempdir().unwrap();
         let marker = d.path().join("pwned");
-        let o = cmd(d.path(), &format!("echo 'x; touch {}'", marker.display()),
-            "printf 'SF:a.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"");
+        let o = cmd(
+            d.path(),
+            &format!("echo 'x; touch {}'", marker.display()),
+            "printf 'SF:a.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"",
+        );
         let t = collect_command(&o).unwrap();
         assert_eq!(t.len(), 1);
         assert!(!marker.exists(), "a listed id is data, never evaluated");
@@ -367,7 +545,17 @@ mod tests {
     #[test]
     fn pytest_collect_reports_missing_python_clearly() {
         let d = tempfile::tempdir().unwrap();
-        let o = PytestOpts { cwd: d.path().into(), python: "definitely-not-python-xyz".into(), args: vec![], timeout: Duration::from_secs(2) };
-        assert!(collect_pytest(&o).unwrap_err().to_string().contains("failed to start"));
+        let o = PytestOpts {
+            cwd: d.path().into(),
+            python: "definitely-not-python-xyz".into(),
+            args: vec![],
+            timeout: Duration::from_secs(2),
+        };
+        assert!(
+            collect_pytest(&o)
+                .unwrap_err()
+                .to_string()
+                .contains("failed to start")
+        );
     }
 }

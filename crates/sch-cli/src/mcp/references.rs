@@ -1,8 +1,10 @@
 //! `find_referencing_symbols` and `analyze_impact`: the LSP's references and the impact walk,
 //! each joined with what the graph and a textual scan know about the same symbol.
 
-use super::answers::{self, Evidence, parse_direction, parse_edge_kinds, related_rows, test_rows, unlinked_rows};
-use super::{McpServer, note_snapshot_stale, with_banners, max_results_arg};
+use super::answers::{
+    self, Evidence, parse_direction, parse_edge_kinds, related_rows, test_rows, unlinked_rows,
+};
+use super::{McpServer, max_results_arg, note_snapshot_stale, with_banners};
 use crate::indexer::sync_index;
 use crate::text;
 use anyhow::Result;
@@ -10,7 +12,8 @@ use sch_core::{SymbolRecord, detect_language, safe_resolve_path};
 use sch_graph::{Direction, GraphEngine};
 use serde_json::{Value, json};
 
-const EMPTY_CALLERS_CAVEAT: &str = "no callers in the graph is not proof of unused (dynamic dispatch, reflection, macros)";
+const EMPTY_CALLERS_CAVEAT: &str =
+    "no callers in the graph is not proof of unused (dynamic dispatch, reflection, macros)";
 
 /// The identifier covering 0-based column `character` of `line_text`, if any.
 fn word_at(line_text: &str, character: usize) -> Option<&str> {
@@ -20,7 +23,12 @@ fn word_at(line_text: &str, character: usize) -> Option<&str> {
     if !is_word(at.1) {
         return None;
     }
-    let start = chars[..=character.min(chars.len() - 1)].iter().rev().take_while(|(_, c)| is_word(*c)).last()?.0;
+    let start = chars[..=character.min(chars.len() - 1)]
+        .iter()
+        .rev()
+        .take_while(|(_, c)| is_word(*c))
+        .last()?
+        .0;
     let end = chars[character.min(chars.len() - 1)..]
         .iter()
         .find(|(_, c)| !is_word(*c))
@@ -33,13 +41,28 @@ fn word_at(line_text: &str, character: usize) -> Option<&str> {
 fn symbol_at(eng: &GraphEngine, rel: &str, line: u32, word: Option<&str>) -> Option<SymbolRecord> {
     let in_file = eng.symbols_in_file(rel);
     let on_line = |s: &&SymbolRecord| s.start_line <= line && line <= s.end_line;
-    word.and_then(|w| in_file.iter().filter(on_line).filter(|s| s.name == w).min_by_key(|s| s.end_line - s.start_line))
-        .or_else(|| in_file.iter().find(|s| s.start_line == line))
-        .cloned()
+    word.and_then(|w| {
+        in_file
+            .iter()
+            .filter(on_line)
+            .filter(|s| s.name == w)
+            .min_by_key(|s| s.end_line - s.start_line)
+    })
+    .or_else(|| in_file.iter().find(|s| s.start_line == line))
+    .cloned()
 }
 
-fn graph_section(root: &std::path::Path, eng: &GraphEngine, target: &SymbolRecord, ev: &Evidence, limit: usize) -> String {
-    let mut out = format!("graph #{} {} callers (~ inferred, ? ambiguous):\n", target.id, target.name);
+fn graph_section(
+    root: &std::path::Path,
+    eng: &GraphEngine,
+    target: &SymbolRecord,
+    ev: &Evidence,
+    limit: usize,
+) -> String {
+    let mut out = format!(
+        "graph #{} {} callers (~ inferred, ? ambiguous):\n",
+        target.id, target.name
+    );
     if ev.callers.is_empty() {
         out.push_str(&format!("none; {EMPTY_CALLERS_CAVEAT}\n"));
     }
@@ -48,16 +71,25 @@ fn graph_section(root: &std::path::Path, eng: &GraphEngine, target: &SymbolRecor
         out.push('\n');
     }
     if ev.callers.len() > limit {
-        out.push_str(&format!("+{} more callers (max_results)\n", ev.callers.len() - limit));
+        out.push_str(&format!(
+            "+{} more callers (max_results)\n",
+            ev.callers.len() - limit
+        ));
     }
     let tests = test_rows(root, eng, ev, target.id);
     if !tests.is_empty() {
         out.push_str(&format!("tests: {}\n", tests.join(", ")));
     }
     if ev.shared_name > 0 {
-        out.push_str(&format!("unlinked: skipped, name shared by {} other definitions\n", ev.shared_name));
+        out.push_str(&format!(
+            "unlinked: skipped, name shared by {} other definitions\n",
+            ev.shared_name
+        ));
     } else if !ev.unlinked.is_empty() {
-        out.push_str(&format!("unlinked (textual `name(` the graph has no caller for): {}\n", unlinked_rows(&ev.unlinked).join(", ")));
+        out.push_str(&format!(
+            "unlinked (textual `name(` the graph has no caller for): {}\n",
+            unlinked_rows(&ev.unlinked).join(", ")
+        ));
     }
     if ev.partial {
         out.push_str("note: textual scan stopped at its byte cap; callers may be missing\n");
@@ -75,20 +107,28 @@ impl McpServer {
         let limit = max_results_arg(args);
         let abs = safe_resolve_path(&self.config.project_root, rel)?;
         let (_, lang) = detect_language(&abs);
-        let lsp = self.lsp_pool.references(&lang, &abs, line.saturating_sub(1), ch).await;
+        let lsp = self
+            .lsp_pool
+            .references(&lang, &abs, line.saturating_sub(1), ch)
+            .await;
 
         let mut store = self.store.lock().await;
         let mut freshness = sync_index(&self.config, &mut store)?;
         let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
         note_snapshot_stale(&mut freshness, snap_stale);
-        let line_text = std::fs::read_to_string(&abs)
-            .ok()
-            .and_then(|c| c.lines().nth(line.saturating_sub(1) as usize).map(str::to_string));
+        let line_text = std::fs::read_to_string(&abs).ok().and_then(|c| {
+            c.lines()
+                .nth(line.saturating_sub(1) as usize)
+                .map(str::to_string)
+        });
         let word = line_text.as_deref().and_then(|t| word_at(t, ch as usize));
         let target = symbol_at(&eng, rel, line, word);
 
         let (positions, lsp_error) = match lsp {
-            Ok(refs) => (text::reference_lines(&refs, &self.config.project_root), None),
+            Ok(refs) => (
+                text::reference_lines(&refs, &self.config.project_root),
+                None,
+            ),
             Err(e) if target.is_some() => (Vec::new(), Some(e.to_string())),
             Err(e) => return Err(e),
         };
@@ -106,7 +146,13 @@ impl McpServer {
         if let Some(t) = &target {
             let scan = answers::scan_for(&self.config.project_root, &store, &[t])?;
             let ev = answers::evidence(&eng, &scan, t);
-            out.push_str(&graph_section(&self.config.project_root, &eng, t, &ev, limit));
+            out.push_str(&graph_section(
+                &self.config.project_root,
+                &eng,
+                t,
+                &ev,
+                limit,
+            ));
         }
         let banner = text::truncation_banner(
             "references",
@@ -138,14 +184,19 @@ impl McpServer {
 
         let impact = eng.analyze_impact_capped(sym_id, depth, limit);
         let mut payload = json!({ "freshness": freshness, "impact": impact });
-        let Some(target) = eng.symbol(sym_id).cloned() else { return Ok(payload) };
+        let Some(target) = eng.symbol(sym_id).cloned() else {
+            return Ok(payload);
+        };
         let scan = answers::scan_for(&self.config.project_root, &store, &[&target])?;
         let ev = answers::evidence(&eng, &scan, &target);
         let obj = payload.as_object_mut().expect("payload is an object");
         if impact.as_ref().is_some_and(|i| i.truncated) {
             obj.insert(
                 "banner".into(),
-                json!(format!("TRUNCATED: raise limit to {} to list every affected symbol", impact.as_ref().map_or(0, |i| i.total_affected_symbols))),
+                json!(format!(
+                    "TRUNCATED: raise limit to {} to list every affected symbol",
+                    impact.as_ref().map_or(0, |i| i.total_affected_symbols)
+                )),
             );
         }
         let tests = test_rows(&self.config.project_root, &eng, &ev, target.id);

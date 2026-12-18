@@ -10,12 +10,12 @@ mod rust_lang;
 mod spring;
 
 use crate::ExtractedEdgeHint;
+use regex::Regex;
 use sch_core::routes::{
-    HandlerRef, join_path, ROUTE_KIND, disambiguated_route_name, encode_route_hint, mount_hint_source,
-    route_symbol_name,
+    HandlerRef, ROUTE_KIND, disambiguated_route_name, encode_route_hint, join_path,
+    mount_hint_source, route_symbol_name,
 };
 use sch_core::{EdgeKind, SymbolRecord};
-use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use tree_sitter::Node;
@@ -67,9 +67,7 @@ pub fn extract_routes(
         ("ruby", Some(root)) if rails::is_routes_file(rel_path) => {
             routes_only(rails::extract(root, src))
         }
-        ("python", Some(root))
-            if rel_path.ends_with("urls.py") || PYTHON_HINT.is_match(source) =>
-        {
+        ("python", Some(root)) if rel_path.ends_with("urls.py") || PYTHON_HINT.is_match(source) => {
             routes_only(python::extract(root, src, source, rel_path))
         }
         ("javascript" | "jsx" | "typescript" | "tsx", Some(root)) if JS_HINT.is_match(source) => {
@@ -188,10 +186,7 @@ pub(crate) fn hit_at(
 /// non-literal text so a computed path is never reported as if it were literal.
 pub(crate) fn string_value(n: Node<'_>, src: &[u8]) -> Option<String> {
     let raw = node_text(n, src).trim();
-    let prefix_len = raw
-        .bytes()
-        .take_while(|b| b.is_ascii_alphabetic())
-        .count();
+    let prefix_len = raw.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
     let (prefix, rest) = raw.split_at(prefix_len);
     if prefix.len() > 2 || prefix.contains(['f', 'F']) {
         return None;
@@ -313,7 +308,9 @@ mod tests {
             let mut found = None;
             walk(tree.root_node(), &mut |n| {
                 if n.kind() == "assignment" {
-                    found = n.child_by_field_name("right").map(|r| string_value(r, code.as_bytes()));
+                    found = n
+                        .child_by_field_name("right")
+                        .map(|r| string_value(r, code.as_bytes()));
                 }
             });
             assert_eq!(found.unwrap().as_deref(), expected, "{code}");
@@ -372,7 +369,10 @@ mod tests {
         let (syms, hints) = into_symbols(extraction, 1, "a.js", 1.0);
         assert_eq!(syms[0].signature, "GET /x -> <none> (express)");
         assert_eq!(hints[0].kind, EdgeKind::Calls);
-        assert_eq!((hints[0].src_name.as_str(), hints[0].dst_name.as_str()), ("GET /x", "svc.find"));
+        assert_eq!(
+            (hints[0].src_name.as_str(), hints[0].dst_name.as_str()),
+            ("GET /x", "svc.find")
+        );
         assert_eq!(hints[1].dst_name, "express:");
         assert_eq!(hints[2].src_name, "@mount /api");
         assert_eq!(hints[2].dst_name, "express:routes/users");

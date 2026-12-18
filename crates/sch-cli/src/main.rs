@@ -1,10 +1,10 @@
 mod coverage_cmd;
 mod indexer;
 mod mcp;
-mod scan;
-mod text;
 #[cfg(test)]
 mod routes_e2e;
+mod scan;
+mod text;
 mod tools;
 mod treesit;
 mod watcher;
