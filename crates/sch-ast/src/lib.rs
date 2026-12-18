@@ -113,7 +113,10 @@ pub fn extract_file(
         routes::into_symbols(route_extraction, file_id, rel_path, deprioritize_weight);
     fallback.symbols.extend(route_symbols);
     fallback.edge_hints.extend(route_hints);
-    let call_hints = xlang::into_hints(xlang::extract_call_sites(lang, source, None), &fallback.symbols);
+    let call_hints = xlang::into_hints(
+        xlang::extract_call_sites(lang, source, None),
+        &fallback.symbols,
+    );
     fallback.edge_hints.extend(call_hints);
     Ok(fallback)
 }

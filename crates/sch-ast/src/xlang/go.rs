@@ -38,7 +38,10 @@ pub(super) fn extract(root: Node<'_>, source: &str) -> Vec<CallSite> {
     let consts = consts_of(root, src);
     let mut out = Vec::new();
     for call in collect(root, &["call_expression"]) {
-        let Some(func) = call.child_by_field_name("function").filter(|f| f.kind() == "selector_expression") else {
+        let Some(func) = call
+            .child_by_field_name("function")
+            .filter(|f| f.kind() == "selector_expression")
+        else {
             continue;
         };
         let (Some(recv), Some(field), Some(args)) = (
@@ -85,7 +88,11 @@ fn verb(field: &str) -> Option<&'static str> {
     }
 }
 
-fn request_from<'t>(args: &[Node<'t>], at: usize, src: &[u8]) -> Option<(String, Option<Node<'t>>)> {
+fn request_from<'t>(
+    args: &[Node<'t>],
+    at: usize,
+    src: &[u8],
+) -> Option<(String, Option<Node<'t>>)> {
     let method = method_of(*args.get(at)?, src)?;
     Some((method, args.get(at + 1).copied()))
 }
@@ -103,27 +110,25 @@ fn method_of(n: Node<'_>, src: &[u8]) -> Option<String> {
 
 /// Local name of the `net/http` import; `None` when the file does not import it.
 fn http_package<'s>(root: Node<'_>, src: &'s [u8]) -> Option<&'s str> {
-    collect(root, &["import_spec"]).into_iter().find_map(|spec| {
-        let path = spec.child_by_field_name("path")?;
-        (node_text(path, src).trim_matches('"') == "net/http").then(|| {
-            spec.child_by_field_name("name")
-                .map_or("http", |n| node_text(n, src))
+    collect(root, &["import_spec"])
+        .into_iter()
+        .find_map(|spec| {
+            let path = spec.child_by_field_name("path")?;
+            (node_text(path, src).trim_matches('"') == "net/http").then(|| {
+                spec.child_by_field_name("name")
+                    .map_or("http", |n| node_text(n, src))
+            })
         })
-    })
 }
 
-fn url_of(
-    n: Node<'_>,
-    src: &[u8],
-    consts: &HashMap<String, String>,
-    top: bool,
-) -> Option<String> {
+fn url_of(n: Node<'_>, src: &[u8], consts: &HashMap<String, String>, top: bool) -> Option<String> {
     match n.kind() {
         "interpreted_string_literal" | "raw_string_literal" => {
             Some(node_text(n, src).trim_matches(['"', '`']).to_string())
         }
         "binary_expression"
-            if n.child_by_field_name("operator").is_some_and(|o| node_text(o, src) == "+") =>
+            if n.child_by_field_name("operator")
+                .is_some_and(|o| node_text(o, src) == "+") =>
         {
             let left = url_of(n.child_by_field_name("left")?, src, consts, false)?;
             let right = url_of(n.child_by_field_name("right")?, src, consts, false)?;
@@ -134,7 +139,11 @@ fn url_of(
             if node_text(func, src) == "fmt.Sprintf" {
                 let args = n.child_by_field_name("arguments")?;
                 let fmt = url_of(args.named_child(0)?, src, consts, true)?;
-                return Some(FORMAT_VERB.replace_all(&fmt.replace("%%", "%"), PARAM).into_owned());
+                return Some(
+                    FORMAT_VERB
+                        .replace_all(&fmt.replace("%%", "%"), PARAM)
+                        .into_owned(),
+                );
             }
             (!top).then(|| PARAM.to_string())
         }
@@ -154,7 +163,8 @@ fn consts_of(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     for spec in collect(root, &["const_spec", "var_spec"]) {
         let (Some(name), Some(value)) = (
             spec.child_by_field_name("name"),
-            spec.child_by_field_name("value").and_then(|v| v.named_child(0)),
+            spec.child_by_field_name("value")
+                .and_then(|v| v.named_child(0)),
         ) else {
             continue;
         };

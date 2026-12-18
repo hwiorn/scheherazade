@@ -84,7 +84,11 @@ pub fn normalize_call_path(raw: &str) -> Option<String> {
 fn is_external_host(authority: &str) -> bool {
     let host = authority.rsplit('@').next().unwrap_or(authority);
     let host = host.rsplit_once(':').map_or(host, |(h, port)| {
-        if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host }
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            host
+        }
     });
     let public_name = host.contains('.')
         && host.bytes().any(|b| b.is_ascii_alphabetic())
@@ -171,10 +175,22 @@ mod tests {
             normalize_call_path("http://localhost:8080/api/x"),
             Some("/api/x".into())
         );
-        assert_eq!(normalize_call_path("http://{addr}/api/x"), Some("/api/x".into()));
-        assert_eq!(normalize_call_path("http://127.0.0.1:3000/api/x"), Some("/api/x".into()));
-        assert_eq!(normalize_call_path("http://users-api:8080/api/x"), Some("/api/x".into()));
-        assert_eq!(normalize_call_path("http://users.svc.cluster.local/api/x"), Some("/api/x".into()));
+        assert_eq!(
+            normalize_call_path("http://{addr}/api/x"),
+            Some("/api/x".into())
+        );
+        assert_eq!(
+            normalize_call_path("http://127.0.0.1:3000/api/x"),
+            Some("/api/x".into())
+        );
+        assert_eq!(
+            normalize_call_path("http://users-api:8080/api/x"),
+            Some("/api/x".into())
+        );
+        assert_eq!(
+            normalize_call_path("http://users.svc.cluster.local/api/x"),
+            Some("/api/x".into())
+        );
         let ext = normalize_call_path("https://api.example.com/v1/models?x=1").unwrap();
         assert_eq!(ext, "https://api.example.com/v1/models");
         assert!(is_external_call(&ext));
@@ -182,14 +198,26 @@ mod tests {
         assert_eq!(normalize_call_path("https://h.example"), None);
         assert_eq!(normalize_call_path(""), None);
         assert_eq!(normalize_call_path("/{param}"), None);
-        assert_eq!(normalize_call_path("{param}/api/x"), Some("/{param}/api/x".into()));
-        assert_eq!(normalize_call_path("/redirect?next=https://h/x"), Some("/redirect".into()));
+        assert_eq!(
+            normalize_call_path("{param}/api/x"),
+            Some("/{param}/api/x".into())
+        );
+        assert_eq!(
+            normalize_call_path("/redirect?next=https://h/x"),
+            Some("/redirect".into())
+        );
     }
 
     #[test]
     fn match_grades_exact_vs_parametrized() {
-        assert_eq!(match_call_to_route("/api/users", "/api/users"), Some(MatchGrade::Exact));
-        assert_eq!(match_call_to_route("/API/Users/", "/api/users"), Some(MatchGrade::Exact));
+        assert_eq!(
+            match_call_to_route("/api/users", "/api/users"),
+            Some(MatchGrade::Exact)
+        );
+        assert_eq!(
+            match_call_to_route("/API/Users/", "/api/users"),
+            Some(MatchGrade::Exact)
+        );
         assert_eq!(
             match_call_to_route("/api/users/{param}", "/api/users/:id"),
             Some(MatchGrade::Parametrized)
@@ -206,8 +234,14 @@ mod tests {
 
     #[test]
     fn catch_all_routes_take_any_depth_but_grade_below_parametrized() {
-        assert_eq!(match_call_to_route("/stream", "/{*path}"), Some(MatchGrade::CatchAll));
-        assert_eq!(match_call_to_route("/a/b/c", "/a/*"), Some(MatchGrade::CatchAll));
+        assert_eq!(
+            match_call_to_route("/stream", "/{*path}"),
+            Some(MatchGrade::CatchAll)
+        );
+        assert_eq!(
+            match_call_to_route("/a/b/c", "/a/*"),
+            Some(MatchGrade::CatchAll)
+        );
         assert_eq!(match_call_to_route("/a/b/c", "/files/[...slug]"), None);
         assert_eq!(match_call_to_route("/a", "/a/*"), None);
         assert!(MatchGrade::Parametrized < MatchGrade::CatchAll);
@@ -217,9 +251,15 @@ mod tests {
     #[test]
     fn match_rejects_depth_literal_and_call_param_against_literal() {
         assert_eq!(match_call_to_route("/api/users", "/api/users/:id"), None);
-        assert_eq!(match_call_to_route("/api/users/1/extra", "/api/users/:id"), None);
+        assert_eq!(
+            match_call_to_route("/api/users/1/extra", "/api/users/:id"),
+            None
+        );
         assert_eq!(match_call_to_route("/v1/api/users", "/api/users"), None);
-        assert_eq!(match_call_to_route("/api/users/{param}", "/api/users/me"), None);
+        assert_eq!(
+            match_call_to_route("/api/users/{param}", "/api/users/me"),
+            None
+        );
         assert_eq!(match_call_to_route("/api/orders", "/api/users"), None);
     }
 }

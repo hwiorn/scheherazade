@@ -98,7 +98,9 @@ pub fn link_calls(calls: &[HttpCallSite], routes: &[RouteRecord]) -> Vec<HttpLin
             }
             let (status, confidence) = match (matched.first(), distinct.len()) {
                 (None, _) => (LinkStatus::Unresolved, 0.0),
-                (Some((_, MatchGrade::CatchAll)), _) => (LinkStatus::Ambiguous, CATCH_ALL_CONFIDENCE),
+                (Some((_, MatchGrade::CatchAll)), _) => {
+                    (LinkStatus::Ambiguous, CATCH_ALL_CONFIDENCE)
+                }
                 (Some((_, grade)), 1) => (
                     LinkStatus::Resolved,
                     match grade {
@@ -232,7 +234,10 @@ mod tests {
             route(11, "GET", "/api/users/:id", Some(101)),
         ];
         let exact = link(call(1, "GET", "/api/health"), &routes);
-        assert_eq!((exact.status, exact.confidence), (LinkStatus::Resolved, EXACT_CONFIDENCE));
+        assert_eq!(
+            (exact.status, exact.confidence),
+            (LinkStatus::Resolved, EXACT_CONFIDENCE)
+        );
         let param = link(call(1, "GET", "/api/users/{param}"), &routes);
         assert_eq!(param.status, LinkStatus::Resolved);
         assert_eq!(param.confidence, PARAMETRIZED_CONFIDENCE);
@@ -241,11 +246,26 @@ mod tests {
 
     #[test]
     fn verb_must_be_compatible_and_any_matches() {
-        let routes = [route(10, "POST", "/api/orders", Some(100)), route(11, "ANY", "/api/ping", Some(101))];
-        assert_eq!(link(call(1, "GET", "/api/orders"), &routes).status, LinkStatus::Unresolved);
-        assert_eq!(link(call(1, "POST", "/api/orders"), &routes).status, LinkStatus::Resolved);
-        assert_eq!(link(call(1, "DELETE", "/api/ping"), &routes).status, LinkStatus::Resolved);
-        assert_eq!(link(call(1, "ANY", "/api/orders"), &routes).status, LinkStatus::Resolved);
+        let routes = [
+            route(10, "POST", "/api/orders", Some(100)),
+            route(11, "ANY", "/api/ping", Some(101)),
+        ];
+        assert_eq!(
+            link(call(1, "GET", "/api/orders"), &routes).status,
+            LinkStatus::Unresolved
+        );
+        assert_eq!(
+            link(call(1, "POST", "/api/orders"), &routes).status,
+            LinkStatus::Resolved
+        );
+        assert_eq!(
+            link(call(1, "DELETE", "/api/ping"), &routes).status,
+            LinkStatus::Resolved
+        );
+        assert_eq!(
+            link(call(1, "ANY", "/api/orders"), &routes).status,
+            LinkStatus::Resolved
+        );
     }
 
     #[test]
@@ -255,7 +275,10 @@ mod tests {
             route(11, "GET", "/users/:id", Some(101)),
         ];
         let l = link(call(1, "GET", "/users/me"), &routes);
-        assert_eq!((l.status, l.confidence), (LinkStatus::Ambiguous, AMBIGUOUS_CONFIDENCE));
+        assert_eq!(
+            (l.status, l.confidence),
+            (LinkStatus::Ambiguous, AMBIGUOUS_CONFIDENCE)
+        );
         assert_eq!(l.routes.len(), 2);
     }
 
@@ -265,21 +288,33 @@ mod tests {
             route(10, "GET", "/a/:id", Some(100)),
             route(11, "ANY", "/a/:id", Some(100)),
         ];
-        assert_eq!(link(call(1, "GET", "/a/{param}"), &routes).status, LinkStatus::Resolved);
+        assert_eq!(
+            link(call(1, "GET", "/a/{param}"), &routes).status,
+            LinkStatus::Resolved
+        );
     }
 
     #[test]
     fn two_routes_without_a_handler_are_not_merged() {
         let routes = [route(10, "GET", "/a", None), route(11, "GET", "/a", None)];
-        assert_eq!(link(call(1, "GET", "/a"), &routes).status, LinkStatus::Ambiguous);
+        assert_eq!(
+            link(call(1, "GET", "/a"), &routes).status,
+            LinkStatus::Ambiguous
+        );
     }
 
     #[test]
     fn catch_all_is_a_fallback_and_never_a_resolved_link() {
         let routes = [route(10, "GET", "/{*path}", Some(100))];
         let l = link(call(1, "GET", "/stream"), &routes);
-        assert_eq!((l.status, l.confidence), (LinkStatus::Ambiguous, CATCH_ALL_CONFIDENCE));
-        let with_real = [route(10, "GET", "/{*path}", Some(100)), route(11, "GET", "/stream", Some(101))];
+        assert_eq!(
+            (l.status, l.confidence),
+            (LinkStatus::Ambiguous, CATCH_ALL_CONFIDENCE)
+        );
+        let with_real = [
+            route(10, "GET", "/{*path}", Some(100)),
+            route(11, "GET", "/stream", Some(101)),
+        ];
         let l = link(call(1, "GET", "/stream"), &with_real);
         assert_eq!((l.status, l.routes.len()), (LinkStatus::Resolved, 1));
     }
@@ -289,12 +324,18 @@ mod tests {
         let mut own = route(10, "GET", "/x", Some(100));
         own.file_path = "client".into();
         let other = route(11, "GET", "/x", Some(101));
-        assert_eq!(link(call(1, "GET", "/x"), &[own, other]).routes[0].symbol_id, 10);
+        assert_eq!(
+            link(call(1, "GET", "/x"), &[own, other]).routes[0].symbol_id,
+            10
+        );
         let mut test_call = call(1, "GET", "/x");
         test_call.file_path = "src/a_tests.rs".into();
         let mut mock = route(12, "GET", "/x", Some(102));
         mock.file_path = "src/b_tests.rs".into();
-        assert_eq!(link(test_call.clone(), &[mock]).status, LinkStatus::Unresolved);
+        assert_eq!(
+            link(test_call.clone(), &[mock]).status,
+            LinkStatus::Unresolved
+        );
         let real = route(13, "GET", "/x", Some(103));
         assert_eq!(link(test_call, &[real]).status, LinkStatus::Resolved);
     }
@@ -308,7 +349,10 @@ mod tests {
 
     #[test]
     fn no_match_is_unresolved_with_no_target() {
-        let l = link(call(1, "GET", "/external/thing"), &[route(10, "GET", "/api/x", Some(100))]);
+        let l = link(
+            call(1, "GET", "/external/thing"),
+            &[route(10, "GET", "/api/x", Some(100))],
+        );
         assert_eq!((l.status, l.confidence), (LinkStatus::Unresolved, 0.0));
         assert!(l.routes.is_empty());
     }
@@ -332,11 +376,24 @@ mod tests {
             is_test: false,
             deprioritize_weight: 1.0,
         };
-        let syms = vec![mk(1, "loadUser", "function"), mk(10, "GET /u", "route"), mk(100, "show", "function")];
-        let edge = |s, d, k, c| EdgeRecord { src_id: s, dst_id: d, kind: k, provenance: EdgeProvenance::Extracted, confidence: c };
+        let syms = vec![
+            mk(1, "loadUser", "function"),
+            mk(10, "GET /u", "route"),
+            mk(100, "show", "function"),
+        ];
+        let edge = |s, d, k, c| EdgeRecord {
+            src_id: s,
+            dst_id: d,
+            kind: k,
+            provenance: EdgeProvenance::Extracted,
+            confidence: c,
+        };
         let eng = GraphEngine::from_parts(
             syms,
-            vec![edge(1, 100, EdgeKind::HttpCall, 0.97), edge(10, 100, EdgeKind::Route, 1.0)],
+            vec![
+                edge(1, 100, EdgeKind::HttpCall, 0.97),
+                edge(10, 100, EdgeKind::Route, 1.0),
+            ],
         );
         let names: Vec<String> = eng.callers(100, 1).into_iter().map(|n| n.name).collect();
         assert!(names.contains(&"loadUser".to_string()), "{names:?}");

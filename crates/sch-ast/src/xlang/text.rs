@@ -28,24 +28,28 @@ static RUST_HYPER: LazyLock<Regex> = LazyLock::new(|| {
 static RUBY_CONST: LazyLock<Regex> = LazyLock::new(|| {
     re(r"\b(?:Faraday|HTTParty|RestClient)\.(get|post|put|patch|delete|head)\b\(?[ \t]*")
 });
-static RUBY_CONN: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(\w+)\s*=\s*Faraday\.new\b"));
+static RUBY_CONN: LazyLock<Regex> = LazyLock::new(|| re(r"(\w+)\s*=\s*Faraday\.new\b"));
 static RUBY_NET: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"Net::HTTP::(Get|Post|Put|Patch|Delete|Head)\.new\(\s*|Net::HTTP\.(get)\(\s*(?:URI(?:\.parse)?\(\s*)?")
+    re(
+        r"Net::HTTP::(Get|Post|Put|Patch|Delete|Head)\.new\(\s*|Net::HTTP\.(get)\(\s*(?:URI(?:\.parse)?\(\s*)?",
+    )
 });
 static JAVA_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"\b\w*[rR]estTemplate\.(getForObject|getForEntity|postForObject|postForEntity|postForLocation|put|delete|patchForObject|exchange)\s*\(\s*")
+    re(
+        r"\b\w*[rR]estTemplate\.(getForObject|getForEntity|postForObject|postForEntity|postForLocation|put|delete|patchForObject|exchange)\s*\(\s*",
+    )
 });
 static JAVA_FLUENT: LazyLock<Regex> =
     LazyLock::new(|| re(r"\.(get|post|put|patch|delete)\(\)\s*\.uri\(\s*"));
 static JAVA_BUILDER: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"Request\.Builder\(\)\s*\.url\(\s*|HttpRequest\.newBuilder\(\)\s*\.uri\(\s*(?:URI\.create\(\s*)?")
+    re(
+        r"Request\.Builder\(\)\s*\.url\(\s*|HttpRequest\.newBuilder\(\)\s*\.uri\(\s*(?:URI\.create\(\s*)?",
+    )
 });
 static BUILDER_VERB: LazyLock<Regex> =
     LazyLock::new(|| re(r"\.(post|put|patch|delete|POST|PUT|DELETE)\("));
 static EXCHANGE_VERB: LazyLock<Regex> = LazyLock::new(|| re(r"HttpMethod\.(\w+)"));
-static INTERP: LazyLock<Regex> =
-    LazyLock::new(|| re(r"\$\{[^}]*\}|#\{[^}]*\}"));
+static INTERP: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{[^}]*\}|#\{[^}]*\}"));
 static KOTLIN_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"\$[A-Za-z_]\w*"));
 
 pub(super) fn extract(lang: &str, source: &str) -> Vec<CallSite> {
@@ -62,7 +66,11 @@ pub(super) fn extract(lang: &str, source: &str) -> Vec<CallSite> {
         }
     };
     match lang {
-        "rust" if ["reqwest", "ureq", "hyper"].iter().any(|l| source.contains(l)) => {
+        "rust"
+            if ["reqwest", "ureq", "hyper"]
+                .iter()
+                .any(|l| source.contains(l)) =>
+        {
             for c in RUST_FN.captures_iter(source) {
                 let verb = c.get(1).or(c.get(2)).map_or("get", |m| m.as_str());
                 push(verb, c.get(0).map_or(0, |m| m.end()), lang);
@@ -106,9 +114,19 @@ pub(super) fn extract(lang: &str, source: &str) -> Vec<CallSite> {
             }
         }
         "java" | "kotlin"
-            if ["RestTemplate", "restTemplate", "WebClient", "webClient", "RestClient", "restClient", "OkHttp", "Request.Builder", "HttpRequest"]
-                .iter()
-                .any(|l| source.contains(l)) =>
+            if [
+                "RestTemplate",
+                "restTemplate",
+                "WebClient",
+                "webClient",
+                "RestClient",
+                "restClient",
+                "OkHttp",
+                "Request.Builder",
+                "HttpRequest",
+            ]
+            .iter()
+            .any(|l| source.contains(l)) =>
         {
             for c in JAVA_TEMPLATE.captures_iter(source) {
                 let end = c.get(0).map_or(0, |m| m.end());
@@ -153,10 +171,7 @@ fn builder_verb(source: &str, from: usize) -> String {
 /// A receiver-less `.get(` is collection access unless its argument is a URL.
 fn looks_like_url(source: &str, at: usize) -> bool {
     let rest = source[at..].trim_start_matches(['&', ' ']);
-    let rest = rest
-        .strip_prefix("format!(")
-        .unwrap_or(rest)
-        .trim_start();
+    let rest = rest.strip_prefix("format!(").unwrap_or(rest).trim_start();
     rest.strip_prefix('"')
         .is_some_and(|body| body.starts_with('/') || body.starts_with("http"))
 }

@@ -17,7 +17,11 @@ fn main() -> anyhow::Result<()> {
         "call sites {} | resolved {} | ambiguous {} | unresolved {}",
         counts.total, counts.resolved, counts.ambiguous, counts.unresolved
     );
-    for status in [LinkStatus::Resolved, LinkStatus::Ambiguous, LinkStatus::Unresolved] {
+    for status in [
+        LinkStatus::Resolved,
+        LinkStatus::Ambiguous,
+        LinkStatus::Unresolved,
+    ] {
         for l in links.iter().filter(|l| l.status == status).take(sample) {
             let targets: Vec<String> = l
                 .routes

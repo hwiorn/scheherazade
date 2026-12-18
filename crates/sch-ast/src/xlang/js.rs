@@ -21,9 +21,17 @@ const VERBS: [&str; 9] = [
 ];
 
 pub(super) fn gate(source: &str) -> bool {
-    ["fetch", "axios", "ky.", "XMLHttpRequest", "$.", "jQuery", "http."]
-        .iter()
-        .any(|needle| source.contains(needle))
+    [
+        "fetch",
+        "axios",
+        "ky.",
+        "XMLHttpRequest",
+        "$.",
+        "jQuery",
+        "http.",
+    ]
+    .iter()
+    .any(|needle| source.contains(needle))
 }
 
 pub(super) fn extract(root: Node<'_>, source: &str) -> Vec<CallSite> {
@@ -184,9 +192,10 @@ fn operand(n: Node<'_>, src: &[u8], consts: &HashMap<String, String>) -> Option<
             let right = operand(n.child_by_field_name("right")?, src, consts)?;
             Some(left + &right)
         }
-        "parenthesized_expression" | "as_expression" | "non_null_expression" | "await_expression" => {
-            operand(n.named_child(0)?, src, consts)
-        }
+        "parenthesized_expression"
+        | "as_expression"
+        | "non_null_expression"
+        | "await_expression" => operand(n.named_child(0)?, src, consts),
         "identifier" => Some(
             consts
                 .get(node_text(n, src))
@@ -223,7 +232,10 @@ fn top_level_consts(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
                 continue;
             };
             if name.kind() == "identifier"
-                && matches!(value.kind(), "string" | "template_string" | "binary_expression")
+                && matches!(
+                    value.kind(),
+                    "string" | "template_string" | "binary_expression"
+                )
                 && let Some(v) = operand(value, src, &consts)
                 && !v.contains(PARAM)
             {

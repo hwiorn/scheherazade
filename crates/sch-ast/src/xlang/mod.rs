@@ -63,7 +63,9 @@ pub fn into_hints(sites: Vec<CallSite>, symbols: &[SymbolRecord]) -> Vec<Extract
         .filter_map(|site| {
             let owner = symbols
                 .iter()
-                .filter(|s| s.kind != ROUTE_KIND && matches!(s.kind.as_str(), "function" | "method"))
+                .filter(|s| {
+                    s.kind != ROUTE_KIND && matches!(s.kind.as_str(), "function" | "method")
+                })
                 .filter(|s| s.byte_start <= site.byte && site.byte < s.byte_end)
                 .min_by_key(|s| s.byte_end - s.byte_start)?;
             Some(ExtractedEdgeHint {

@@ -90,16 +90,35 @@ fn each_client_call_resolves_to_the_handler_in_the_other_language() {
     let files: Vec<(&str, &str)> = SERVERS.iter().chain(CLIENTS).copied().collect();
     let (_dir, store) = indexed(&files);
 
-    assert_eq!(handlers_of(&store, "loadUser"), ["getUser"], "TS -> Express (mounted /api)");
-    assert_eq!(handlers_of(&store, "loadOrder"), ["read_order"], "TS -> FastAPI");
+    assert_eq!(
+        handlers_of(&store, "loadUser"),
+        ["getUser"],
+        "TS -> Express (mounted /api)"
+    );
+    assert_eq!(
+        handlers_of(&store, "loadOrder"),
+        ["read_order"],
+        "TS -> FastAPI"
+    );
     assert_eq!(handlers_of(&store, "pingServer"), ["ping"], "TS -> axum");
-    assert_eq!(handlers_of(&store, "loadWidget"), ["show"], "TS -> Rails (namespace api)");
-    assert_eq!(handlers_of(&store, "pull_user"), ["getUser"], "Python -> Express");
+    assert_eq!(
+        handlers_of(&store, "loadWidget"),
+        ["show"],
+        "TS -> Rails (namespace api)"
+    );
+    assert_eq!(
+        handlers_of(&store, "pull_user"),
+        ["getUser"],
+        "Python -> Express"
+    );
 
     let third = routes_called_by(&store, sym_id(&store, "callThirdParty")).unwrap();
     assert_eq!(third[0].status, LinkStatus::Unresolved);
-    assert!(third[0].routes.is_empty(), "an external call gets no invented target");
-    assert_eq!(third[0].call.path, "/ext/status");
+    assert!(
+        third[0].routes.is_empty(),
+        "an external call gets no invented target"
+    );
+    assert_eq!(third[0].call.path, "https://example.com/ext/status");
 }
 
 #[test]
@@ -118,7 +137,11 @@ fn route_side_and_graph_side_apis_see_the_callers() {
     assert_eq!(callers, ["loadUser", "pull_user"]);
 
     let eng = GraphEngine::from_parts(store.all_symbols().unwrap(), store.all_edges().unwrap());
-    let names: Vec<String> = eng.callers(get_user, 1).into_iter().map(|n| n.name).collect();
+    let names: Vec<String> = eng
+        .callers(get_user, 1)
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
     assert!(names.contains(&"loadUser".to_string()), "{names:?}");
     assert!(names.contains(&"pull_user".to_string()), "{names:?}");
     let kinds: Vec<EdgeKind> = store
@@ -142,11 +165,20 @@ fn two_handlers_for_one_url_are_ambiguous_with_both_candidates() {
             "b.py",
             "from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get('/api/things/{tid}')\ndef thing_b(tid):\n    pass\n",
         ),
-        ("c.ts", "export function loadThing(i: number) { return fetch(`/api/things/${i}`); }\n"),
+        (
+            "c.ts",
+            "export function loadThing(i: number) { return fetch(`/api/things/${i}`); }\n",
+        ),
     ]);
-    let link = routes_called_by(&store, sym_id(&store, "loadThing")).unwrap().remove(0);
+    let link = routes_called_by(&store, sym_id(&store, "loadThing"))
+        .unwrap()
+        .remove(0);
     assert_eq!(link.status, LinkStatus::Ambiguous);
-    let mut cands: Vec<_> = link.routes.iter().filter_map(|r| r.handler_name.clone()).collect();
+    let mut cands: Vec<_> = link
+        .routes
+        .iter()
+        .filter_map(|r| r.handler_name.clone())
+        .collect();
     cands.sort();
     assert_eq!(cands, ["thing_a", "thing_b"]);
 }
@@ -161,7 +193,11 @@ fn a_changed_url_relinks_after_an_incremental_sync() {
         ("c.ts", "export function go() { return fetch('/api/a'); }\n"),
     ]);
     assert_eq!(handlers_of(&store, "go"), ["serve_a"]);
-    write(dir.path(), "c.ts", "export function go() { return fetch('/api/b'); }\n");
+    write(
+        dir.path(),
+        "c.ts",
+        "export function go() { return fetch('/api/b'); }\n",
+    );
     let cfg = Config::for_project(dir.path());
     crate::indexer::sync_paths(&cfg, &mut store, &["c.ts".to_string()]).unwrap();
     assert_eq!(handlers_of(&store, "go"), ["serve_b"]);

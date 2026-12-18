@@ -58,14 +58,20 @@ pub(super) fn extract(root: Node<'_>, source: &str) -> Vec<CallSite> {
                 let recv = node_text(obj, src).rsplit('.').next().unwrap_or("");
                 let attr = node_text(attr, src);
                 if urllib && attr == "urlopen" {
-                    (urlopen_method(&kw), pos.first().copied().or(kw.get("url").copied()))
+                    (
+                        urlopen_method(&kw),
+                        pos.first().copied().or(kw.get("url").copied()),
+                    )
                 } else if !(modules.contains(recv) || clients.contains(recv)) {
                     continue;
                 } else if attr == "request" {
                     let Some(m) = pos.first().and_then(|n| literal(*n, src)) else {
                         continue;
                     };
-                    (m.to_uppercase(), pos.get(1).copied().or(kw.get("url").copied()))
+                    (
+                        m.to_uppercase(),
+                        pos.get(1).copied().or(kw.get("url").copied()),
+                    )
                 } else if VERBS.contains(&attr) {
                     (
                         attr.to_uppercase(),
@@ -92,7 +98,12 @@ pub(super) fn extract(root: Node<'_>, source: &str) -> Vec<CallSite> {
 }
 
 fn urlopen_method(kw: &HashMap<String, Node<'_>>) -> String {
-    if kw.contains_key("data") { "POST" } else { "GET" }.into()
+    if kw.contains_key("data") {
+        "POST"
+    } else {
+        "GET"
+    }
+    .into()
 }
 
 fn split_args<'t>(args: Node<'t>, src: &[u8]) -> (Vec<Node<'t>>, HashMap<String, Node<'t>>) {
@@ -102,7 +113,10 @@ fn split_args<'t>(args: Node<'t>, src: &[u8]) -> (Vec<Node<'t>>, HashMap<String,
     for a in args.named_children(&mut cursor) {
         match a.kind() {
             "keyword_argument" => {
-                if let (Some(n), Some(v)) = (a.child_by_field_name("name"), a.child_by_field_name("value")) {
+                if let (Some(n), Some(v)) = (
+                    a.child_by_field_name("name"),
+                    a.child_by_field_name("value"),
+                ) {
                     kw.insert(node_text(n, src).to_string(), v);
                 }
             }
@@ -156,7 +170,9 @@ fn literal(n: Node<'_>, src: &[u8]) -> Option<String> {
         return None;
     }
     let mut cursor = n.walk();
-    let has_interp = n.named_children(&mut cursor).any(|c| c.kind() == "interpolation");
+    let has_interp = n
+        .named_children(&mut cursor)
+        .any(|c| c.kind() == "interpolation");
     (!has_interp).then(|| string_body(n, src))
 }
 
@@ -181,16 +197,23 @@ fn route_of(
 ) -> Option<String> {
     match n.kind() {
         "string" => Some(string_body(n, src)),
-        "binary_operator" if n.child_by_field_name("operator").is_some_and(|o| node_text(o, src) == "+") => {
+        "binary_operator"
+            if n.child_by_field_name("operator")
+                .is_some_and(|o| node_text(o, src) == "+") =>
+        {
             let left = route_of(n.child_by_field_name("left")?, src, consts, false)?;
             let right = route_of(n.child_by_field_name("right")?, src, consts, false)?;
             Some(left + &right)
         }
         "call" => {
             let func = n.child_by_field_name("function")?;
-            let attr = func.child_by_field_name("attribute").map(|a| node_text(a, src));
+            let attr = func
+                .child_by_field_name("attribute")
+                .map(|a| node_text(a, src));
             if attr == Some("format")
-                && let Some(text) = func.child_by_field_name("object").and_then(|o| literal(o, src))
+                && let Some(text) = func
+                    .child_by_field_name("object")
+                    .and_then(|o| literal(o, src))
             {
                 return Some(FORMAT_FIELD.replace_all(&text, PARAM).into_owned());
             }
