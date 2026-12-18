@@ -1,0 +1,593 @@
+//! Heading-level document sections: storage, ranked FTS5 search, section lookup.
+//!
+//! One row per heading section in `doc_sections` (own text, line-addressed); `fts_doc_sections`
+//! holds the identifier-expanded `heading_path + text` under the section id as rowid. A delete
+//! trigger on `doc_sections` keeps the FTS table in step with every removal path (re-extraction,
+//! file deletion, cascade). Mentions and links extracted from each section are kept raw so the
+//! doc-to-code resolution (`doc_refs.rs`) can be recomputed when code changes.
+
+use super::{Store, retry_busy};
+use anyhow::Result;
+use rusqlite::{OptionalExtension, Transaction, params};
+use sch_docs::sections::DocSection;
+use sch_docs::tokens::{expand_identifiers, fts_match_query, query_terms};
+
+pub(super) const DOC_SECTIONS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS doc_sections (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    parent_id INTEGER REFERENCES doc_sections(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    heading_path TEXT NOT NULL,
+    line_start INTEGER NOT NULL,
+    line_end INTEGER NOT NULL,
+    subtree_end INTEGER NOT NULL,
+    contiguous INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_doc_sections_file ON doc_sections(file_id, line_start);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_doc_sections USING fts5(content, tokenize='unicode61');
+CREATE TRIGGER IF NOT EXISTS doc_sections_ad AFTER DELETE ON doc_sections BEGIN
+    DELETE FROM fts_doc_sections WHERE rowid = OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS doc_mentions (
+    id INTEGER PRIMARY KEY,
+    section_id INTEGER NOT NULL REFERENCES doc_sections(id) ON DELETE CASCADE,
+    path TEXT,
+    names TEXT NOT NULL,
+    is_call INTEGER NOT NULL,
+    line INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_doc_mentions_section ON doc_mentions(section_id);
+CREATE TABLE IF NOT EXISTS doc_links (
+    id INTEGER PRIMARY KEY,
+    section_id INTEGER NOT NULL REFERENCES doc_sections(id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    wikilink INTEGER NOT NULL,
+    line INTEGER NOT NULL,
+    target_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    confidence REAL,
+    provenance TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_doc_links_section ON doc_links(section_id);
+CREATE INDEX IF NOT EXISTS idx_doc_links_target ON doc_links(target_file_id);
+CREATE TABLE IF NOT EXISTS doc_refs (
+    section_id INTEGER NOT NULL REFERENCES doc_sections(id) ON DELETE CASCADE,
+    symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    confidence REAL NOT NULL,
+    provenance TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    PRIMARY KEY (section_id, symbol_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_doc_refs_symbol ON doc_refs(symbol_id);
+";
+
+/// Sections bigger than this are cut in the FTS copy only (the stored text is already capped).
+const MAX_FTS_CHARS: usize = sch_docs::sections::MAX_SECTION_CHARS;
+const SNIPPET_CHARS: usize = 200;
+pub const DEFAULT_SECTION_CHARS: usize = 2000;
+const MENTION_SEP: char = '\n';
+
+/// A ranked section hit, addressed by `file_path:hit_line`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocSectionHit {
+    pub section_id: i64,
+    pub file_path: String,
+    pub title: String,
+    pub heading_path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    /// The line of the section that best matches the query (the heading line when none does).
+    pub hit_line: u32,
+    pub snippet: String,
+    pub score: f64,
+}
+
+/// A section's identity and extent, as shown in citations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocSectionRef {
+    pub section_id: i64,
+    pub file_path: String,
+    pub heading_path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// A section that cites a symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocCitation {
+    pub section: DocSectionRef,
+    /// 1.0 for path-qualified mentions (`EXTRACTED`), 0.95 for unique bare mentions (`INFERRED`).
+    pub confidence: f64,
+    pub provenance: String,
+    /// The line of the section that makes the citation.
+    pub line: u32,
+}
+
+impl DocCitation {
+    /// One line for a caller listing where a symbol is documented:
+    /// `path:line (heading path)`, with `(stale: ...)` appended when `stale` is not empty.
+    pub fn display(&self, stale: &[String]) -> String {
+        let mut out = format!("{}:{} ({})", self.section.file_path, self.line, self.section.heading_path);
+        if !stale.is_empty() {
+            out.push_str(&format!(" (stale: {})", stale.join("; ")));
+        }
+        out
+    }
+}
+
+/// A code symbol a section cites.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SectionSymbol {
+    pub symbol_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub file_path: String,
+    pub start_line: u32,
+    pub confidence: f64,
+    pub provenance: String,
+}
+
+/// A section's text (its own lines and its subsections', up to `max_chars`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SectionText {
+    pub section: DocSectionRef,
+    pub subtree_end: u32,
+    pub text: String,
+    pub truncated: bool,
+}
+
+pub enum SectionLookup {
+    Found(SectionText),
+    NotFound,
+    /// Several sections tie for the best match; never guess between them.
+    Ambiguous(Vec<DocSectionRef>),
+}
+
+pub(super) fn replace_file_sections(
+    tx: &Transaction,
+    file_id: i64,
+    sections: &[DocSection],
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM doc_sections WHERE file_id = ?1")?
+        .execute(params![file_id])?;
+    let mut ids: Vec<i64> = Vec::with_capacity(sections.len());
+    let mut ins = tx.prepare_cached(
+        "INSERT INTO doc_sections
+            (file_id, parent_id, ordinal, level, title, heading_path, line_start, line_end,
+             subtree_end, contiguous, text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut ins_fts =
+        tx.prepare_cached("INSERT INTO fts_doc_sections(rowid, content) VALUES (?1, ?2)")?;
+    let mut ins_mention = tx.prepare_cached(
+        "INSERT INTO doc_mentions (section_id, path, names, is_call, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut ins_link = tx.prepare_cached(
+        "INSERT INTO doc_links (section_id, target, wikilink, line) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for s in sections {
+        let parent = s.parent.and_then(|p| ids.get(p).copied());
+        ins.execute(params![
+            file_id,
+            parent,
+            s.ordinal as i64,
+            s.level as i64,
+            s.title,
+            s.heading_path,
+            s.line_start as i64,
+            s.line_end as i64,
+            s.subtree_end as i64,
+            s.contiguous as i64,
+            s.text
+        ])?;
+        let id = tx.last_insert_rowid();
+        ids.push(id);
+        let mut content = expand_identifiers(&s.heading_path);
+        content.push('\n');
+        content.push_str(&expand_identifiers(&s.text));
+        if content.len() > MAX_FTS_CHARS * 2 {
+            let mut cut = MAX_FTS_CHARS * 2;
+            while !content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            content.truncate(cut);
+        }
+        ins_fts.execute(params![id, content])?;
+        for m in &s.mentions {
+            ins_mention.execute(params![
+                id,
+                m.path,
+                m.names.join(&MENTION_SEP.to_string()),
+                m.call as i64,
+                m.line as i64
+            ])?;
+        }
+        for l in &s.links {
+            ins_link.execute(params![id, l.target, l.wikilink as i64, l.line as i64])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn split_names(joined: &str) -> Vec<String> {
+    joined.split(MENTION_SEP).map(str::to_string).collect()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// The line of `text` with the most distinct query terms, as `(index, line)`; the first line when
+/// no line contains a term.
+fn best_line<'a>(text: &'a str, terms: &[String]) -> (usize, &'a str) {
+    let mut best = (0usize, 0usize);
+    for (i, line) in text.lines().enumerate() {
+        let lower = line.to_lowercase();
+        let n = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if n > best.1 {
+            best = (i, n);
+        }
+    }
+    (best.0, text.lines().nth(best.0).unwrap_or(""))
+}
+
+impl Store {
+    pub(super) fn migrate_doc_sections(&self) -> Result<()> {
+        retry_busy(|| self.conn.execute_batch(DOC_SECTIONS_SCHEMA))
+    }
+
+    /// Ranked search over heading sections: BM25 on the identifier-expanded text, OR-ed terms,
+    /// terms of 2+ characters also match as prefixes (lets a Korean stem find its inflections).
+    pub fn search_doc_sections(&self, query: &str, limit: usize) -> Result<Vec<DocSectionHit>> {
+        let Some(expr) = fts_match_query(query, 1, Some(2)) else {
+            return Ok(Vec::new());
+        };
+        let terms = query_terms(query, 1);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, f.path, s.title, s.heading_path, s.line_start, s.line_end, s.contiguous,
+                    s.text, bm25(fts_doc_sections)
+             FROM fts_doc_sections
+             JOIN doc_sections s ON s.id = fts_doc_sections.rowid
+             JOIN files f ON f.id = s.file_id
+             WHERE fts_doc_sections MATCH ?1
+             ORDER BY bm25(fts_doc_sections), f.path, s.line_start
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![expr, limit as i64], |r| {
+            let text: String = r.get(7)?;
+            let line_start = r.get::<_, i64>(4)? as u32;
+            let contiguous = r.get::<_, i64>(6)? != 0;
+            let (idx, line) = best_line(&text, &terms);
+            Ok(DocSectionHit {
+                section_id: r.get(0)?,
+                file_path: r.get(1)?,
+                title: r.get(2)?,
+                heading_path: r.get(3)?,
+                line_start,
+                line_end: r.get::<_, i64>(5)? as u32,
+                hit_line: if contiguous { line_start + idx as u32 } else { line_start },
+                snippet: truncate_chars(line.trim(), SNIPPET_CHARS),
+                score: -r.get::<_, f64>(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn doc_section_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM doc_sections", [], |r| r.get(0))?)
+    }
+
+    /// Rows of the FTS table (equals `doc_section_count` unless an index entry leaked).
+    pub fn doc_fts_row_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM fts_doc_sections", [], |r| r.get(0))?)
+    }
+
+    /// The section a key names: a numeric id, `path::Heading`, a heading path or a title. Scores
+    /// follow Graphify `serve.py` name tiers (exact 1000, prefix 100, substring 1); a tie for the
+    /// best score is refused, not guessed.
+    pub fn find_doc_section(&self, key: &str) -> Result<Option<Vec<DocSectionRef>>> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(id) = key.parse::<i64>() {
+            let by_id = self.section_ref(id)?;
+            if by_id.is_some() {
+                return Ok(by_id.map(|s| vec![s]));
+            }
+        }
+        let (file_part, heading_part) = match key.split_once("::") {
+            Some((f, h)) if !f.is_empty() && !h.is_empty() => (Some(f), h),
+            _ => (None, key),
+        };
+        let needle = heading_part.to_lowercase();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, f.path, s.title, s.heading_path, s.line_start, s.line_end
+             FROM doc_sections s JOIN files f ON f.id = s.file_id
+             WHERE s.level > 0 AND (lower(s.heading_path) LIKE ?1 ESCAPE '\\' OR lower(s.title) LIKE ?1 ESCAPE '\\')
+             ORDER BY f.path, s.line_start",
+        )?;
+        let pattern = format!("%{}%", super::escape_like(&needle));
+        let rows = stmt.query_map(params![pattern], |r| {
+            Ok((
+                DocSectionRef {
+                    section_id: r.get(0)?,
+                    file_path: r.get(1)?,
+                    heading_path: r.get(3)?,
+                    line_start: r.get::<_, i64>(4)? as u32,
+                    line_end: r.get::<_, i64>(5)? as u32,
+                },
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut scored: Vec<(f64, DocSectionRef)> = Vec::new();
+        for row in rows {
+            let (s, title) = row?;
+            if let Some(f) = file_part
+                && !s.file_path.ends_with(f)
+            {
+                continue;
+            }
+            let (t, p) = (title.to_lowercase(), s.heading_path.to_lowercase());
+            let score = if t == needle || p == needle {
+                1000.0
+            } else if t.starts_with(&needle) || p.starts_with(&needle) {
+                100.0
+            } else {
+                1.0
+            };
+            scored.push((score, s));
+        }
+        let Some(top) = scored.iter().map(|(s, _)| *s).reduce(f64::max) else {
+            return Ok(None);
+        };
+        Ok(Some(scored.into_iter().filter(|(s, _)| *s == top).map(|(_, r)| r).collect()))
+    }
+
+    pub fn section_ref(&self, id: i64) -> Result<Option<DocSectionRef>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.id, f.path, s.heading_path, s.line_start, s.line_end
+                 FROM doc_sections s JOIN files f ON f.id = s.file_id WHERE s.id = ?1",
+                params![id],
+                |r| {
+                    Ok(DocSectionRef {
+                        section_id: r.get(0)?,
+                        file_path: r.get(1)?,
+                        heading_path: r.get(2)?,
+                        line_start: r.get::<_, i64>(3)? as u32,
+                        line_end: r.get::<_, i64>(4)? as u32,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Text of a section and its subsections (Graphify `sections.py` `read_section`), capped at
+    /// `max_chars` characters.
+    pub fn get_doc_section(&self, key: &str, max_chars: usize) -> Result<SectionLookup> {
+        let Some(mut found) = self.find_doc_section(key)? else {
+            return Ok(SectionLookup::NotFound);
+        };
+        if found.len() > 1 {
+            found.truncate(8);
+            return Ok(SectionLookup::Ambiguous(found));
+        }
+        let section = found.remove(0);
+        let (file_id, subtree_end): (i64, i64) = self.conn.query_row(
+            "SELECT file_id, subtree_end FROM doc_sections WHERE id = ?1",
+            params![section.section_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT text FROM doc_sections
+             WHERE file_id = ?1 AND line_start >= ?2 AND line_start <= ?3
+             ORDER BY line_start, ordinal",
+        )?;
+        let parts = stmt.query_map(params![file_id, section.line_start as i64, subtree_end], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut text = String::new();
+        let mut truncated = false;
+        for part in parts {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&part?);
+            if text.chars().count() > max_chars {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            text = text.chars().take(max_chars).collect();
+        }
+        Ok(SectionLookup::Found(SectionText {
+            section,
+            subtree_end: subtree_end as u32,
+            text,
+            truncated,
+        }))
+    }
+
+    /// Sections that cite `symbol_id`, best evidence first.
+    pub fn docs_for_symbol(&self, symbol_id: i64, limit: usize) -> Result<Vec<DocCitation>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, f.path, s.heading_path, s.line_start, s.line_end,
+                    r.confidence, r.provenance, r.line
+             FROM doc_refs r
+             JOIN doc_sections s ON s.id = r.section_id
+             JOIN files f ON f.id = s.file_id
+             WHERE r.symbol_id = ?1
+             ORDER BY r.confidence DESC, f.path, s.line_start
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![symbol_id, limit as i64], |r| {
+            Ok(DocCitation {
+                section: DocSectionRef {
+                    section_id: r.get(0)?,
+                    file_path: r.get(1)?,
+                    heading_path: r.get(2)?,
+                    line_start: r.get::<_, i64>(3)? as u32,
+                    line_end: r.get::<_, i64>(4)? as u32,
+                },
+                confidence: r.get(5)?,
+                provenance: r.get(6)?,
+                line: r.get::<_, i64>(7)? as u32,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Symbols a section cites, best evidence first.
+    pub fn symbols_for_section(&self, section_id: i64, limit: usize) -> Result<Vec<SectionSymbol>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT y.id, y.name, y.kind, f.path, y.start_line, r.confidence, r.provenance
+             FROM doc_refs r
+             JOIN symbols y ON y.id = r.symbol_id
+             JOIN files f ON f.id = y.file_id
+             WHERE r.section_id = ?1
+             ORDER BY r.confidence DESC, r.line, y.name
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![section_id, limit as i64], |r| {
+            Ok(SectionSymbol {
+                symbol_id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                file_path: r.get(3)?,
+                start_line: r.get::<_, i64>(4)? as u32,
+                confidence: r.get(5)?,
+                provenance: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc_test_support::{doc_item, put_doc};
+
+    const GUIDE: &str = "intro\n# Setup\ninstall the getUserName helper\n## Config\nset `read_file_sync` options\n# 검색\n검색을 설명한다\n";
+
+    fn store() -> Store {
+        Store::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn identifier_words_and_korean_stems_find_the_section_with_a_file_line() {
+        let mut s = store();
+        put_doc(&mut s, "docs/guide.md", GUIDE);
+        let by_words = s.search_doc_sections("user name", 5).unwrap();
+        assert_eq!(by_words[0].heading_path, "Setup");
+        assert_eq!((by_words[0].file_path.as_str(), by_words[0].hit_line), ("docs/guide.md", 3));
+        assert!(by_words[0].snippet.contains("getUserName"));
+        let by_file = s.search_doc_sections("read file sync", 5).unwrap();
+        assert_eq!(by_file[0].heading_path, "Setup > Config");
+        assert_eq!(by_file[0].hit_line, 5);
+        let korean = s.search_doc_sections("검색 설명한다", 5).unwrap();
+        assert_eq!(korean[0].heading_path, "검색");
+        assert_eq!(korean[0].hit_line, 7);
+    }
+
+    #[test]
+    fn a_query_with_no_term_or_no_match_returns_nothing() {
+        let mut s = store();
+        put_doc(&mut s, "a.md", "# T\nbody\n");
+        assert!(s.search_doc_sections("?! \"*", 5).unwrap().is_empty());
+        assert!(s.search_doc_sections("zzzabsent", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bm25_ranks_the_section_that_mentions_the_term_more_ahead() {
+        let mut s = store();
+        put_doc(&mut s, "a.md", "# One\nindexer\n# Two\nindexer indexer indexer indexer\n");
+        let hits = s.search_doc_sections("indexer", 5).unwrap();
+        assert_eq!(hits[0].title, "Two");
+    }
+
+    #[test]
+    fn re_extraction_replaces_sections_and_leaves_no_fts_rows_behind() {
+        let mut s = store();
+        put_doc(&mut s, "a.md", "# Old\nalphaword\n# Second\nx\n");
+        assert_eq!((s.doc_section_count().unwrap(), s.doc_fts_row_count().unwrap()), (2, 2));
+        s.commit_file_batch(&[], &[doc_item("a.md", "# New\nbetaword\n")]).unwrap();
+        assert_eq!((s.doc_section_count().unwrap(), s.doc_fts_row_count().unwrap()), (1, 1));
+        assert!(s.search_doc_sections("alphaword", 5).unwrap().is_empty());
+        assert_eq!(s.search_doc_sections("betaword", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_the_file_cascades_to_sections_fts_mentions_and_links() {
+        let mut s = store();
+        put_doc(&mut s, "a.md", "# T\ncall `Widget` see [b](b.md)\n");
+        s.prune_missing_files(&std::collections::HashSet::new()).unwrap();
+        for table in ["doc_sections", "fts_doc_sections", "doc_mentions", "doc_links"] {
+            let n: i64 = s.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_leaves_user_version_alone() {
+        let s = store();
+        let before: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        s.migrate_doc_sections().unwrap();
+        s.migrate().unwrap();
+        let after: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn get_section_returns_the_subtree_capped_and_refuses_ties() {
+        let mut s = store();
+        put_doc(&mut s, "docs/a.md", "# Top\ntop body\n## Sub\nsub body\n# Other\nother body\n");
+        put_doc(&mut s, "docs/b.md", "# Other\nsecond other\n");
+        let SectionLookup::Found(top) = s.get_doc_section("Top", 2000).unwrap() else { panic!("not found") };
+        assert_eq!(top.text, "# Top\ntop body\n## Sub\nsub body");
+        assert_eq!((top.section.line_start, top.subtree_end), (1, 4));
+        assert!(!top.truncated);
+        let SectionLookup::Found(cut) = s.get_doc_section("Top > Sub", 6).unwrap() else { panic!("not found") };
+        assert_eq!(cut.text, "## Sub");
+        assert!(cut.truncated);
+        assert!(matches!(s.get_doc_section("Other", 100).unwrap(), SectionLookup::Ambiguous(v) if v.len() == 2));
+        let SectionLookup::Found(scoped) = s.get_doc_section("docs/b.md::Other", 100).unwrap() else { panic!("not found") };
+        assert_eq!(scoped.text, "# Other\nsecond other");
+        let id = top.section.section_id.to_string();
+        assert!(matches!(s.get_doc_section(&id, 100).unwrap(), SectionLookup::Found(_)));
+        assert!(matches!(s.get_doc_section("nope", 100).unwrap(), SectionLookup::NotFound));
+    }
+
+    #[test]
+    fn a_citation_displays_as_a_file_line_with_stale_reasons() {
+        let c = DocCitation {
+            section: DocSectionRef { section_id: 1, file_path: "d.md".into(), heading_path: "A > B".into(), line_start: 3, line_end: 5 },
+            confidence: 1.0,
+            provenance: "EXTRACTED".into(),
+            line: 4,
+        };
+        assert_eq!(c.display(&[]), "d.md:4 (A > B)");
+        assert_eq!(c.display(&["cites X".into(), "w.rs changed".into()]), "d.md:4 (A > B) (stale: cites X; w.rs changed)");
+    }
+
+    #[test]
+    fn the_exact_title_outranks_a_longer_title_that_merely_contains_it() {
+        let mut s = store();
+        put_doc(&mut s, "a.md", "# Setup guide\nx\n# Setup\ny\n");
+        let SectionLookup::Found(f) = s.get_doc_section("setup", 100).unwrap() else { panic!("not found") };
+        assert_eq!(f.section.heading_path, "Setup");
+    }
+}

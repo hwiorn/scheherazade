@@ -28,13 +28,18 @@ pub struct DocSection {
     /// Last line of the section and all its subsections.
     pub subtree_end: u32,
     pub text: String,
+    /// The section's lines carry consecutive line numbers, so text line `i` is file line `line_start + i`.
+    pub contiguous: bool,
     pub mentions: Vec<Mention>,
     pub links: Vec<LinkTarget>,
 }
 
+/// Mention identity within one section: cited path, symbol chain, call parentheses.
+type MentionKey = (Option<String>, Vec<String>, bool);
+
 struct Builder {
     sections: Vec<DocSection>,
-    seen_mentions: Vec<HashSet<(Option<String>, Vec<String>, bool)>>,
+    seen_mentions: Vec<HashSet<MentionKey>>,
 }
 
 impl Builder {
@@ -50,6 +55,7 @@ impl Builder {
             line_end: line,
             subtree_end: line,
             text: String::new(),
+            contiguous: true,
             mentions: Vec::new(),
             links: Vec::new(),
         });
@@ -59,6 +65,9 @@ impl Builder {
 
     fn push_line(&mut self, ordinal: usize, line_no: u32, text: &str) {
         let s = &mut self.sections[ordinal];
+        if !s.text.is_empty() && line_no != s.line_end + 1 {
+            s.contiguous = false;
+        }
         s.line_end = line_no;
         if s.text.len() < MAX_SECTION_CHARS {
             if !s.text.is_empty() {
@@ -282,6 +291,7 @@ mod tests {
         let s = build_sections(&lines);
         assert_eq!(s.iter().map(|x| x.heading_path.as_str()).collect::<Vec<_>>(), vec!["page 1", "page 2"]);
         assert_eq!((s[0].line_start, s[0].line_end), (1, 2));
+        assert!(s[0].contiguous);
         assert_eq!(s[1].text, "c");
     }
 
@@ -291,6 +301,15 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].heading_path, "");
         assert!(build_sections(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_gap_in_line_numbers_clears_the_contiguous_flag() {
+        let mut lines = extract_plain("a\nb\n").unwrap();
+        lines[1].line_no = 5;
+        let s = build_sections(&lines);
+        assert!(!s[0].contiguous);
+        assert_eq!((s[0].line_start, s[0].line_end), (1, 5));
     }
 
     #[test]

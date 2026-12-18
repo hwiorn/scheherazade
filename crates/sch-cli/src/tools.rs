@@ -179,12 +179,14 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "search_documents",
             tier: ToolProfile::Core,
-            description: "Search indexed Markdown, Org, PDF, Office and HWP documents.",
+            description: "Search docs; section= reads a section.",
             properties: json!({
                 "query": { "type": "string" },
-                "max_results": { "type": "integer" }
+                "max_results": { "type": "integer" },
+                "section": { "type": "string" },
+                "max_chars": { "type": "integer" }
             }),
-            required: &["query"],
+            required: &[],
             ops: &[],
             always_load: false,
         },

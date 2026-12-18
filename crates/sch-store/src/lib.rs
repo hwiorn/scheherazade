@@ -1,4 +1,13 @@
+mod doc_refs;
+#[cfg(test)]
+mod doc_test_support;
+mod docs;
 mod routes;
+pub use doc_refs::{DocRefStats, EXTRACTED as DOC_REF_EXTRACTED, INFERRED as DOC_REF_INFERRED};
+pub use docs::{
+    DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, SectionSymbol,
+    SectionText,
+};
 pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
 
 use anyhow::{Context, Result};
@@ -71,6 +80,8 @@ pub struct DocFileBatchItem {
     pub blake3: String,
     pub rev: String,
     pub lines: Vec<DocLine>,
+    /// Heading sections built from the full (pre-compaction) extraction.
+    pub sections: Vec<sch_docs::sections::DocSection>,
 }
 
 #[derive(Debug, Clone)]
@@ -293,11 +304,13 @@ impl Store {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
         if ver >= 4 {
-            return self.migrate_test_cover();
+            self.migrate_test_cover()?;
+            return self.migrate_doc_sections();
         }
         if ver >= 3 {
             retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
-            return self.migrate_test_cover();
+            self.migrate_test_cover()?;
+            return self.migrate_doc_sections();
         }
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
         // Intentionally NO project memory tables per design decision Q10.
@@ -412,7 +425,8 @@ impl Store {
             )
         })?;
         retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
-        self.migrate_test_cover()
+        self.migrate_test_cover()?;
+        self.migrate_doc_sections()
     }
 
     // --- test-impact (sch-coverage): append-only block, idempotent, no user_version bump ---
@@ -639,6 +653,7 @@ impl Store {
                             line.text
                         ])?;
                     }
+                    docs::replace_file_sections(&tx, file_id, &item.sections)?;
                 }
             }
             if !code_items.is_empty() {
@@ -794,6 +809,7 @@ impl Store {
                     ],
                 )?;
             }
+            docs::replace_file_sections(&tx, file_id, &sch_docs::sections::build_sections(lines))?;
             tx.commit()?;
             Ok(file_id)
         })

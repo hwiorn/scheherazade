@@ -25,9 +25,9 @@ pub fn is_doc_full_mode() -> bool {
 
 fn current_extraction_policy_version() -> &'static str {
     if is_doc_full_mode() {
-        "7:full"
+        "8:full"
     } else {
-        "7:compact"
+        "8:compact"
     }
 }
 
@@ -601,6 +601,7 @@ fn run_sync(
     let graph_inconsistent =
         force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
     let mut code_changed = graph_inconsistent;
+    let mut docs_changed = false;
     // What the changed files defined before and define now, per name (a name defined twice
     // resolves differently from one defined once), and the callers that lose an edge into them.
     let mut names_before: HashMap<String, usize> = HashMap::new();
@@ -764,10 +765,13 @@ fn run_sync(
                             let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
                                 return ExtractedItem::Failed(cand.rel_str);
                             };
+                            if !matches!(cand.lang.as_str(), "markdown" | "org") {
+                                lines.truncate(MAX_BINARY_DOC_LINES);
+                            }
+                            // Sections keep the full text; the stored lines may be compacted.
+                            let sections = sch_docs::sections::build_sections(&lines);
                             if matches!(cand.lang.as_str(), "markdown" | "org") {
                                 lines = compact_text_doc_lines(lines, &cand.lang);
-                            } else {
-                                lines.truncate(MAX_BINARY_DOC_LINES);
                             }
                             ExtractedItem::Doc(DocFileBatchItem {
                                 rel_path: cand.rel_str,
@@ -777,6 +781,7 @@ fn run_sync(
                                 blake3: hash,
                                 rev,
                                 lines,
+                                sections,
                             })
                         }
                         FileKind::Config => {
@@ -784,6 +789,7 @@ fn run_sync(
                                 return ExtractedItem::Failed(cand.rel_str);
                             };
                             lines.truncate(MAX_BINARY_DOC_LINES);
+                            let sections = sch_docs::sections::build_sections(&lines);
                             ExtractedItem::Doc(DocFileBatchItem {
                                 rel_path: cand.rel_str,
                                 kind: cand.kind,
@@ -792,6 +798,7 @@ fn run_sync(
                                 blake3: hash,
                                 rev,
                                 lines,
+                                sections,
                             })
                         }
                     }
@@ -810,6 +817,7 @@ fn run_sync(
                 }
                 ExtractedItem::Doc(d) => {
                     parsed += 1;
+                    docs_changed = true;
                     doc_batch.push(d);
                 }
                 ExtractedItem::Failed(rel_path) => {
@@ -878,6 +886,11 @@ fn run_sync(
             rebuild_graph(store)?;
             store.set_meta("communities_stale", "0")?;
         }
+    }
+
+    if code_changed || docs_changed {
+        let stats = store.resolve_doc_refs()?;
+        tracing::debug!(refs = stats.refs, links = stats.links_resolved, "doc references resolved");
     }
 
     // Atomically commit all end-of-sync metadata in ONE SQLite IMMEDIATE transaction
@@ -1189,6 +1202,69 @@ mod tests {
         let f = sync_paths(&cfg, &mut store, &gone).unwrap();
         assert!(f.deletions_refused.is_none());
         assert!(store.get_symbols_by_exact_name("f0", 5).unwrap().is_empty());
+    }
+
+    fn section_titles(store: &Store, query: &str) -> Vec<String> {
+        store.search_doc_sections(query, 10).unwrap().into_iter().map(|h| h.heading_path).collect()
+    }
+
+    #[test]
+    fn doc_sections_follow_an_added_edited_and_deleted_file_through_scoped_sync() {
+        let (dir, cfg, mut store) = project(&[
+            ("src/lib.rs", "pub fn f() {}\n"),
+            ("docs/guide.md", "# Intro\nalphaword here\n"),
+        ]);
+        catch_up(&cfg, &mut store).unwrap();
+        assert_eq!(section_titles(&store, "alphaword"), vec!["Intro"]);
+
+        std::fs::write(dir.path().join("docs/new.md"), "# Fresh\nbetaword there\n## Deep\ngammaword\n").unwrap();
+        sync_paths(&cfg, &mut store, &["docs/new.md".to_string()]).unwrap();
+        assert_eq!(section_titles(&store, "betaword"), vec!["Fresh"]);
+        assert_eq!(section_titles(&store, "gammaword"), vec!["Fresh > Deep"]);
+
+        std::fs::write(dir.path().join("docs/guide.md"), "# Renamed\ndeltaword now\n").unwrap();
+        sync_paths(&cfg, &mut store, &["docs/guide.md".to_string()]).unwrap();
+        assert!(section_titles(&store, "alphaword").is_empty());
+        assert_eq!(section_titles(&store, "deltaword"), vec!["Renamed"]);
+        assert_eq!(store.doc_section_count().unwrap(), store.doc_fts_row_count().unwrap());
+
+        std::fs::remove_file(dir.path().join("docs/new.md")).unwrap();
+        sync_paths(&cfg, &mut store, &["docs/new.md".to_string()]).unwrap();
+        assert!(section_titles(&store, "betaword").is_empty());
+        assert_eq!(store.doc_section_count().unwrap(), 1);
+        assert_eq!(store.doc_fts_row_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn doc_references_follow_code_and_doc_edits_through_scoped_sync() {
+        let (dir, cfg, mut store) = project(&[
+            ("src/widget.rs", "pub struct Widget;\n"),
+            ("docs/a.md", "# Design\nThe `Widget` draws.\n"),
+        ]);
+        catch_up(&cfg, &mut store).unwrap();
+        let widget = store.get_symbols_by_exact_name("Widget", 5).unwrap();
+        assert_eq!(widget.len(), 1);
+        let cites = store.docs_for_symbol(widget[0].id, 5).unwrap();
+        assert_eq!(cites.len(), 1);
+        assert_eq!((cites[0].section.file_path.as_str(), cites[0].line), ("docs/a.md", 2));
+
+        // A second definition makes the bare name ambiguous: a guess is not an edge.
+        std::fs::write(dir.path().join("src/other.rs"), "pub struct Widget;\n").unwrap();
+        sync_paths(&cfg, &mut store, &["src/other.rs".to_string()]).unwrap();
+        for sym in store.get_symbols_by_exact_name("Widget", 5).unwrap() {
+            assert!(store.docs_for_symbol(sym.id, 5).unwrap().is_empty());
+        }
+
+        std::fs::remove_file(dir.path().join("src/other.rs")).unwrap();
+        sync_paths(&cfg, &mut store, &["src/other.rs".to_string()]).unwrap();
+        let widget = store.get_symbols_by_exact_name("Widget", 5).unwrap();
+        assert_eq!(store.docs_for_symbol(widget[0].id, 5).unwrap().len(), 1);
+
+        // Editing the document to name the file makes the mention path-qualified.
+        std::fs::write(dir.path().join("docs/a.md"), "# Design\nThe `src/widget.rs::Widget` draws.\n").unwrap();
+        sync_paths(&cfg, &mut store, &["docs/a.md".to_string()]).unwrap();
+        let cites = store.docs_for_symbol(widget[0].id, 5).unwrap();
+        assert_eq!((cites[0].confidence, cites[0].provenance.as_str()), (1.0, "EXTRACTED"));
     }
 
     #[test]

@@ -66,18 +66,20 @@ pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
     terms
 }
 
-/// An FTS5 MATCH expression OR-ing the quoted query terms (`prefix` appends `*` to each);
-/// `None` when no term survives.
-pub fn fts_match_query(text: &str, min_chars: usize, prefix: bool) -> Option<String> {
+/// An FTS5 MATCH expression OR-ing the quoted query terms; terms of at least `prefix_min_chars`
+/// characters (when given) also match as prefixes (`"term"*`). `None` when no term survives.
+pub fn fts_match_query(text: &str, min_chars: usize, prefix_min_chars: Option<usize>) -> Option<String> {
     let terms = query_terms(text, min_chars);
     if terms.is_empty() {
         return None;
     }
-    let star = if prefix { "*" } else { "" };
     Some(
         terms
             .iter()
-            .map(|t| format!("\"{t}\"{star}"))
+            .map(|t| {
+                let star = prefix_min_chars.is_some_and(|m| t.chars().count() >= m);
+                format!("\"{t}\"{}", if star { "*" } else { "" })
+            })
             .collect::<Vec<_>>()
             .join(" OR "),
     )
@@ -118,8 +120,9 @@ mod tests {
 
     #[test]
     fn match_query_quotes_terms_and_optionally_prefixes() {
-        assert_eq!(fts_match_query("doc_lines", 1, false).unwrap(), "\"doc\" OR \"lines\"");
-        assert_eq!(fts_match_query("검색", 1, true).unwrap(), "\"검색\"*");
-        assert_eq!(fts_match_query("\"*()", 1, false), None);
+        assert_eq!(fts_match_query("doc_lines", 1, None).unwrap(), "\"doc\" OR \"lines\"");
+        assert_eq!(fts_match_query("검색", 1, Some(2)).unwrap(), "\"검색\"*");
+        assert_eq!(fts_match_query("\"*()", 1, None), None);
+        assert_eq!(fts_match_query("a 검색", 1, Some(2)).unwrap(), "\"a\" OR \"검색\"*");
     }
 }
