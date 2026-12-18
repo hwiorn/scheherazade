@@ -22,8 +22,8 @@
 //! cheap sync and is never indexed.
 
 use anyhow::Result;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sch_core::{Config, PendingEdit, detect_language};
 use sch_store::Store;
 use std::collections::BTreeMap;
@@ -152,7 +152,10 @@ impl WatchState {
         self.pending
             .entry(rel.to_string())
             .and_modify(|s| s.last = now)
-            .or_insert(Seen { first: now, last: now });
+            .or_insert(Seen {
+                first: now,
+                last: now,
+            });
         self.due_at = Some(now + quiet_window(self.pending.len(), debounce));
     }
 
@@ -160,7 +163,8 @@ impl WatchState {
     /// sync must be a full scan.
     pub fn require_full_scan(&mut self, now: Instant, debounce: Duration) {
         self.needs_full_scan = true;
-        self.due_at = Some(now + quiet_window(self.pending.len().max(QUICK_SYNC_MAX_PENDING + 1), debounce));
+        self.due_at =
+            Some(now + quiet_window(self.pending.len().max(QUICK_SYNC_MAX_PENDING + 1), debounce));
     }
 
     pub fn next_due(&self) -> Option<Instant> {
@@ -259,9 +263,12 @@ impl WatchState {
     pub fn absorb(&mut self, scope: Option<&[String]>, started: Instant) {
         self.pending.retain(|path, s| {
             let covered = scope.is_none_or(|paths| {
-                paths
-                    .iter()
-                    .any(|p| path == p || path.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')))
+                paths.iter().any(|p| {
+                    path == p
+                        || path
+                            .strip_prefix(p.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                })
             });
             !(covered && s.last <= started)
         });
@@ -339,7 +346,10 @@ pub fn effect_of(root: &Path, event: &Event) -> EventEffect {
         if removed && !path.exists() {
             let removed_dir = matches!(event.kind, EventKind::Remove(RemoveKind::Folder));
             let last = rel.rsplit('/').next().unwrap_or(&rel);
-            let unknown_kind = matches!(event.kind, EventKind::Remove(RemoveKind::Any | RemoveKind::Other));
+            let unknown_kind = matches!(
+                event.kind,
+                EventKind::Remove(RemoveKind::Any | RemoveKind::Other)
+            );
             if removed_dir || (unknown_kind && !last.contains('.')) {
                 // The children of a removed directory are unknown from the event.
                 effect.full_scan = true;
@@ -494,7 +504,11 @@ pub struct WatchOptions {
 impl WatchOptions {
     pub fn from_env() -> Self {
         Self {
-            debounce: debounce_from_env(std::env::var("SCHEHERAZADE_WATCH_DEBOUNCE_MS").ok().as_deref()),
+            debounce: debounce_from_env(
+                std::env::var("SCHEHERAZADE_WATCH_DEBOUNCE_MS")
+                    .ok()
+                    .as_deref(),
+            ),
         }
     }
 }
@@ -555,7 +569,11 @@ fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
             }
             settle_catch_up(&worker_shared, false);
         })?;
-    Ok(WatchHandle { tx, worker: Some(worker), root })
+    Ok(WatchHandle {
+        tx,
+        worker: Some(worker),
+        root,
+    })
 }
 
 /// Watch `dir`: on Linux one non-recursive watch per directory the walk keeps (so ignored
@@ -584,7 +602,9 @@ fn watch_tree(
             continue;
         }
         if *count >= cap {
-            tracing::warn!("directory watch cap {cap} reached; directories beyond it are not watched");
+            tracing::warn!(
+                "directory watch cap {cap} reached; directories beyond it are not watched"
+            );
             break;
         }
         match watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
@@ -630,8 +650,15 @@ fn run_worker(
     // (codegraph issue #199, `src/sync/watch-policy.ts:1-15`).
     let mut dir_watches = 0usize;
     let watch_started = Instant::now();
-    if let Err(e) = watch_tree(&mut watcher, &config.project_root, &config.project_root, &mut dir_watches) {
-        tracing::warn!("file watcher cannot watch the project ({e:#}); syncing per request instead");
+    if let Err(e) = watch_tree(
+        &mut watcher,
+        &config.project_root,
+        &config.project_root,
+        &mut dir_watches,
+    ) {
+        tracing::warn!(
+            "file watcher cannot watch the project ({e:#}); syncing per request instead"
+        );
         lock(&shared.state).degraded = Some(format!("cannot watch the project: {e:#}"));
         return;
     }
@@ -643,7 +670,9 @@ fn run_worker(
     let mut store = match Store::open(&config.db_path) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!("file watcher cannot open the index ({e:#}); syncing per request instead");
+            tracing::warn!(
+                "file watcher cannot open the index ({e:#}); syncing per request instead"
+            );
             lock(&shared.state).degraded = Some(format!("cannot open the index: {e:#}"));
             return;
         }
@@ -668,7 +697,9 @@ fn run_worker(
             .next_due()
             .map_or(Duration::from_secs(1), |d| d.saturating_duration_since(now));
         match rx.recv_timeout(wait) {
-            Ok(Msg::Fs(Ok(event))) => handle_event(config, shared, &mut watcher, &mut dir_watches, &event),
+            Ok(Msg::Fs(Ok(event))) => {
+                handle_event(config, shared, &mut watcher, &mut dir_watches, &event)
+            }
             Ok(Msg::Fs(Err(e))) => {
                 // The queue overflowed or a watch broke: events may be lost, so rescan.
                 tracing::warn!("watch error ({e}); scheduling a full scan");
@@ -732,7 +763,9 @@ fn handle_event(
 ) {
     let effect = effect_of(&config.project_root, event);
     for dir in &effect.new_dirs {
-        if dir.is_dir() && let Err(e) = watch_tree(watcher, &config.project_root, dir, dir_watches) {
+        if dir.is_dir()
+            && let Err(e) = watch_tree(watcher, &config.project_root, dir, dir_watches)
+        {
             tracing::warn!("cannot watch new directory {}: {e:#}", dir.display());
         }
     }
@@ -794,7 +827,10 @@ mod tests {
         // Ten saves 50ms apart: each one pushes the deadline out.
         for i in 0..10u64 {
             s.record(&format!("src/f{i}.rs"), t0 + ms(i * 50), ms(2000));
-            assert!(!s.is_due(t0 + ms(i * 50 + 49)), "fired inside the burst at event {i}");
+            assert!(
+                !s.is_due(t0 + ms(i * 50 + 49)),
+                "fired inside the burst at event {i}"
+            );
         }
         let last = t0 + ms(450);
         assert!(!s.is_due(last + ms(1999)));
@@ -802,8 +838,15 @@ mod tests {
         let Some(FlushPlan::Scoped(paths)) = s.begin_flush(last + ms(2000)) else {
             panic!("expected a scoped plan");
         };
-        assert_eq!(paths.len(), 10, "every event of the burst is in the one sync");
-        assert!(s.begin_flush(last + ms(2001)).is_none(), "no second sync for the same burst");
+        assert_eq!(
+            paths.len(),
+            10,
+            "every event of the burst is in the one sync"
+        );
+        assert!(
+            s.begin_flush(last + ms(2001)).is_none(),
+            "no second sync for the same burst"
+        );
     }
 
     #[test]
@@ -848,10 +891,26 @@ mod tests {
         s.record("a.rs", t0, ms(2000));
         let plan = s.begin_flush(t0 + ms(300)).unwrap();
         s.record("b.rs", t0 + ms(350), ms(2000));
-        assert!(s.snapshot(t0 + ms(360)).iter().find(|e| e.path == "a.rs").unwrap().indexing);
-        assert!(!s.snapshot(t0 + ms(360)).iter().find(|e| e.path == "b.rs").unwrap().indexing);
+        assert!(
+            s.snapshot(t0 + ms(360))
+                .iter()
+                .find(|e| e.path == "a.rs")
+                .unwrap()
+                .indexing
+        );
+        assert!(
+            !s.snapshot(t0 + ms(360))
+                .iter()
+                .find(|e| e.path == "b.rs")
+                .unwrap()
+                .indexing
+        );
         s.finish(&plan, Outcome::Done, t0 + ms(400), ms(2000));
-        let left: Vec<String> = s.snapshot(t0 + ms(400)).into_iter().map(|e| e.path).collect();
+        let left: Vec<String> = s
+            .snapshot(t0 + ms(400))
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
         assert_eq!(left, vec!["b.rs".to_string()]);
         assert!(s.next_due().is_some(), "the follow-up sync is scheduled");
     }
@@ -864,7 +923,10 @@ mod tests {
         let plan = s.begin_flush(t0 + ms(300)).unwrap();
         s.finish(&plan, Outcome::Failed, t0 + ms(400), ms(2000));
         assert_eq!(s.pending_len(), 1);
-        assert!(s.next_due().unwrap() >= t0 + ms(400) + ms(2000), "backs off");
+        assert!(
+            s.next_due().unwrap() >= t0 + ms(400) + ms(2000),
+            "backs off"
+        );
     }
 
     #[test]
@@ -874,7 +936,9 @@ mod tests {
         s.record("a.rs", t0, ms(100));
         let mut reason = None;
         for i in 0..=MAX_LOCK_RETRIES {
-            let plan = s.begin_flush(t0).unwrap_or_else(|| panic!("no plan at attempt {i}"));
+            let plan = s
+                .begin_flush(t0)
+                .unwrap_or_else(|| panic!("no plan at attempt {i}"));
             reason = s.finish(&plan, Outcome::Locked, t0, ms(100));
             if reason.is_none() {
                 s.due_at = Some(t0);
@@ -906,7 +970,11 @@ mod tests {
         s.record("a.rs", t0, ms(100));
         s.record("late.rs", t0 + ms(500), ms(100));
         s.absorb(None, t0 + ms(100));
-        let left: Vec<String> = s.snapshot(t0 + ms(600)).into_iter().map(|e| e.path).collect();
+        let left: Vec<String> = s
+            .snapshot(t0 + ms(600))
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
         assert_eq!(left, vec!["late.rs".to_string()]);
         let mut scoped = WatchState::default();
         scoped.record("src/a.rs", t0, ms(100));
@@ -918,21 +986,34 @@ mod tests {
     #[test]
     fn opt_out_force_and_wsl_rules() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
         };
         let root = Path::new("/home/u/p");
-        assert!(watch_disabled_reason(root, &env(&[("SCHEHERAZADE_NO_WATCH", "1")]), false).is_some());
+        assert!(
+            watch_disabled_reason(root, &env(&[("SCHEHERAZADE_NO_WATCH", "1")]), false).is_some()
+        );
         assert!(watch_disabled_reason(root, &env(&[]), false).is_none());
         let drive = Path::new("/mnt/c/work/p");
         assert!(watch_disabled_reason(drive, &env(&[]), true).is_some());
         assert!(watch_disabled_reason(drive, &env(&[]), false).is_none());
-        assert!(watch_disabled_reason(drive, &env(&[("SCHEHERAZADE_FORCE_WATCH", "1")]), true).is_none());
+        assert!(
+            watch_disabled_reason(drive, &env(&[("SCHEHERAZADE_FORCE_WATCH", "1")]), true)
+                .is_none()
+        );
         assert!(watch_disabled_reason(Path::new("/mnt/wsl/p"), &env(&[]), true).is_none());
         // The opt-out beats the force switch.
         assert!(
             watch_disabled_reason(
                 root,
-                &env(&[("SCHEHERAZADE_NO_WATCH", "1"), ("SCHEHERAZADE_FORCE_WATCH", "1")]),
+                &env(&[
+                    ("SCHEHERAZADE_NO_WATCH", "1"),
+                    ("SCHEHERAZADE_FORCE_WATCH", "1")
+                ]),
                 false
             )
             .is_some()
@@ -947,17 +1028,29 @@ mod tests {
         std::fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
         std::fs::write(root.join("notes.log"), "x").unwrap();
 
-        let modified = event(EventKind::Modify(ModifyKind::Data(DataChange::Content)), &root.join("src/a.rs"));
-        assert_eq!(effect_of(root, &modified).files, vec!["src/a.rs".to_string()]);
+        let modified = event(
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            &root.join("src/a.rs"),
+        );
+        assert_eq!(
+            effect_of(root, &modified).files,
+            vec!["src/a.rs".to_string()]
+        );
 
         let read = event(EventKind::Access(AccessKind::Any), &root.join("src/a.rs"));
         assert_eq!(effect_of(root, &read), EventEffect::default());
 
-        let noise = event(EventKind::Create(CreateKind::File), &root.join("node_modules/x/y.js"));
+        let noise = event(
+            EventKind::Create(CreateKind::File),
+            &root.join("node_modules/x/y.js"),
+        );
         assert_eq!(effect_of(root, &noise), EventEffect::default());
         let unknown = event(EventKind::Modify(ModifyKind::Any), &root.join("notes.log"));
         assert_eq!(effect_of(root, &unknown), EventEffect::default());
-        let secret = event(EventKind::Create(CreateKind::File), &root.join("src/id_rsa"));
+        let secret = event(
+            EventKind::Create(CreateKind::File),
+            &root.join("src/id_rsa"),
+        );
         assert_eq!(effect_of(root, &secret), EventEffect::default());
     }
 
@@ -965,19 +1058,34 @@ mod tests {
     fn deleted_files_directory_removals_and_ignore_edits() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let gone = event(EventKind::Remove(RemoveKind::File), &root.join("src/gone.rs"));
-        assert_eq!(effect_of(root, &gone).files, vec!["src/gone.rs".to_string()]);
+        let gone = event(
+            EventKind::Remove(RemoveKind::File),
+            &root.join("src/gone.rs"),
+        );
+        assert_eq!(
+            effect_of(root, &gone).files,
+            vec!["src/gone.rs".to_string()]
+        );
 
         let dir_gone = event(EventKind::Remove(RemoveKind::Folder), &root.join("src/pkg"));
         assert!(effect_of(root, &dir_gone).full_scan);
 
-        let ignore_edit = event(EventKind::Modify(ModifyKind::Any), &root.join("sub/.gitignore"));
+        let ignore_edit = event(
+            EventKind::Modify(ModifyKind::Any),
+            &root.join("sub/.gitignore"),
+        );
         assert!(effect_of(root, &ignore_edit).full_scan);
-        let dependency_ignore = event(EventKind::Modify(ModifyKind::Any), &root.join("node_modules/p/.gitignore"));
+        let dependency_ignore = event(
+            EventKind::Modify(ModifyKind::Any),
+            &root.join("node_modules/p/.gitignore"),
+        );
         assert!(!effect_of(root, &dependency_ignore).full_scan);
 
         std::fs::create_dir_all(root.join("moved_in")).unwrap();
-        let created = event(EventKind::Create(CreateKind::Folder), &root.join("moved_in"));
+        let created = event(
+            EventKind::Create(CreateKind::Folder),
+            &root.join("moved_in"),
+        );
         let e = effect_of(root, &created);
         assert_eq!(e.files, vec!["moved_in".to_string()]);
         assert_eq!(e.new_dirs, vec![root.join("moved_in")]);
@@ -1004,7 +1112,10 @@ mod tests {
 
         let reader = Store::open(&cfg.db_path).unwrap();
         wait_until("catch-up", || {
-            reader.get_symbols_by_exact_name("before_edit", 5).map(|s| !s.is_empty()).unwrap_or(false)
+            reader
+                .get_symbols_by_exact_name("before_edit", 5)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
         });
         // The first query is gated on the catch-up and then needs no walk.
         let fresh = trusted_freshness(&root).expect("a healthy watcher is trusted");
@@ -1012,7 +1123,10 @@ mod tests {
 
         std::fs::write(root.join("a.rs"), "pub fn after_edit() {}\n").unwrap();
         wait_until("the saved file in the index", || {
-            reader.get_symbols_by_exact_name("after_edit", 5).map(|s| !s.is_empty()).unwrap_or(false)
+            reader
+                .get_symbols_by_exact_name("after_edit", 5)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
         });
         wait_until("pending to drain", || pending_files().is_empty());
         drop(handle);

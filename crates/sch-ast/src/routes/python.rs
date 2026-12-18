@@ -27,7 +27,8 @@ fn keyword<'t>(call: Node<'t>, src: &[u8], key: &str) -> Option<Node<'t>> {
     let mut cursor = args.walk();
     args.named_children(&mut cursor).find_map(|c| {
         (c.kind() == "keyword_argument"
-            && c.child_by_field_name("name").is_some_and(|n| node_text(n, src) == key))
+            && c.child_by_field_name("name")
+                .is_some_and(|n| node_text(n, src) == key))
         .then(|| c.child_by_field_name("value"))
         .flatten()
     })
@@ -71,7 +72,14 @@ fn django(nodes: &[Node<'_>], src: &[u8], out: &mut Vec<RouteHit>) {
             let trimmed = raw.trim_start_matches('^').trim_end_matches('$');
             join_path("", trimmed)
         };
-        out.push(hit_at(n, src, ANY_METHOD, path, "django", view_handler(*view, src)));
+        out.push(hit_at(
+            n,
+            src,
+            ANY_METHOD,
+            path,
+            "django",
+            view_handler(*view, src),
+        ));
     });
 }
 
@@ -166,7 +174,11 @@ fn drf_register(call: Node<'_>, src: &[u8], args: &[Node<'_>], out: &mut Vec<Rou
     ) else {
         return;
     };
-    let name = node_text(*view, src).rsplit('.').next().unwrap_or("").to_string();
+    let name = node_text(*view, src)
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_string();
     if !(name.ends_with("View") || name.ends_with("ViewSet")) {
         return;
     }
@@ -220,9 +232,8 @@ fn flask_url_rule(
             .unwrap_or_default()
     };
     let paths: Vec<String> = paths.into_iter().filter(|p| p.starts_with('/')).collect();
-    let view = keyword(call, src, "view_func").or_else(|| {
-        if is_rule { args.get(2).copied() } else { None }
-    });
+    let view = keyword(call, src, "view_func")
+        .or_else(|| if is_rule { args.get(2).copied() } else { None });
     let (Some(view), false) = (view, paths.is_empty()) else {
         return;
     };
@@ -264,7 +275,15 @@ fn flask_url_rule(
 }
 
 const DECORATOR_VERBS: [&str; 9] = [
-    "get", "post", "put", "delete", "patch", "head", "options", "route", "api_route",
+    "get",
+    "post",
+    "put",
+    "delete",
+    "patch",
+    "head",
+    "options",
+    "route",
+    "api_route",
 ];
 
 fn router_prefixes(nodes: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {

@@ -23,10 +23,21 @@ const EDGE_KIND_NAMES: [(&str, EdgeKind); 7] = [
 /// Parse a comma-separated `edge_types` value; blank or absent means every kind (an empty list).
 pub(super) fn parse_edge_kinds(arg: Option<&str>) -> Result<Vec<EdgeKind>> {
     let mut kinds = Vec::new();
-    for word in arg.unwrap_or("").split(',').map(str::trim).filter(|w| !w.is_empty()) {
-        let Some((_, kind)) = EDGE_KIND_NAMES.iter().find(|(name, _)| name.eq_ignore_ascii_case(word)) else {
+    for word in arg
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+    {
+        let Some((_, kind)) = EDGE_KIND_NAMES
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(word))
+        else {
             let known: Vec<&str> = EDGE_KIND_NAMES.iter().map(|(n, _)| *n).collect();
-            bail!("unknown edge type '{word}'; expected a comma-separated subset of: {}", known.join(", "));
+            bail!(
+                "unknown edge type '{word}'; expected a comma-separated subset of: {}",
+                known.join(", ")
+            );
         };
         if !kinds.contains(kind) {
             kinds.push(*kind);
@@ -46,7 +57,10 @@ pub(super) fn parse_direction(arg: Option<&str>, default: Direction) -> Result<D
 /// `path:line name` with `~` after the name for an inferred edge and `?` for an ambiguous one.
 pub(super) fn node_row(node: &GraphNodeSummary) -> String {
     let marker = node.confidence.map_or("", |c| c.marker());
-    format!("{}:{} {}{marker}", node.file_path, node.start_line, node.name)
+    format!(
+        "{}:{} {}{marker}",
+        node.file_path, node.start_line, node.name
+    )
 }
 
 /// One graph caller and the lines inside it that call the target.
@@ -62,7 +76,10 @@ impl CallerRow {
         let marker = self.node.confidence.map_or("", |c| c.marker());
         match callsites::render_sites(&self.sites) {
             Some(sites) => format!("{}:{sites} {}{marker}", self.node.file_path, self.node.name),
-            None => format!("{}:{} {}{marker} (def)", self.node.file_path, self.node.start_line, self.node.name),
+            None => format!(
+                "{}:{} {}{marker} (def)",
+                self.node.file_path, self.node.start_line, self.node.name
+            ),
         }
     }
 }
@@ -91,15 +108,25 @@ fn code_files(store: &Store) -> Result<Vec<String>> {
 pub(super) fn scan_for(root: &Path, store: &Store, targets: &[&SymbolRecord]) -> Result<CallScan> {
     let mut wanted: Vec<Target> = Vec::new();
     for t in targets {
-        if !wanted.iter().any(|w| w.name == t.name && w.defined_in == t.file_path) {
-            wanted.push(Target { name: t.name.clone(), defined_in: t.file_path.clone() });
+        if !wanted
+            .iter()
+            .any(|w| w.name == t.name && w.defined_in == t.file_path)
+        {
+            wanted.push(Target {
+                name: t.name.clone(),
+                defined_in: t.file_path.clone(),
+            });
         }
     }
     Ok(callsites::scan_calls(root, &code_files(store)?, &wanted))
 }
 
 fn span_of(sym: &SymbolRecord) -> Span {
-    Span { path: sym.file_path.clone(), start: sym.start_line, end: sym.end_line }
+    Span {
+        path: sym.file_path.clone(),
+        start: sym.start_line,
+        end: sym.end_line,
+    }
 }
 
 pub(super) fn evidence(eng: &GraphEngine, scan: &CallScan, target: &SymbolRecord) -> Evidence {
@@ -124,11 +151,20 @@ pub(super) fn evidence(eng: &GraphEngine, scan: &CallScan, target: &SymbolRecord
     let unlinked = if shared_name > 0 {
         Vec::new()
     } else {
-        let linked: Vec<Span> = callers.iter().filter_map(|c| eng.symbol(c.node.id)).map(span_of).collect();
+        let linked: Vec<Span> = callers
+            .iter()
+            .filter_map(|c| eng.symbol(c.node.id))
+            .map(span_of)
+            .collect();
         let own: Vec<Span> = same_name.iter().map(span_of).collect();
         callsites::unlinked(hits, &target.name, &linked, &own)
     };
-    Evidence { callers, unlinked, shared_name, partial: scan.partial }
+    Evidence {
+        callers,
+        unlinked,
+        shared_name,
+        partial: scan.partial,
+    }
 }
 
 /// How many unlinked call sites a response lists before counting the rest.
@@ -163,9 +199,19 @@ fn cfg_test_line(root: &Path, rel: &str) -> Option<u32> {
 
 /// Direct callers that are tests, as `path:lines name` rows (terse.py:753 `cmd_tests`): callers
 /// in test paths, flagged by the extractor, or below a `#[cfg(test)]` line of their file.
-pub(super) fn test_rows(root: &Path, eng: &GraphEngine, ev: &Evidence, target_id: i64) -> Vec<String> {
-    let test_ids: Vec<i64> = eng.tests_for(target_id, 1).into_iter().map(|n| n.id).collect();
-    let mut cfg_lines: std::collections::HashMap<String, Option<u32>> = std::collections::HashMap::new();
+pub(super) fn test_rows(
+    root: &Path,
+    eng: &GraphEngine,
+    ev: &Evidence,
+    target_id: i64,
+) -> Vec<String> {
+    let test_ids: Vec<i64> = eng
+        .tests_for(target_id, 1)
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    let mut cfg_lines: std::collections::HashMap<String, Option<u32>> =
+        std::collections::HashMap::new();
     ev.callers
         .iter()
         .filter(|c| {
@@ -199,7 +245,11 @@ pub(super) fn covered_test_rows(store: &Store, root: &Path, sym: &SymbolRecord) 
             .iter()
             .filter(|t| t.reason == sch_coverage::select::Reason::Direct)
             .map(|t| {
-                let note = if t.stale { ", stale: collected before HEAD" } else { "" };
+                let note = if t.stale {
+                    ", stale: collected before HEAD"
+                } else {
+                    ""
+                };
                 format!("{} (covered{note})", t.test_id)
             })
             .collect(),
@@ -227,8 +277,16 @@ pub(super) fn related_rows(nodes: &[sch_graph::RelatedNode]) -> Vec<String> {
     nodes
         .iter()
         .map(|r| {
-            let depth = if r.depth > 1 { format!(" (d{})", r.depth) } else { String::new() };
-            let kind = if r.kind == EdgeKind::Calls { String::new() } else { format!(" [{}]", r.kind.as_str()) };
+            let depth = if r.depth > 1 {
+                format!(" (d{})", r.depth)
+            } else {
+                String::new()
+            };
+            let kind = if r.kind == EdgeKind::Calls {
+                String::new()
+            } else {
+                format!(" [{}]", r.kind.as_str())
+            };
             format!("{}{kind}{depth}", node_row(&r.node))
         })
         .collect()
@@ -245,14 +303,30 @@ mod tests {
             parse_edge_kinds(Some("Calls, imports,calls")).unwrap(),
             [EdgeKind::Calls, EdgeKind::Imports]
         );
-        let err = parse_edge_kinds(Some("calls,teleports")).unwrap_err().to_string();
-        assert!(err.contains("teleports") && err.contains("doc_ref"), "{err}");
+        let err = parse_edge_kinds(Some("calls,teleports"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("teleports") && err.contains("doc_ref"),
+            "{err}"
+        );
     }
 
     #[test]
     fn direction_defaults_and_rejects_unknown_words() {
-        assert_eq!(parse_direction(None, Direction::Both).unwrap(), Direction::Both);
-        assert_eq!(parse_direction(Some("out"), Direction::In).unwrap(), Direction::Out);
-        assert!(parse_direction(Some("up"), Direction::In).unwrap_err().to_string().contains("in, out, both"));
+        assert_eq!(
+            parse_direction(None, Direction::Both).unwrap(),
+            Direction::Both
+        );
+        assert_eq!(
+            parse_direction(Some("out"), Direction::In).unwrap(),
+            Direction::Out
+        );
+        assert!(
+            parse_direction(Some("up"), Direction::In)
+                .unwrap_err()
+                .to_string()
+                .contains("in, out, both")
+        );
     }
 }

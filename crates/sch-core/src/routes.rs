@@ -66,9 +66,7 @@ pub fn disambiguated_route_name(base: &str, line: u32) -> String {
 /// Splits a route symbol name back into `(method, path)`, dropping a `@L<line>` disambiguator.
 pub fn split_route_name(name: &str) -> Option<(String, String)> {
     let base = match name.rfind("@L") {
-        Some(i)
-            if name[i + 2..].chars().all(|c| c.is_ascii_digit()) && i + 2 < name.len() =>
-        {
+        Some(i) if name[i + 2..].chars().all(|c| c.is_ascii_digit()) && i + 2 < name.len() => {
             &name[..i]
         }
         _ => name,
@@ -282,5 +280,4 @@ mod tests {
         assert_eq!(join_path("", ""), "/");
         assert_eq!(join_path("/a", "b/"), "/a/b/");
     }
-
 }

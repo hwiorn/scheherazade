@@ -89,7 +89,8 @@ pub fn cgroup_memory_available(root: &Path) -> Option<u64> {
         let reclaimable = stat.map(|s| parse_inactive_file(&s)).unwrap_or(0);
         limit.saturating_sub(usage.saturating_sub(reclaimable))
     };
-    if let Some(limit) = read(root, "sys/fs/cgroup/memory.max").and_then(|l| parse_cgroup_bytes(&l)) {
+    if let Some(limit) = read(root, "sys/fs/cgroup/memory.max").and_then(|l| parse_cgroup_bytes(&l))
+    {
         return Some(headroom(
             limit,
             read(root, "sys/fs/cgroup/memory.current"),
@@ -118,7 +119,10 @@ pub fn resources_from(root: &Path, parallelism: usize) -> Resources {
         (Some(h), Some(c)) => Some(h.min(c)),
         (h, c) => h.or(c),
     };
-    Resources { cpus, mem_available }
+    Resources {
+        cpus,
+        mem_available,
+    }
 }
 
 /// The budget of the running process.
@@ -177,7 +181,8 @@ mod tests {
 
     #[test]
     fn meminfo_reports_mem_available_in_bytes() {
-        let meminfo = "MemTotal:       16000000 kB\nMemFree:  100 kB\nMemAvailable:    8000000 kB\n";
+        let meminfo =
+            "MemTotal:       16000000 kB\nMemFree:  100 kB\nMemAvailable:    8000000 kB\n";
         assert_eq!(parse_mem_available(meminfo), Some(8_000_000 * 1024));
         assert_eq!(parse_mem_available("MemTotal: 1 kB\n"), None);
     }
@@ -213,7 +218,13 @@ mod tests {
     fn missing_cgroup_files_fall_back_to_parallelism() {
         let root = fake(&[]);
         let res = resources_from(root.path(), 6);
-        assert_eq!(res, Resources { cpus: 6, mem_available: None });
+        assert_eq!(
+            res,
+            Resources {
+                cpus: 6,
+                mem_available: None
+            }
+        );
     }
 
     #[test]
@@ -221,7 +232,10 @@ mod tests {
         let root = fake(&[
             ("sys/fs/cgroup/memory.max", "6000000000\n"),
             ("sys/fs/cgroup/memory.current", "5900000000\n"),
-            ("sys/fs/cgroup/memory.stat", "anon 1\ninactive_file 5000000000\n"),
+            (
+                "sys/fs/cgroup/memory.stat",
+                "anon 1\ninactive_file 5000000000\n",
+            ),
         ]);
         // 5.9GB used, of which 5GB is reclaimable cache: 6.0 - 0.9 = 5.1GB headroom.
         assert_eq!(cgroup_memory_available(root.path()), Some(5_100_000_000));
@@ -260,28 +274,43 @@ mod tests {
 
     #[test]
     fn default_uses_at_most_half_the_cpus() {
-        let res = Resources { cpus: 8, mem_available: gib(64) };
+        let res = Resources {
+            cpus: 8,
+            mem_available: gib(64),
+        };
         assert_eq!(index_threads(&res, None), 4);
-        let one = Resources { cpus: 1, mem_available: gib(64) };
+        let one = Resources {
+            cpus: 1,
+            mem_available: gib(64),
+        };
         assert_eq!(index_threads(&one, None), 1);
     }
 
     #[test]
     fn memory_caps_the_thread_count() {
         // 1 GiB * 70% / 256 MiB = 2 workers although 16 cpus would allow 8.
-        let res = Resources { cpus: 16, mem_available: gib(1) };
+        let res = Resources {
+            cpus: 16,
+            mem_available: gib(1),
+        };
         assert_eq!(index_threads(&res, None), 2);
     }
 
     #[test]
     fn starved_memory_still_leaves_one_worker() {
-        let res = Resources { cpus: 16, mem_available: Some(10 * 1024 * 1024) };
+        let res = Resources {
+            cpus: 16,
+            mem_available: Some(10 * 1024 * 1024),
+        };
         assert_eq!(index_threads(&res, None), 1);
     }
 
     #[test]
     fn explicit_override_beats_the_computed_size() {
-        let res = Resources { cpus: 8, mem_available: gib(1) };
+        let res = Resources {
+            cpus: 8,
+            mem_available: gib(1),
+        };
         assert_eq!(index_threads(&res, Some("6")), 6);
         assert_eq!(index_threads(&res, Some("0")), 1);
         assert_eq!(index_threads(&res, Some("999")), MAX_EXPLICIT_THREADS);
@@ -289,7 +318,10 @@ mod tests {
 
     #[test]
     fn unparsable_override_is_ignored() {
-        let res = Resources { cpus: 8, mem_available: gib(64) };
+        let res = Resources {
+            cpus: 8,
+            mem_available: gib(64),
+        };
         assert_eq!(index_threads(&res, Some("many")), 4);
     }
 }

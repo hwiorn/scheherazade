@@ -16,23 +16,19 @@ use std::sync::LazyLock;
 static MAPPING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"@(Get|Post|Put|Delete|Patch|Request)Mapping\b").expect("static regex")
 });
-static CLASS_DECL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:class|interface|record)\s+(\w+)").expect("static regex")
-});
+static CLASS_DECL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:class|interface|record)\s+(\w+)").expect("static regex"));
 static METHOD_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\w+)\s*\(").expect("static regex"));
 static PATH_KEYED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?:^|[,(\s])(?:value|path)\s*=\s*(\{[^}]*\}|"(?:[^"\\]|\\.)*"|[A-Za-z_][\w.]*)"#,
-    )
-    .expect("static regex")
+    Regex::new(r#"(?:^|[,(\s])(?:value|path)\s*=\s*(\{[^}]*\}|"(?:[^"\\]|\\.)*"|[A-Za-z_][\w.]*)"#)
+        .expect("static regex")
 });
 static PATH_POSITIONAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(\{[^}]*\}|"(?:[^"\\]|\\.)*"|[A-Za-z_][\w.]*)"#).expect("static regex")
 });
-static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#""((?:[^"\\]|\\.)*)"|([A-Za-z_][\w.]*)"#).expect("static regex")
-});
+static PATH_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""((?:[^"\\]|\\.)*)"|([A-Za-z_][\w.]*)"#).expect("static regex"));
 static STRING_CONST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\bstatic\s+final\s+String\s+(\w+)\s*=\s*"([^"]*)"\s*;"#).expect("static regex")
 });
@@ -125,7 +121,10 @@ fn classes(text: &str) -> Vec<ClassSpan> {
     let mut out = Vec::new();
     for caps in CLASS_DECL.captures_iter(text) {
         let whole = caps.get(0).expect("group 0");
-        let Some(open) = text[whole.end()..].find(['{', ';']).map(|p| whole.end() + p) else {
+        let Some(open) = text[whole.end()..]
+            .find(['{', ';'])
+            .map(|p| whole.end() + p)
+        else {
             continue;
         };
         if b[open] != b'{' {
@@ -198,7 +197,9 @@ fn paths_of(args: &str, consts: &HashMap<String, String>) -> Option<Vec<String>>
     if NAMED_FIRST.is_match(args) {
         return Some(vec![String::new()]);
     }
-    PATH_POSITIONAL.captures(args).map(|caps| paths_in(&caps[1]))
+    PATH_POSITIONAL
+        .captures(args)
+        .map(|caps| paths_in(&caps[1]))
 }
 
 fn methods_of(kind: &str, args: &str) -> Vec<String> {
@@ -383,7 +384,10 @@ mod tests {
         );
         assert_eq!(
             got,
-            vec![t("GET", "/users", Some("a")), t("POST", "/users", Some("b"))]
+            vec![
+                t("GET", "/users", Some("a")),
+                t("POST", "/users", Some("b"))
+            ]
         );
     }
 

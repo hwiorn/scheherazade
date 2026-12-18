@@ -22,13 +22,68 @@ const NAMED_RECEIVERS: [&str; 2] = ["app", "router"];
 /// Response/array/promise helpers whose calls inside a handler body are noise, not the
 /// business flow (codegraph `express.ts` L55-62).
 const RESERVED_CALLS: &[&str] = &[
-    "json", "jsonp", "send", "sendStatus", "sendFile", "status", "end", "redirect", "render",
-    "set", "get", "header", "type", "format", "attachment", "download", "cookie", "clearCookie",
-    "append", "location", "vary", "links", "accepts", "is", "next", "then", "catch", "finally",
-    "resolve", "reject", "all", "race", "map", "filter", "forEach", "reduce", "find", "push",
-    "pop", "slice", "splice", "includes", "keys", "values", "entries", "assign", "parse",
-    "stringify", "log", "error", "warn", "info", "String", "Number", "Boolean", "Array",
-    "Object", "Date", "Math", "JSON", "Promise", "require",
+    "json",
+    "jsonp",
+    "send",
+    "sendStatus",
+    "sendFile",
+    "status",
+    "end",
+    "redirect",
+    "render",
+    "set",
+    "get",
+    "header",
+    "type",
+    "format",
+    "attachment",
+    "download",
+    "cookie",
+    "clearCookie",
+    "append",
+    "location",
+    "vary",
+    "links",
+    "accepts",
+    "is",
+    "next",
+    "then",
+    "catch",
+    "finally",
+    "resolve",
+    "reject",
+    "all",
+    "race",
+    "map",
+    "filter",
+    "forEach",
+    "reduce",
+    "find",
+    "push",
+    "pop",
+    "slice",
+    "splice",
+    "includes",
+    "keys",
+    "values",
+    "entries",
+    "assign",
+    "parse",
+    "stringify",
+    "log",
+    "error",
+    "warn",
+    "info",
+    "String",
+    "Number",
+    "Boolean",
+    "Array",
+    "Object",
+    "Date",
+    "Math",
+    "JSON",
+    "Promise",
+    "require",
 ];
 
 static EXPRESS_FACTORY: LazyLock<Regex> = LazyLock::new(|| {
@@ -65,8 +120,7 @@ pub(super) fn extract(root: Node<'_>, src: &[u8], rel_path: &str) -> RouteExtrac
             return;
         };
         let property = node_text(func.child_by_field_name("property").unwrap_or(func), src);
-        if let Some(path) = chain_origin(n, src, &receivers).filter(|_| VERBS.contains(&property))
-        {
+        if let Some(path) = chain_origin(n, src, &receivers).filter(|_| VERBS.contains(&property)) {
             out.routes.push(route(n, src, property, path, &args));
             return;
         }
@@ -77,7 +131,8 @@ pub(super) fn extract(root: Node<'_>, src: &[u8], rel_path: &str) -> RouteExtrac
             return;
         };
         if property == "use" {
-            if let Some(stem) = mount_target(*args.last().expect("non-empty"), src, rel_path, &imports)
+            if let Some(stem) =
+                mount_target(*args.last().expect("non-empty"), src, rel_path, &imports)
             {
                 out.mounts.push(MountHit {
                     prefix: path,
@@ -125,7 +180,9 @@ fn registers(func: Node<'_>, src: &[u8], receivers: &HashSet<String>) -> bool {
 
 /// For a link of `recv.route('/p').get(a).put(b)`: the path of the `.route('/p')` it hangs off.
 fn chain_origin(call: Node<'_>, src: &[u8], receivers: &HashSet<String>) -> Option<String> {
-    let mut cur = call.child_by_field_name("function")?.child_by_field_name("object")?;
+    let mut cur = call
+        .child_by_field_name("function")?
+        .child_by_field_name("object")?;
     loop {
         if cur.kind() != "call_expression" {
             return None;
@@ -272,7 +329,10 @@ fn import_specs(nodes: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {
             walk(n, &mut |c| {
                 if c.kind() == "identifier"
                     && c.parent().is_some_and(|p| {
-                        matches!(p.kind(), "import_clause" | "namespace_import" | "import_specifier")
+                        matches!(
+                            p.kind(),
+                            "import_clause" | "namespace_import" | "import_specifier"
+                        )
                     })
                 {
                     // For `{ a as x }` the alias is the last identifier; later ones overwrite.
@@ -282,8 +342,10 @@ fn import_specs(nodes: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {
         }
         "variable_declarator" => {
             if let (Some(name), Some(spec)) = (
-                n.child_by_field_name("name").filter(|x| x.kind() == "identifier"),
-                n.child_by_field_name("value").and_then(|v| require_spec(v, src)),
+                n.child_by_field_name("name")
+                    .filter(|x| x.kind() == "identifier"),
+                n.child_by_field_name("value")
+                    .and_then(|v| require_spec(v, src)),
             ) {
                 out.insert(node_text(name, src).to_string(), spec);
             }
@@ -317,9 +379,9 @@ fn mount_target(
         let ident = match last.kind() {
             "identifier" => node_text(last, src),
             "member_expression"
-                if last
-                    .child_by_field_name("property")
-                    .is_some_and(|p| matches!(node_text(p, src), "default" | "router" | "routes")) =>
+                if last.child_by_field_name("property").is_some_and(|p| {
+                    matches!(node_text(p, src), "default" | "router" | "routes")
+                }) =>
             {
                 node_text(last.child_by_field_name("object")?, src)
             }
@@ -352,8 +414,8 @@ fn module_stem(rel_path: &str, spec: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{run, run_all, t, tuples};
     use super::super::MountHit;
+    use super::super::tests::{run, run_all, t, tuples};
 
     fn routes(lang: &str, src: &str) -> Vec<(String, String, Option<String>)> {
         tuples(&run(lang, "server.js", src))

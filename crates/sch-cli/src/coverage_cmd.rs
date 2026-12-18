@@ -109,8 +109,12 @@ pub fn run(config: &Config, action: CoverageAction, json_out: bool) -> Result<i3
 
 fn collect(config: &Config, a: CollectArgs, json_out: bool) -> Result<()> {
     let root = &config.project_root;
-    let granularity = Granularity::parse(&a.granularity)
-        .with_context(|| format!("--granularity must be `test` or `file`, got `{}`", a.granularity))?;
+    let granularity = Granularity::parse(&a.granularity).with_context(|| {
+        format!(
+            "--granularity must be `test` or `file`, got `{}`",
+            a.granularity
+        )
+    })?;
     let timeout = Duration::from_secs(a.timeout.max(1));
     let (store, lagging) = open_synced(config, a.no_sync)?;
     if lagging {
@@ -135,7 +139,9 @@ fn collect(config: &Config, a: CollectArgs, json_out: bool) -> Result<()> {
         }
         "command" => {
             let list: Vec<String> = serde_json::from_str(
-                a.list_json.as_deref().context("--runner command needs --list-json")?,
+                a.list_json
+                    .as_deref()
+                    .context("--runner command needs --list-json")?,
             )
             .context("--list-json must be a JSON array of strings")?;
             if a.cmd.is_empty() {
@@ -155,8 +161,19 @@ fn collect(config: &Config, a: CollectArgs, json_out: bool) -> Result<()> {
         other => bail!("unknown runner `{other}` (expected pytest, lcov-dir or command)"),
     };
     let rev = diff::collection_rev(root).ok();
-    let report = ingest(&store, &tests, root, &IngestMeta { rev: rev.clone(), at: Store::now_unix() })?;
-    let granularity_str = tests.first().map(|t| t.granularity.as_str()).unwrap_or("test");
+    let report = ingest(
+        &store,
+        &tests,
+        root,
+        &IngestMeta {
+            rev: rev.clone(),
+            at: Store::now_unix(),
+        },
+    )?;
+    let granularity_str = tests
+        .first()
+        .map(|t| t.granularity.as_str())
+        .unwrap_or("test");
     if json_out {
         println!(
             "{}",
@@ -174,7 +191,10 @@ fn collect(config: &Config, a: CollectArgs, json_out: bool) -> Result<()> {
             rev.as_deref().unwrap_or("unknown rev")
         );
         if !report.skipped_files.is_empty() {
-            println!("skipped {} files not in the index", report.skipped_files.len());
+            println!(
+                "skipped {} files not in the index",
+                report.skipped_files.len()
+            );
         }
     }
     Ok(())
@@ -189,11 +209,17 @@ fn tests_for_cmd(config: &Config, a: TestsForArgs, json_out: bool) -> Result<i32
     };
     let (store, lagging) = open_synced(config, a.no_sync)?;
     if lagging {
-        eprintln!("warning: the index is being updated by another process; symbol spans may lag the files");
+        eprintln!(
+            "warning: the index is being updated by another process; symbol spans may lag the files"
+        );
     }
     let res = tests_for(
         &store,
-        &TestsForSpec { repo_root: config.project_root.clone(), target, head_rev: None },
+        &TestsForSpec {
+            repo_root: config.project_root.clone(),
+            target,
+            head_rev: None,
+        },
     )?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&res)?);

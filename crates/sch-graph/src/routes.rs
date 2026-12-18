@@ -46,7 +46,12 @@ pub fn resolve_routes(syms: &[SymbolRecord], hints: &[StoredEdgeHint]) -> RouteR
     let hint_by_route: HashMap<(&str, &str), &str> = hints
         .iter()
         .filter(|h| decode_mount_hint_source(&h.src_name).is_none())
-        .map(|h| ((h.file_path.as_str(), h.src_name.as_str()), h.dst_name.as_str()))
+        .map(|h| {
+            (
+                (h.file_path.as_str(), h.src_name.as_str()),
+                h.dst_name.as_str(),
+            )
+        })
         .collect();
     let mount_prefixes = mount_prefixes(hints);
 
@@ -478,7 +483,13 @@ mod tests {
             ],
         );
         assert!(r.edges.is_empty());
-        assert!(r.bindings[0].reason.as_deref().unwrap().contains("not found"));
+        assert!(
+            r.bindings[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("not found")
+        );
         assert_eq!(r.bindings[1].handler_ref, None);
         assert!(r.bindings[1].reason.as_deref().unwrap().contains("inline"));
     }
@@ -497,10 +508,34 @@ mod tests {
     fn class_qualified_handler_finds_the_method_inside_the_class_range() {
         let syms = [
             route(1, "config/routes.rb", "GET /users"),
-            sym(2, "app/controllers/users_controller.rb", "UsersController", "class", (0, 200)),
-            sym(3, "app/controllers/users_controller.rb", "index", "method", (20, 60)),
-            sym(4, "app/controllers/posts_controller.rb", "PostsController", "class", (0, 200)),
-            sym(5, "app/controllers/posts_controller.rb", "index", "method", (20, 60)),
+            sym(
+                2,
+                "app/controllers/users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 200),
+            ),
+            sym(
+                3,
+                "app/controllers/users_controller.rb",
+                "index",
+                "method",
+                (20, 60),
+            ),
+            sym(
+                4,
+                "app/controllers/posts_controller.rb",
+                "PostsController",
+                "class",
+                (0, 200),
+            ),
+            sym(
+                5,
+                "app/controllers/posts_controller.rb",
+                "index",
+                "method",
+                (20, 60),
+            ),
         ];
         let b = one(
             &syms,
@@ -514,7 +549,13 @@ mod tests {
     fn missing_action_in_known_class_is_unresolved_not_guessed() {
         let syms = [
             route(1, "config/routes.rb", "GET /users"),
-            sym(2, "users_controller.rb", "UsersController", "class", (0, 200)),
+            sym(
+                2,
+                "users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 200),
+            ),
             sym(3, "posts_controller.rb", "index", "method", (0, 60)),
         ];
         let b = one(
@@ -529,10 +570,34 @@ mod tests {
     fn rails_module_prefix_disambiguates_same_named_controllers() {
         let syms = [
             route(1, "config/routes.rb", "GET /admin/users"),
-            sym(2, "app/controllers/users_controller.rb", "UsersController", "class", (0, 100)),
-            sym(3, "app/controllers/users_controller.rb", "index", "method", (10, 50)),
-            sym(4, "app/controllers/admin/users_controller.rb", "UsersController", "class", (0, 100)),
-            sym(5, "app/controllers/admin/users_controller.rb", "index", "method", (10, 50)),
+            sym(
+                2,
+                "app/controllers/users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 100),
+            ),
+            sym(
+                3,
+                "app/controllers/users_controller.rb",
+                "index",
+                "method",
+                (10, 50),
+            ),
+            sym(
+                4,
+                "app/controllers/admin/users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 100),
+            ),
+            sym(
+                5,
+                "app/controllers/admin/users_controller.rb",
+                "index",
+                "method",
+                (10, 50),
+            ),
         ];
         let b = one(
             &syms,
@@ -574,29 +639,79 @@ mod tests {
             ],
         );
         assert_eq!(r.bindings.len(), 2);
-        assert!(r.bindings.iter().all(|b| b.path == "/x" && b.method == "GET"));
+        assert!(
+            r.bindings
+                .iter()
+                .all(|b| b.path == "/x" && b.method == "GET")
+        );
     }
 
     #[test]
     fn rails_prefers_the_conventional_controller_path_over_same_named_classes() {
         let syms = [
             route(1, "config/routes.rb", "GET /users"),
-            sym(2, "app/controllers/users_controller.rb", "UsersController", "class", (0, 100)),
-            sym(3, "app/controllers/users_controller.rb", "index", "method", (10, 50)),
-            sym(4, "app/controllers/admin/users_controller.rb", "UsersController", "class", (0, 100)),
-            sym(5, "app/controllers/admin/users_controller.rb", "index", "method", (10, 50)),
+            sym(
+                2,
+                "app/controllers/users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 100),
+            ),
+            sym(
+                3,
+                "app/controllers/users_controller.rb",
+                "index",
+                "method",
+                (10, 50),
+            ),
+            sym(
+                4,
+                "app/controllers/admin/users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 100),
+            ),
+            sym(
+                5,
+                "app/controllers/admin/users_controller.rb",
+                "index",
+                "method",
+                (10, 50),
+            ),
         ];
-        let plain = one(&syms, &[hint("config/routes.rb", "GET /users", "rails:users#index")]);
+        let plain = one(
+            &syms,
+            &[hint("config/routes.rb", "GET /users", "rails:users#index")],
+        );
         assert_eq!(plain.handler_symbol_id, Some(3));
         let ambiguous_syms = [
             syms[0].clone(),
             syms[3].clone(),
             syms[4].clone(),
-            sym(6, "lib/engine/users_controller.rb", "UsersController", "class", (0, 100)),
-            sym(7, "lib/engine/users_controller.rb", "index", "method", (10, 50)),
+            sym(
+                6,
+                "lib/engine/users_controller.rb",
+                "UsersController",
+                "class",
+                (0, 100),
+            ),
+            sym(
+                7,
+                "lib/engine/users_controller.rb",
+                "index",
+                "method",
+                (10, 50),
+            ),
         ];
-        let b = one(&ambiguous_syms, &[hint("config/routes.rb", "GET /users", "rails:users#index")]);
-        assert_eq!(b.status, RouteStatus::Unresolved, "no conventional file, two candidates");
+        let b = one(
+            &ambiguous_syms,
+            &[hint("config/routes.rb", "GET /users", "rails:users#index")],
+        );
+        assert_eq!(
+            b.status,
+            RouteStatus::Unresolved,
+            "no conventional file, two candidates"
+        );
     }
 
     #[test]
@@ -615,12 +730,19 @@ mod tests {
         );
         assert_eq!(b.handler_symbol_id, Some(2));
         r.start_line = 40;
-        let miss = one(&[r, other], &[hint("UserController.java", "GET /users", "spring:list")]);
+        let miss = one(
+            &[r, other],
+            &[hint("UserController.java", "GET /users", "spring:list")],
+        );
         assert_eq!(miss.status, RouteStatus::Unresolved);
     }
 
     fn mount(file: &str, prefix: &str, target: &str) -> StoredEdgeHint {
-        hint(file, &sch_core::routes::mount_hint_source(prefix), &format!("express:{target}"))
+        hint(
+            file,
+            &sch_core::routes::mount_hint_source(prefix),
+            &format!("express:{target}"),
+        )
     }
 
     #[test]
@@ -686,7 +808,10 @@ mod tests {
             .replace_file_symbols(
                 f,
                 "app.py",
-                &[mk("list_users", "function", 3), mk("GET /users", "route", 1)],
+                &[
+                    mk("list_users", "function", 3),
+                    mk("GET /users", "route", 1),
+                ],
             )
             .unwrap();
         store
@@ -696,8 +821,15 @@ mod tests {
                 &stat,
                 "h",
                 "r",
-                &[mk("list_users", "function", 3), mk("GET /users", "route", 1)],
-                &[("GET /users".into(), "flask:list_users".into(), EdgeKind::Route)],
+                &[
+                    mk("list_users", "function", 3),
+                    mk("GET /users", "route", 1),
+                ],
+                &[(
+                    "GET /users".into(),
+                    "flask:list_users".into(),
+                    EdgeKind::Route,
+                )],
             )
             .unwrap();
         let all = store.all_symbols().unwrap();
@@ -713,7 +845,13 @@ mod tests {
             confidence: 0.5,
         }];
         let counts = apply_routes(&mut store, &all, &mut resolved).unwrap();
-        assert_eq!(counts, RouteCounts { total: 1, resolved: 1 });
+        assert_eq!(
+            counts,
+            RouteCounts {
+                total: 1,
+                resolved: 1
+            }
+        );
         assert_eq!(resolved.len(), 1, "guessed edge dropped, exact edge added");
         assert_eq!(resolved[0].dst_id, handler);
         let rec = store.routes_for_handler(handler).unwrap();

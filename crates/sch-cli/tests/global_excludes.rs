@@ -23,7 +23,14 @@ fn global_git_ignore_file_hides_files_from_the_index() {
         .env("SCHEHERAZADE_NO_WATCH", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["stats"]["files"], 1, "only kept.rs may be indexed: {json}");
+    assert_eq!(
+        json["stats"]["files"], 1,
+        "only kept.rs may be indexed: {json}"
+    );
 }

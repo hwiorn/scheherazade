@@ -15,7 +15,10 @@ pub struct FileChange {
 impl FileChange {
     /// The whole file counts as changed.
     pub fn whole(path: &str) -> Self {
-        Self { path: path.to_string(), ranges: vec![(1, u32::MAX)] }
+        Self {
+            path: path.to_string(),
+            ranges: vec![(1, u32::MAX)],
+        }
     }
 }
 
@@ -30,8 +33,8 @@ fn comment_prefixes(path: &str) -> &'static [&'static str] {
     let ext = path.rsplit('.').next().unwrap_or("");
     match ext {
         "py" | "rb" | "sh" | "bash" | "yml" | "yaml" | "toml" | "pl" | "r" => &["#"],
-        "rs" | "go" | "js" | "jsx" | "ts" | "tsx" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp"
-        | "cs" | "swift" | "scala" | "php" => &["//", "/*", "*/", "*"],
+        "rs" | "go" | "js" | "jsx" | "ts" | "tsx" | "java" | "kt" | "c" | "cc" | "cpp" | "h"
+        | "hpp" | "cs" | "swift" | "scala" | "php" => &["//", "/*", "*/", "*"],
         _ => &[],
     }
 }
@@ -94,7 +97,11 @@ pub fn parse_diff(diff: &str) -> Vec<FileChange> {
             if path.is_some()
                 && let Some((start, count)) = parse_header(line)
             {
-                hunks.push(Hunk { start, count, text: Vec::new() });
+                hunks.push(Hunk {
+                    start,
+                    count,
+                    text: Vec::new(),
+                });
             }
         } else if let Some(h) = hunks.last_mut()
             && (line.starts_with('+') || line.starts_with('-'))
@@ -122,7 +129,11 @@ fn git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
 fn git_ok(root: &Path, args: &[&str]) -> Result<String> {
     let o = git(root, args)?;
     if !o.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
@@ -153,14 +164,28 @@ pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
 
 /// Changes between `base` and the working tree (tracked files).
 pub fn diff_since(root: &Path, base: &str) -> Result<Vec<FileChange>> {
-    let text = git_ok_raw(root, &["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base])?;
+    let text = git_ok_raw(
+        root,
+        &[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            base,
+        ],
+    )?;
     Ok(parse_diff(&text))
 }
 
 fn git_ok_raw(root: &Path, args: &[&str]) -> Result<String> {
     let o = git(root, args)?;
     if !o.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
@@ -175,7 +200,13 @@ mod tests {
     fn parses_ranges_drops_comment_only_hunks_and_deleted_files() {
         let c = parse_diff(DIFF);
         assert_eq!(c.len(), 2, "{c:?}");
-        assert_eq!(c[0], FileChange { path: "src/calc.py".into(), ranges: vec![(4, 5), (22, 22)] });
+        assert_eq!(
+            c[0],
+            FileChange {
+                path: "src/calc.py".into(),
+                ranges: vec![(4, 5), (22, 22)]
+            }
+        );
         assert_eq!(c[1].path, "README.md");
     }
 
@@ -198,8 +229,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
         let run = |a: &[&str]| {
-            let o = Command::new("git").arg("-C").arg(r).args(["-c", "user.email=a@b", "-c", "user.name=t", "-c", "commit.gpgsign=false"]).args(a).output().unwrap();
-            assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(r)
+                .args([
+                    "-c",
+                    "user.email=a@b",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
         };
         run(&["init", "-q", "-b", "main"]);
         std::fs::write(r.join("a.py"), "def f():\n    return 1\n").unwrap();
@@ -210,7 +258,13 @@ mod tests {
         std::fs::write(r.join("a.py"), "def f():\n    return 2\n").unwrap();
         assert_eq!(collection_rev(r).unwrap(), format!("{first}+dirty"));
         let ch = diff_since(r, "HEAD").unwrap();
-        assert_eq!(ch, vec![FileChange { path: "a.py".into(), ranges: vec![(2, 2)] }]);
+        assert_eq!(
+            ch,
+            vec![FileChange {
+                path: "a.py".into(),
+                ranges: vec![(2, 2)]
+            }]
+        );
         run(&["commit", "-q", "-am", "two"]);
         assert!(is_ancestor(r, &first, "HEAD"));
         assert!(!is_ancestor(r, "HEAD", &first));
