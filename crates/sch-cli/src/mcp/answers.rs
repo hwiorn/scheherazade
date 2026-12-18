@@ -265,11 +265,15 @@ fn store_covering(store: &Store, sym: &SymbolRecord) -> Result<bool> {
 
 /// A labelled guess for a name that matched nothing; never presented as a result.
 pub(super) fn suggestion_line(eng: &GraphEngine, query: &str) -> Option<String> {
-    let s = eng.suggest_symbol(query)?;
-    Some(format!(
+    eng.suggest_symbol(query)
+        .map(|guess| suggestion_text(&guess))
+}
+
+pub(super) fn suggestion_text(s: &SymbolRecord) -> String {
+    format!(
         "suggestion (a guess to verify, not a match): {} at {}:{} #{}\n",
         s.name, s.file_path, s.start_line, s.id
-    ))
+    )
 }
 
 /// Rows of a `related` walk: `path:line name~`, deeper hops tagged `(dN)`.

@@ -3,12 +3,14 @@ mod doc_refs;
 mod doc_test_support;
 mod docs;
 mod routes;
+mod symbol_scan;
 pub use doc_refs::{DocRefStats, EXTRACTED as DOC_REF_EXTRACTED, INFERRED as DOC_REF_INFERRED};
 pub use docs::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, SectionSymbol,
     SectionText,
 };
 pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
+pub use symbol_scan::SymbolText;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
