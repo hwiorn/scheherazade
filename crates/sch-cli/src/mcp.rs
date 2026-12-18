@@ -18,7 +18,10 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+mod answers;
+mod callsites;
 mod explore;
+mod references;
 
 pub struct McpServer {
     config: Config,
@@ -251,9 +254,15 @@ impl McpServer {
                         s.start_line, s.end_line, s.kind, s.name, s.id
                     ));
                 }
-                push_notes(
-                    &mut out,
-                    text::truncated_note(syms.len(), OVERVIEW_MAX_SYMBOLS),
+                let out = with_banners(
+                    out,
+                    text::truncation_banner(
+                        "symbols",
+                        OVERVIEW_MAX_SYMBOLS,
+                        syms.len(),
+                        false,
+                        "explore a symbol name or read_ranges for the rest",
+                    ),
                     &freshness,
                 );
                 let full_size = std::fs::metadata(self.config.project_root.join(file_path))
@@ -307,38 +316,22 @@ impl McpServer {
                 for (path, rev) in &revs {
                     out.push_str(&format!("rev {path} {rev}\n"));
                 }
-                push_notes(&mut out, text::truncated_note(total, limit), &freshness);
-                Ok(Value::String(out))
+                if total == 0 {
+                    out.push_str(&format!("no symbols match {query:?}\n"));
+                    if let Some(hint) = answers::suggestion_line(&eng, query) {
+                        out.push_str(&hint);
+                    }
+                }
+                let banner = text::truncation_banner(
+                    "symbols",
+                    limit.min(total),
+                    total,
+                    false,
+                    &format!("max_results={total} returns all"),
+                );
+                Ok(Value::String(with_banners(out, banner, &freshness)))
             }
-            "find_referencing_symbols" => {
-                let rel = args["file_path"].as_str().ok_or_else(|| {
-                    anyhow::anyhow!("missing required string argument: file_path")
-                })?;
-                let line = args["line"].as_u64().unwrap_or(1) as u32;
-                let ch = args["character"].as_u64().unwrap_or(0) as u32;
-                let limit = max_results_arg(&args);
-                let abs = safe_resolve_path(&self.config.project_root, rel)?;
-                let (_, lang) = detect_language(&abs);
-                let refs = self
-                    .lsp_pool
-                    .references(&lang, &abs, line.saturating_sub(1), ch)
-                    .await?;
-                let positions = text::reference_lines(&refs, &self.config.project_root);
-                let mut out = String::new();
-                if positions.is_empty() {
-                    out.push_str(text::no_references_note());
-                    out.push('\n');
-                }
-                for position in positions.iter().take(limit) {
-                    out.push_str(position);
-                    out.push('\n');
-                }
-                if let Some(note) = text::truncated_note(positions.len(), limit) {
-                    out.push_str(&note);
-                    out.push('\n');
-                }
-                Ok(Value::String(out))
-            }
+            "find_referencing_symbols" => self.find_references(&args).await,
             "query_graph" => {
                 let mode = args["mode"].as_str().unwrap_or("god_nodes");
                 let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
@@ -370,29 +363,7 @@ impl McpServer {
                 };
                 Ok(json!({ "mode": mode, "freshness": freshness, "data": payload }))
             }
-            "analyze_impact" => {
-                let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
-                let depth = args["depth"].as_u64().unwrap_or(3) as usize;
-                let limit = args["limit"].as_u64().unwrap_or(50) as usize;
-                let mut store = self.store.lock().await;
-                let mut freshness = sync_index(&self.config, &mut store)?;
-                let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
-                if snap_stale {
-                    freshness.stale = true;
-                    if !freshness
-                        .stale_files
-                        .iter()
-                        .any(|s| s == "<indexing_in_progress>")
-                    {
-                        freshness
-                            .stale_files
-                            .push("<indexing_in_progress>".to_string());
-                    }
-                }
-                Ok(
-                    json!({ "freshness": freshness, "impact": eng.analyze_impact_capped(sym_id, depth, limit) }),
-                )
-            }
+            "analyze_impact" => self.analyze_impact(&args).await,
             "locate_and_expand" => {
                 let action = args["action"].as_str().unwrap_or("locate");
                 if action == "locate" {
@@ -479,10 +450,14 @@ impl McpServer {
                 if hits.is_empty() {
                     out.push_str("no matches\n");
                 }
-                let more = text::truncated_note(hits.len(), limit)
-                    .map(|n| if hits.len() >= probe { format!("{n}+") } else { n });
-                push_notes(&mut out, more, &freshness);
-                Ok(Value::String(out))
+                let banner = text::truncation_banner(
+                    "lines",
+                    limit.min(hits.len()),
+                    hits.len(),
+                    hits.len() >= probe,
+                    &format!("max_results={} returns all", hits.len()),
+                );
+                Ok(Value::String(with_banners(out, banner, &freshness)))
             }
             "read_ranges" => {
                 let file_path = args["file_path"].as_str().ok_or_else(|| {
@@ -889,12 +864,15 @@ fn note_snapshot_stale(freshness: &mut FreshnessEnvelope, snap_stale: bool) {
     }
 }
 
-/// Append the truncation and staleness notes that close a text response.
-fn push_notes(out: &mut String, truncated: Option<String>, freshness: &FreshnessEnvelope) {
-    for note in [truncated, text::freshness_note(freshness)].into_iter().flatten() {
-        out.push_str(&note);
-        out.push('\n');
+/// Put the truncation and pending banners above `body`: a clipped or lagging answer announces
+/// itself before the reader trusts the rows below it.
+fn with_banners(body: String, truncated: Option<String>, freshness: &FreshnessEnvelope) -> String {
+    let mut out = String::new();
+    for banner in [truncated, text::pending_banner(freshness)].into_iter().flatten() {
+        out.push_str(&banner);
     }
+    out.push_str(&body);
+    out
 }
 
 /// Internal route key: `tool.op` for tools that take an `op`, the tool name otherwise.
@@ -975,12 +953,17 @@ mod tests {
             .collect()
     }
 
+    /// The lines of a text answer below its `pending:` and `[!]` banners.
+    fn body_lines(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().filter(|l| !l.starts_with("pending:") && !l.starts_with("[!]"))
+    }
+
     /// `(symbol_id, rev)` of the first symbol matching `query`, read from the text lines an
     /// agent sees: `path:line kind name #id` and `rev <path> <rev>`.
     async fn symbol_ref(srv: &McpServer, query: &str) -> (i64, String) {
         let found = srv.dispatch_tool("find_symbol", json!({ "query": query })).await.unwrap();
         let text = found.as_str().expect("find_symbol returns text").to_string();
-        let first = text.lines().next().unwrap();
+        let first = body_lines(&text).next().unwrap();
         let id = first.rsplit_once(" #").unwrap().1.parse().unwrap();
         let path = first.split(':').next().unwrap();
         let rev_line = text.lines().find(|l| l.starts_with(&format!("rev {path} "))).unwrap();
@@ -1048,7 +1031,7 @@ mod tests {
     async fn find_symbol_answers_with_compact_text_lines() {
         let (_dir, srv) = fixture_server().await;
         let text = call_text(&srv, "find_symbol", json!({"query":"beta"})).await;
-        let first = text.lines().next().unwrap();
+        let first = body_lines(&text).next().unwrap();
         assert!(first.starts_with("src/lib.rs:2 ") && first.contains(" beta #"), "{text}");
         assert!(serde_json::from_str::<Value>(&text).is_err(), "must not be JSON: {text}");
         let rev_line = text.lines().find(|l| l.starts_with("rev src/lib.rs ")).unwrap();
@@ -1066,19 +1049,24 @@ mod tests {
         let (_dir, srv) = many_functions_server(25).await;
         let text = call_text(&srv, "find_symbol", json!({"query":"widget"})).await;
         assert_eq!(text.lines().filter(|l| l.contains(" widget_")).count(), 20, "{text}");
-        assert!(text.contains("truncated: 5 more"), "{text}");
+        assert!(
+            text.starts_with("[!] TRUNCATED: showing 20 of 25 symbols; max_results=25 returns all\n"),
+            "banner leads the answer and names the value that returns everything: {text}"
+        );
         let few = call_text(&srv, "find_symbol", json!({"query":"widget","max_results":3})).await;
         assert_eq!(few.lines().filter(|l| l.contains(" widget_")).count(), 3, "{few}");
-        assert!(few.contains("truncated: 22 more"), "{few}");
+        assert!(few.starts_with("[!] TRUNCATED: showing 3 of 25 symbols"), "{few}");
+        let everything = call_text(&srv, "find_symbol", json!({"query":"widget","max_results":25})).await;
+        assert_eq!(everything.lines().filter(|l| l.contains(" widget_")).count(), 25, "{everything}");
         let all = call_text(&srv, "find_symbol", json!({"query":"widget","max_results":50})).await;
-        assert!(!all.contains("truncated"), "{all}");
+        assert!(!all.contains("TRUNCATED"), "{all}");
     }
 
     #[tokio::test]
     async fn symbols_overview_lists_text_lines_under_the_file_rev() {
         let (_dir, srv) = fixture_server().await;
         let text = call_text(&srv, "get_symbols_overview", json!({"file_path":"src/lib.rs"})).await;
-        let head = text.lines().next().unwrap();
+        let head = body_lines(&text).next().unwrap();
         assert!(head.starts_with("src/lib.rs rev=") && head.len() == "src/lib.rs rev=".len() + 16, "{text}");
         assert!(text.contains("1-1 ") && text.contains(" alpha #"), "{text}");
         assert!(text.contains("2-2 ") && text.contains(" beta #"), "{text}");
@@ -1096,10 +1084,10 @@ mod tests {
         let srv = McpServer::new(Config::for_project(dir.path())).await.unwrap();
         call_text(&srv, "find_symbol", json!({"query":"alpha"})).await; // first call builds the index
         let text = call_text(&srv, "search_documents", json!({"query":"SQLite"})).await;
-        assert!(text.lines().next().unwrap().starts_with("NOTES.org:"), "{text}");
+        assert!(body_lines(&text).next().unwrap().starts_with("NOTES.org:"), "{text}");
         assert!(text.contains("SQLite chapter"), "{text}");
         assert_eq!(text.lines().filter(|l| l.contains("SQLite chapter")).count(), 20, "{text}");
-        assert!(text.contains("truncated: 5 more"), "{text}");
+        assert!(text.starts_with("[!] TRUNCATED: showing 20 of 25 lines; max_results=25 returns all"), "{text}");
         let none = call_text(&srv, "search_documents", json!({"query":"zzzz-absent"})).await;
         assert!(none.contains("no matches"), "{none}");
     }
@@ -1360,6 +1348,162 @@ mod tests {
         assert!(text.len() <= 700, "instructions are sent once but still cost tokens: {}", text.len());
     }
 
+    /// A project with one linked call, one call the extractor cannot see (inside a macro), a test
+    /// that calls across files, and a name defined twice.
+    async fn evidence_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn validate_args(x: i32) -> i32 { x }\n\
+             pub fn runner() -> i32 {\n    validate_args(1)\n}\n\
+             pub fn sneaky() -> i32 {\n    wrap!(validate_args (2))\n}\n\
+             pub fn dup() -> i32 { 1 }\n\
+             pub fn uses_dup() -> i32 { dup() }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/other.rs"), "pub fn dup() -> i32 { 2 }\n").unwrap();
+        std::fs::write(
+            dir.path().join("tests/it.rs"),
+            "fn checks_validation() {\n    validate_args(5);\n}\n",
+        )
+        .unwrap();
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Full;
+        (dir, McpServer::new(cfg).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn explore_shows_call_sites_confidence_tests_and_unlinked_calls() {
+        let (_dir, srv) = evidence_server().await;
+        call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await; // builds the index
+        let out = call_text(&srv, "explore", json!({"query":"validate_args"})).await;
+        assert!(out.contains("src/lib.rs:3 runner"), "call site line 3, not the definition line 2: {out}");
+        assert!(out.contains("tests/it.rs:2 checks_validation~"), "cross-file name match is inferred: {out}");
+        assert!(out.contains("tests: tests/it.rs:2 checks_validation~"), "{out}");
+        assert!(out.contains("unlinked: src/lib.rs:6"), "the macro call the graph cannot see: {out}");
+        let dup = call_text(&srv, "explore", json!({"query":"dup"})).await;
+        assert!(dup.contains("uses_dup?"), "two definitions share the name so the edge is ambiguous: {dup}");
+        assert!(dup.contains("skipped (name shared by 1 other definitions)"), "{dup}");
+        let none = call_text(&srv, "explore", json!({"query":"sneaky"})).await;
+        assert!(none.contains("<- none") && none.contains("not proof of unused"), "{none}");
+    }
+
+    #[tokio::test]
+    async fn find_referencing_symbols_adds_graph_callers_and_unlinked_when_the_lsp_is_silent() {
+        let (_dir, srv) = evidence_server().await;
+        call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await;
+        let out = call_text(
+            &srv,
+            "find_referencing_symbols",
+            json!({"file_path":"src/lib.rs","line":1,"character":8}),
+        )
+        .await;
+        assert!(out.contains("graph #") && out.contains("validate_args callers"), "{out}");
+        assert!(out.contains("src/lib.rs:3 runner"), "{out}");
+        assert!(out.contains("tests/it.rs:2 checks_validation~"), "{out}");
+        assert!(out.contains("unlinked") && out.contains("src/lib.rs:6"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn analyze_impact_lists_tests_unlinked_and_the_confidence_of_each_caller() {
+        let (_dir, srv) = evidence_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await;
+        let id: i64 = found.lines().find(|l| l.contains(" validate_args #")).unwrap().rsplit_once('#').unwrap().1.parse().unwrap();
+        let out: Value = serde_json::from_str(&call_text(&srv, "analyze_impact", json!({"symbol_id": id})).await).unwrap();
+        let confidences: Vec<(&str, &str)> = out["impact"]["affected_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["name"].as_str().unwrap(), n["confidence"].as_str().unwrap()))
+            .collect();
+        assert!(confidences.contains(&("runner", "inferred")) || confidences.contains(&("runner", "extracted")), "{out}");
+        assert!(confidences.contains(&("checks_validation", "inferred")), "{out}");
+        assert_eq!(out["tests"], json!(["tests/it.rs:2 checks_validation~"]), "{out}");
+        assert_eq!(out["unlinked"], json!(["src/lib.rs:6"]), "{out}");
+        let walk: Value = serde_json::from_str(
+            &call_text(&srv, "analyze_impact", json!({"symbol_id": id, "direction":"out"})).await,
+        )
+        .unwrap();
+        assert_eq!(walk["related"]["total"], json!(0), "validate_args calls nothing: {walk}");
+        let bad = call_text(&srv, "analyze_impact", json!({"symbol_id": id, "edge_types":"teleports"})).await;
+        assert!(bad.starts_with("error:") && bad.contains("teleports"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn a_misspelled_name_gets_a_labelled_suggestion_and_never_a_match() {
+        let (_dir, srv) = evidence_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"valdiate_args"})).await;
+        assert!(found.contains("no symbols match"), "{found}");
+        assert!(found.contains("suggestion (a guess to verify, not a match): validate_args"), "{found}");
+        assert!(!found.contains("function validate_args"), "a suggestion is not a result row: {found}");
+        let explored = call_text(&srv, "explore", json!({"query":"valdiate_args"})).await;
+        assert!(explored.contains("suggestion (a guess to verify, not a match): validate_args"), "{explored}");
+    }
+
+    #[tokio::test]
+    async fn terse_explore_prints_prefixed_path_line_rows_and_fails_closed_on_ambiguity() {
+        let (_dir, srv) = evidence_server().await;
+        call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await;
+        let out = call_text(&srv, "explore", json!({"query":"validate_args","terse":true})).await;
+        assert!(out.contains("def src/lib.rs:1  pub fn validate_args"), "{out}");
+        assert!(out.contains("caller src/lib.rs:3 runner"), "{out}");
+        assert!(out.contains("test tests/it.rs:2 checks_validation~"), "{out}");
+        assert!(out.contains("unlinked src/lib.rs:6  wrap!(validate_args (2))"), "{out}");
+        assert!(!out.contains("verbatim") && !out.contains("impact"), "{out}");
+        let dup = call_text(&srv, "explore", json!({"query":"dup","terse":true})).await;
+        assert!(dup.contains("ambiguous: 'dup' matches 2 definitions"), "{dup}");
+        assert!(!dup.contains("caller"), "an ambiguous name yields candidates, never callers: {dup}");
+        let by_file = call_text(&srv, "explore", json!({"query":"other.rs:dup","terse":true})).await;
+        assert!(by_file.contains("def src/other.rs:1"), "{by_file}");
+    }
+
+    #[tokio::test]
+    async fn explore_hydrates_ids_with_only_the_named_fields_and_lists_missing_ids() {
+        let (_dir, srv) = evidence_server().await;
+        let found = call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await;
+        let id: i64 = found.lines().find(|l| l.contains(" validate_args #")).unwrap().rsplit_once('#').unwrap().1.parse().unwrap();
+        let out = call_text(&srv, "explore", json!({"query": format!("#{id} #99999"), "fields":"name,path,line"})).await;
+        assert!(out.contains(&format!("#{id} name=validate_args path=src/lib.rs line=1")), "{out}");
+        assert!(!out.contains("signature=") && !out.contains("pub fn"), "only the requested attributes: {out}");
+        assert!(out.contains("missing: #99999"), "{out}");
+        let source = call_text(&srv, "explore", json!({"query": format!("#{id}"), "fields":"source"})).await;
+        assert!(source.contains("pub fn validate_args(x: i32) -> i32 { x }"), "{source}");
+        let bad = call_text(&srv, "explore", json!({"query": format!("#{id}"), "fields":"colour"})).await;
+        assert!(bad.starts_with("error:") && bad.contains("colour") && bad.contains("signature"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn explore_path_mode_names_every_hop_kind_with_its_line_and_refuses_ambiguous_ends() {
+        let (_dir, srv) = evidence_server().await;
+        call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await;
+        let out = call_text(&srv, "explore", json!({"query":"checks_validation","to":"validate_args"})).await;
+        assert!(out.contains("path #"), "{out}");
+        assert!(out.contains("tests/it.rs:2  checks_validation -[calls]-> validate_args~"), "{out}");
+        assert!(out.contains("validate_args(5);"), "the call line text: {out}");
+        let none = call_text(&srv, "explore", json!({"query":"validate_args","to":"checks_validation"})).await;
+        assert!(none.contains("no path from") && none.contains("directed"), "{none}");
+        let both = call_text(&srv, "explore", json!({"query":"validate_args","to":"checks_validation","direction":"both"})).await;
+        assert!(both.contains("<-[calls]-"), "undirected walks the call backwards: {both}");
+        let ambiguous = call_text(&srv, "explore", json!({"query":"dup","to":"runner"})).await;
+        assert!(ambiguous.contains("ambiguous: 'dup' matches 2 definitions") && ambiguous.contains("#"), "{ambiguous}");
+        let missing = call_text(&srv, "explore", json!({"query":"nope_nothing","to":"runner"})).await;
+        assert!(missing.contains("not found: no symbol matching 'nope_nothing'"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn explore_direction_edge_types_and_depth_walk_related_symbols() {
+        let (_dir, srv) = evidence_server().await;
+        call_text(&srv, "find_symbol", json!({"query":"validate_args"})).await;
+        let out = call_text(&srv, "explore", json!({"query":"validate_args","direction":"in","edge_types":"calls"})).await;
+        assert!(out.contains("<- ") && !out.contains("\n-> "), "direction=in shows callers only: {out}");
+        let deep = call_text(&srv, "explore", json!({"query":"validate_args","direction":"in","depth":3})).await;
+        assert!(deep.contains("runner") && deep.contains("checks_validation"), "{deep}");
+        let bad = call_text(&srv, "explore", json!({"query":"validate_args","direction":"sideways"})).await;
+        assert!(bad.starts_with("error:") && bad.contains("in, out, both"), "{bad}");
+    }
+
     async fn callers_server() -> (tempfile::TempDir, Arc<McpServer>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -1377,13 +1521,13 @@ mod tests {
     async fn explore_returns_body_callers_callees_and_impact_in_one_call() {
         let (_dir, srv) = callers_server().await;
         let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
-        assert!(out.starts_with("explore \"beta\": 1 matches"), "{out}");
+        assert!(body_lines(&out).next().unwrap().starts_with("explore \"beta\": 1 matches"), "{out}");
         assert!(out.contains("## src/lib.rs rev="), "{out}");
         assert!(out.contains("pub fn beta() -> i32 { alpha() }"), "verbatim body: {out}");
         assert!(out.contains("<- src/lib.rs:3 gamma"), "caller: {out}");
         assert!(out.contains("-> src/lib.rs:1 alpha"), "callee: {out}");
         assert!(out.contains("impact (callers, symbols/files): beta 1/1"), "{out}");
-        assert!(!out.contains("truncated"), "{out}");
+        assert!(!out.contains("TRUNCATED"), "{out}");
     }
 
     #[tokio::test]
@@ -1405,12 +1549,13 @@ mod tests {
         let (_c, core) = server_with(ToolProfile::Core).await;
         let two = call_text(&srv, "explore", json!({"query":"widget","max_symbols":2})).await;
         assert_eq!(two.matches("pub fn widget_").count(), 2, "{two}");
-        assert!(two.contains("truncated: 28 more symbols not shown"), "{two}");
+        assert!(two.contains("TRUNCATED: showing 2 of 30 symbols; max_symbols=30 returns all"), "{two}");
         for budget in [300, 500, 900] {
             let (_d, fresh) = many_functions_server(30).await;
             let out = call_text(&fresh, "explore", json!({"query":"widget","max_symbols":30,"budget_chars":budget})).await;
             assert!(out.len() <= budget, "budget {budget} exceeded: {} chars\n{out}", out.len());
-            assert!(out.contains("truncated:"), "silent cut at {budget}: {out}");
+            assert!(out.contains("TRUNCATED"), "silent cut at {budget}: {out}");
+            assert!(out.contains(" widget_00 #1"), "the best match survives at {budget}: {out}");
         }
         let default = call_text(&core, "explore", json!({"query":"alpha"})).await;
         assert!(default.len() <= 6000);
