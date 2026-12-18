@@ -20,6 +20,19 @@ pub enum MatchGrade {
     Exact,
     /// A parameter segment or an opaque base-URL prefix took part in the match.
     Parametrized,
+    /// Only a catch-all route (`/{*path}`, `/*`, `/[...slug]`) accepts the path: it takes
+    /// anything under its prefix, so it says little about who the caller meant.
+    CatchAll,
+}
+
+/// A template segment that swallows every remaining segment: `{*path}`, `*`, `**`, `*name`,
+/// `:name*`, `[...slug]`.
+pub fn is_catch_all_segment(seg: &str) -> bool {
+    let inner = seg.trim_matches(['{', '}', '[', ']', '<', '>']);
+    inner.starts_with('*')
+        || inner.ends_with('*')
+        || inner.starts_with("...")
+        || inner.starts_with(":") && inner.ends_with('*')
 }
 
 /// Dst name of an `http_call` edge hint: `METHOD /path@L<line>`. The line keeps two requests
@@ -42,9 +55,13 @@ pub fn decode_http_call_hint(dst: &str) -> Option<(String, String, u32)> {
 pub fn normalize_call_path(raw: &str) -> Option<String> {
     let url = raw.split(['?', '#']).next().unwrap_or("").trim();
     let path = match url.find("://") {
-        Some(i) if url[..i].bytes().all(|b| b.is_ascii_alphabetic()) && i > 0 => {
+        Some(i) if i > 0 && url[..i].bytes().all(|b| b.is_ascii_alphabetic()) => {
             let after = &url[i + 3..];
-            after.find('/').map(|slash| &after[slash..])?
+            let slash = after.find('/')?;
+            if is_external_host(&after[..slash]) {
+                return Some(url.to_string());
+            }
+            &after[slash..]
         }
         _ => url,
     };
@@ -58,6 +75,29 @@ pub fn normalize_call_path(raw: &str) -> Option<String> {
         format!("/{path}")
     };
     has_literal_segment(&rooted).then_some(rooted)
+}
+
+/// A dotted public host name (`api.example.com`): the call leaves the project. A single-label
+/// service name (`svc`, `users-api`), an IP address, a cluster-local suffix or a host built at
+/// runtime (`{addr}`) is taken as the project's own server, since that is how services in a
+/// monorepo address each other.
+fn is_external_host(authority: &str) -> bool {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host }
+    });
+    let public_name = host.contains('.')
+        && host.bytes().any(|b| b.is_ascii_alphabetic())
+        && !host.contains(['{', '$', '#'])
+        && ![".local", ".internal", ".svc", ".localhost", ".lan"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix) || host.contains(&format!("{suffix}.")));
+    public_name && host != "localhost"
+}
+
+/// Whether a normalized call path still carries its host, i.e. targets another service.
+pub fn is_external_call(path: &str) -> bool {
+    path.contains("://")
 }
 
 fn has_literal_segment(path: &str) -> bool {
@@ -75,6 +115,14 @@ pub fn match_call_to_route(call_path: &str, route_path: &str) -> Option<MatchGra
 /// [`match_call_to_route`] on segments already split by `url_segments`, so a caller matching
 /// many calls against many routes splits each path once.
 pub fn match_segments(call: &[String], tpl: &[String]) -> Option<MatchGrade> {
+    if let Some(k) = tpl.iter().position(|t| is_catch_all_segment(t)) {
+        let prefix_ok = call.len() > k
+            && call[..k]
+                .iter()
+                .zip(&tpl[..k])
+                .all(|(c, t)| is_param_segment(t) || c == t);
+        return prefix_ok.then_some(MatchGrade::CatchAll);
+    }
     let extra = call.len().checked_sub(tpl.len())?;
     if !call[..extra].iter().all(|c| is_param_segment(c)) {
         return None;
@@ -120,9 +168,16 @@ mod tests {
     fn normalize_strips_host_query_and_roots_the_path() {
         assert_eq!(normalize_call_path("/api/x?y=1#f"), Some("/api/x".into()));
         assert_eq!(
-            normalize_call_path("https://h.example:8080/api/x"),
+            normalize_call_path("http://localhost:8080/api/x"),
             Some("/api/x".into())
         );
+        assert_eq!(normalize_call_path("http://{addr}/api/x"), Some("/api/x".into()));
+        assert_eq!(normalize_call_path("http://127.0.0.1:3000/api/x"), Some("/api/x".into()));
+        assert_eq!(normalize_call_path("http://users-api:8080/api/x"), Some("/api/x".into()));
+        assert_eq!(normalize_call_path("http://users.svc.cluster.local/api/x"), Some("/api/x".into()));
+        let ext = normalize_call_path("https://api.example.com/v1/models?x=1").unwrap();
+        assert_eq!(ext, "https://api.example.com/v1/models");
+        assert!(is_external_call(&ext));
         assert_eq!(normalize_call_path("api/x"), Some("/api/x".into()));
         assert_eq!(normalize_call_path("https://h.example"), None);
         assert_eq!(normalize_call_path(""), None);
@@ -147,6 +202,16 @@ mod tests {
             match_call_to_route("/{param}/api/users", "/api/users"),
             Some(MatchGrade::Parametrized)
         );
+    }
+
+    #[test]
+    fn catch_all_routes_take_any_depth_but_grade_below_parametrized() {
+        assert_eq!(match_call_to_route("/stream", "/{*path}"), Some(MatchGrade::CatchAll));
+        assert_eq!(match_call_to_route("/a/b/c", "/a/*"), Some(MatchGrade::CatchAll));
+        assert_eq!(match_call_to_route("/a/b/c", "/files/[...slug]"), None);
+        assert_eq!(match_call_to_route("/a", "/a/*"), None);
+        assert!(MatchGrade::Parametrized < MatchGrade::CatchAll);
+        assert!(!is_catch_all_segment(":id") && !is_catch_all_segment("{id}"));
     }
 
     #[test]

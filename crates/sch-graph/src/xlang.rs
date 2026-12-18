@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use sch_core::routes::verb_compatible;
-use sch_core::xlang::{MatchGrade, match_segments};
+use sch_core::xlang::{MatchGrade, is_external_call, match_segments};
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, routes::url_segments};
 use sch_store::{HttpCallSite, RouteRecord, Store};
 use std::collections::HashSet;
@@ -19,6 +19,8 @@ use std::collections::HashSet;
 pub const EXACT_CONFIDENCE: f64 = 0.97;
 /// A parameter or an opaque base-URL prefix took part in the match.
 pub const PARAMETRIZED_CONFIDENCE: f64 = 0.8;
+/// Only a catch-all route accepts the path; the least a link can claim.
+pub const CATCH_ALL_CONFIDENCE: f64 = 0.3;
 /// Several distinct handlers fit; each candidate edge carries this and none is the answer.
 pub const AMBIGUOUS_CONFIDENCE: f64 = 0.5;
 
@@ -48,6 +50,19 @@ pub struct HttpLinkCounts {
     pub unresolved: usize,
 }
 
+/// A test fixture's mock server belongs to its own file; another test file's route is not a
+/// target a test client means, and a real service is never in a test file.
+fn is_test_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.contains("/tests/")
+        || path.starts_with("tests/")
+        || name.contains("_test.")
+        || name.contains("_tests.")
+        || name.starts_with("test_")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+}
+
 /// Joins each call to the routes that serve it. Paths are split once, not per pair.
 pub fn link_calls(calls: &[HttpCallSite], routes: &[RouteRecord]) -> Vec<HttpLink> {
     let route_segments: Vec<Vec<String>> = routes.iter().map(|r| url_segments(&r.path)).collect();
@@ -55,12 +70,27 @@ pub fn link_calls(calls: &[HttpCallSite], routes: &[RouteRecord]) -> Vec<HttpLin
         .iter()
         .map(|call| {
             let call_segments = url_segments(&call.path);
+            let external = is_external_call(&call.path);
             let mut matched: Vec<(&RouteRecord, MatchGrade)> = routes
                 .iter()
+                .filter(|_| !external)
                 .zip(&route_segments)
                 .filter(|(r, _)| verb_compatible(&call.method, &r.method))
                 .filter_map(|(r, segs)| match_segments(&call_segments, segs).map(|g| (r, g)))
                 .collect();
+            if matched.iter().any(|(_, g)| *g != MatchGrade::CatchAll) {
+                matched.retain(|(_, g)| *g != MatchGrade::CatchAll);
+            }
+            let own_file: Vec<_> = matched
+                .iter()
+                .filter(|(r, _)| r.file_path == call.file_path)
+                .cloned()
+                .collect();
+            if !own_file.is_empty() {
+                matched = own_file;
+            } else if is_test_path(&call.file_path) {
+                matched.retain(|(r, _)| !is_test_path(&r.file_path));
+            }
             matched.sort_by_key(|(r, g)| (*g, r.symbol_id));
             let mut distinct: HashSet<i64> = HashSet::new();
             for (r, _) in &matched {
@@ -68,11 +98,12 @@ pub fn link_calls(calls: &[HttpCallSite], routes: &[RouteRecord]) -> Vec<HttpLin
             }
             let (status, confidence) = match (matched.first(), distinct.len()) {
                 (None, _) => (LinkStatus::Unresolved, 0.0),
+                (Some((_, MatchGrade::CatchAll)), _) => (LinkStatus::Ambiguous, CATCH_ALL_CONFIDENCE),
                 (Some((_, grade)), 1) => (
                     LinkStatus::Resolved,
                     match grade {
                         MatchGrade::Exact => EXACT_CONFIDENCE,
-                        MatchGrade::Parametrized => PARAMETRIZED_CONFIDENCE,
+                        MatchGrade::Parametrized | MatchGrade::CatchAll => PARAMETRIZED_CONFIDENCE,
                     },
                 ),
                 (Some(_), _) => (LinkStatus::Ambiguous, AMBIGUOUS_CONFIDENCE),
@@ -241,6 +272,38 @@ mod tests {
     fn two_routes_without_a_handler_are_not_merged() {
         let routes = [route(10, "GET", "/a", None), route(11, "GET", "/a", None)];
         assert_eq!(link(call(1, "GET", "/a"), &routes).status, LinkStatus::Ambiguous);
+    }
+
+    #[test]
+    fn catch_all_is_a_fallback_and_never_a_resolved_link() {
+        let routes = [route(10, "GET", "/{*path}", Some(100))];
+        let l = link(call(1, "GET", "/stream"), &routes);
+        assert_eq!((l.status, l.confidence), (LinkStatus::Ambiguous, CATCH_ALL_CONFIDENCE));
+        let with_real = [route(10, "GET", "/{*path}", Some(100)), route(11, "GET", "/stream", Some(101))];
+        let l = link(call(1, "GET", "/stream"), &with_real);
+        assert_eq!((l.status, l.routes.len()), (LinkStatus::Resolved, 1));
+    }
+
+    #[test]
+    fn a_route_in_the_callers_own_file_wins_and_test_clients_skip_other_test_files() {
+        let mut own = route(10, "GET", "/x", Some(100));
+        own.file_path = "client".into();
+        let other = route(11, "GET", "/x", Some(101));
+        assert_eq!(link(call(1, "GET", "/x"), &[own, other]).routes[0].symbol_id, 10);
+        let mut test_call = call(1, "GET", "/x");
+        test_call.file_path = "src/a_tests.rs".into();
+        let mut mock = route(12, "GET", "/x", Some(102));
+        mock.file_path = "src/b_tests.rs".into();
+        assert_eq!(link(test_call.clone(), &[mock]).status, LinkStatus::Unresolved);
+        let real = route(13, "GET", "/x", Some(103));
+        assert_eq!(link(test_call, &[real]).status, LinkStatus::Resolved);
+    }
+
+    #[test]
+    fn a_call_to_a_literal_external_host_never_matches_a_local_route() {
+        let routes = [route(10, "GET", "/v1/models", Some(100))];
+        let l = link(call(1, "GET", "https://api.example.com/v1/models"), &routes);
+        assert_eq!(l.status, LinkStatus::Unresolved);
     }
 
     #[test]
