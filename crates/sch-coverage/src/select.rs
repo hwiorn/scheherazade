@@ -172,7 +172,6 @@ struct Selection {
     tests: BTreeMap<String, SelectedTest>,
     head: Option<String>,
     base: Option<String>,
-    widened: bool,
 }
 
 impl Selection {
@@ -180,7 +179,8 @@ impl Selection {
         let stale = match (&self.head, &t.collected_rev) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(h), Some(r)) => r != h && !(self.widened && Some(r) == self.base.as_ref()),
+            // coverage taken at the diff's own base describes the code the diff starts from: current
+            (Some(h), Some(r)) => r != h && Some(r) != self.base.as_ref(),
         };
         let e = self.tests.entry(t.test_id.clone()).or_insert_with(|| SelectedTest {
             test_id: t.test_id.clone(),
@@ -284,7 +284,7 @@ pub fn tests_for(store: &Store, spec: &TestsForSpec) -> Result<TestsFor> {
     if head.is_none() {
         head = diff::head_rev(&spec.repo_root).ok();
     }
-    let mut sel = Selection { tests: BTreeMap::new(), head: head.clone(), base: base.clone(), widened };
+    let mut sel = Selection { tests: BTreeMap::new(), head: head.clone(), base: base.clone() };
     let mut out = TestsFor { head_rev: head, base, widened, ..TestsFor::default() };
     let callers = caller_index(store)?;
     for ch in &changes {
@@ -508,6 +508,87 @@ mod tests {
         assert!(!tests_for(&s, &spec(ch("src/calc.py", 4, 4))).unwrap().tests[0].stale);
         let s = collected("H+dirty");
         assert!(tests_for(&s, &spec(ch("src/calc.py", 4, 4))).unwrap().tests[0].stale);
+    }
+
+    fn git(r: &std::path::Path, a: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C").arg(r)
+            .args(["-c", "user.email=a@b", "-c", "user.name=t", "-c", "commit.gpgsign=false"])
+            .args(a).output().unwrap();
+        assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn edit_line(r: &std::path::Path, file: &str, line: usize, text: &str) {
+        let p = r.join(file);
+        let mut ls: Vec<String> = std::fs::read_to_string(&p).unwrap().lines().map(str::to_string).collect();
+        ls[line - 1] = text.to_string();
+        std::fs::write(&p, ls.join("\n") + "\n").unwrap();
+    }
+
+    /// src/calc.py laid out like the fixture project: add 3-5, sub 8-10, mul 13-15.
+    fn calc_repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        git(r, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        let body: Vec<String> = (1..=15).map(|i| format!("# line {i}")).collect();
+        std::fs::write(r.join("src/calc.py"), body.join("\n") + "\n").unwrap();
+        git(r, &["add", "."]);
+        git(r, &["commit", "-q", "-m", "c1"]);
+        d
+    }
+
+    #[test]
+    fn merge_base_diff_widens_to_the_older_coverage_rev() {
+        let d = calc_repo();
+        let r = d.path();
+        let c1 = git(r, &["rev-parse", "HEAD"]);
+        let s = collected(&c1);
+        // main moves on (sub changes) after coverage was collected at c1
+        edit_line(r, "src/calc.py", 9, "x = 9");
+        git(r, &["commit", "-q", "-am", "c2 sub"]);
+        git(r, &["checkout", "-q", "-b", "feature"]);
+        edit_line(r, "src/calc.py", 4, "x = 4");
+        git(r, &["commit", "-q", "-am", "c3 add"]);
+        let sp = TestsForSpec { repo_root: r.to_path_buf(), target: Target::MergeBase("main".into()), head_rev: None };
+        let res = tests_for(&s, &sp).unwrap();
+        assert!(res.widened, "coverage rev c1 is an ancestor of the merge base");
+        assert_eq!(res.base.as_deref(), Some(c1.as_str()));
+        let got: Vec<&str> = res.tests.iter().map(|t| t.test_id.as_str()).collect();
+        assert_eq!(got, vec!["t::test_add", "t::test_sub"], "c2's change to sub would be missed from the plain merge base");
+        assert!(res.tests.iter().all(|t| !t.stale), "diffed from the coverage rev itself: not stale");
+    }
+
+    #[test]
+    fn coverage_from_an_unrelated_rev_is_flagged_stale_and_not_widened() {
+        let d = calc_repo();
+        let r = d.path();
+        let s = collected("0123456789abcdef0123456789abcdef01234567");
+        git(r, &["checkout", "-q", "-b", "feature"]);
+        edit_line(r, "src/calc.py", 4, "x = 4");
+        git(r, &["commit", "-q", "-am", "c2"]);
+        let sp = TestsForSpec { repo_root: r.to_path_buf(), target: Target::MergeBase("main".into()), head_rev: None };
+        let res = tests_for(&s, &sp).unwrap();
+        assert!(!res.widened);
+        assert_eq!(res.tests.len(), 1);
+        assert!(res.tests[0].stale);
+        assert_eq!(res.render_text(), "t::test_add  (stale)\n");
+    }
+
+    #[test]
+    fn coverage_at_the_merge_base_is_current_not_stale() {
+        let d = calc_repo();
+        let r = d.path();
+        let c1 = git(r, &["rev-parse", "HEAD"]);
+        let s = collected(&c1);
+        git(r, &["checkout", "-q", "-b", "feature"]);
+        edit_line(r, "src/calc.py", 4, "x = 4");
+        git(r, &["commit", "-q", "-am", "c2"]);
+        let sp = TestsForSpec { repo_root: r.to_path_buf(), target: Target::MergeBase("main".into()), head_rev: None };
+        let res = tests_for(&s, &sp).unwrap();
+        assert!(!res.widened && !res.tests[0].stale, "{res:?}");
+        assert_eq!(res.render_text(), "t::test_add  (direct)\n");
     }
 
     #[test]

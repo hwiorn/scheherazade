@@ -1,3 +1,4 @@
+mod coverage_cmd;
 mod indexer;
 mod mcp;
 mod text;
@@ -94,6 +95,11 @@ enum Commands {
         /// Disable automatic SQLite index sync on textDocument/didSave
         #[arg(long)]
         no_index_on_save: bool,
+    },
+    /// Per-test coverage: collect which tests ran which functions, and list the tests a change needs
+    Coverage {
+        #[command(subcommand)]
+        action: coverage_cmd::CoverageAction,
     },
     /// Manage Emacs Tree-sitter grammar shared libraries (`libtree-sitter-*.{dylib,so,dll}`)
     Treesit {
@@ -208,6 +214,12 @@ async fn main() -> Result<()> {
     let mut config = Config::for_project(&project_root);
 
     match cli.command {
+        Commands::Coverage { action } => {
+            let code = coverage_cmd::run(&config, action, cli.json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Commands::Mcp { enable_basic_tools } => {
             config.enable_basic_tools = enable_basic_tools;
             let srv = mcp::McpServer::new(config).await?;
