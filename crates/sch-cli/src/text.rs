@@ -249,7 +249,11 @@ mod tests {
 
     #[test]
     fn stale_note_caps_the_file_list() {
-        let fresh = FreshnessEnvelope { stale: false, stale_files: vec![] };
+        let fresh = FreshnessEnvelope {
+            stale: false,
+            stale_files: vec![],
+            ..Default::default()
+        };
         assert_eq!(freshness_note(&fresh), None);
         let stale = FreshnessEnvelope {
             stale: true,
@@ -266,6 +270,7 @@ mod tests {
             { "uri": "file:///proj/src/a.rs", "range": { "start": { "line": 9, "character": 4 } } },
             { "uri": "file:///elsewhere/b.rs", "range": { "start": { "line": 0, "character": 0 } } }
         ]);
+            ..Default::default()
         assert_eq!(
             reference_lines(&locations, Path::new("/proj")),
             vec!["src/a.rs:10:5", "/elsewhere/b.rs:1:1"]

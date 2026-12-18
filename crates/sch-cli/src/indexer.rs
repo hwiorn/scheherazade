@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use sch_core::{
-    Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileStat, FreshnessEnvelope,
+    Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileRecord, FileStat, FreshnessEnvelope,
     compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
     try_acquire_named_lock,
 };
@@ -179,48 +179,150 @@ enum ExtractedItem {
     Failed(String),
 }
 
+/// An index whose files are a mix of old and new is worse than a stale one, so a file whose
+/// re-extraction fails keeps its last good records (the file stays queued for retry) and is
+/// reported in `extract_failed`. Same idea as graphify `ARCHITECTURE.md:153-160`
+/// (`failed_sources` preserve the last good records) and Auryn ADR 0002 "Broken code".
+const MAX_REPORTED_FAILURES: usize = 20;
+/// A file's (size, mtime) signature is only believed when its mtime tick was already closed
+/// when the content was read; otherwise a same-length write inside that tick is invisible.
+/// graphify `cache.py:285-327` (`_stat_sig_fresh`, 2s granularity).
+const STAT_TRUST_GRANULARITY_NS: i64 = 2_000_000_000;
+/// The shrink guard only applies to indexes at least this big; a handful of files can
+/// legitimately all go.
+const SHRINK_GUARD_MIN_FILES: usize = 8;
+const IN_PROGRESS: &str = "<indexing_in_progress>";
+
+fn stat_signature_trusted(indexed_at_secs: i64, mtime_ns: i64) -> bool {
+    mtime_ns.saturating_add(STAT_TRUST_GRANULARITY_NS)
+        <= indexed_at_secs.saturating_mul(1_000_000_000)
+}
+
+fn mass_delete_allowed_by_env() -> bool {
+    std::env::var("SCHEHERAZADE_ALLOW_MASS_DELETE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Why a sync must not apply its deletions, or `None` when it may.
+///
+/// A sync that would drop more than half of the indexed files is far more likely to be a
+/// missing mount, a wrong root or a broken ignore file than a refactor. graphify refuses the
+/// same silent shrinkage unless the caller declared the deletions or forced the write
+/// (`graphify/watch.py:2587-2720` `_check_shrink`); the 50% threshold is this tool's own.
+fn shrink_guard_reason(
+    indexed: usize,
+    removed: usize,
+    declared: bool,
+    allow: bool,
+) -> Option<String> {
+    if allow || declared || removed == 0 || indexed < SHRINK_GUARD_MIN_FILES || removed * 2 <= indexed
+    {
+        return None;
+    }
+    Some(format!(
+        "{removed} of {indexed} indexed files would be removed (more than half); deletions not \
+         applied. Run `scheherazade index --allow-mass-delete` (or set \
+         SCHEHERAZADE_ALLOW_MASS_DELETE=1) if that is intended"
+    ))
+}
+
+#[derive(Clone, Copy, Default)]
+struct SyncOptions {
+    /// Skip the TTL fast path and walk now.
+    bypass_ttl: bool,
+    /// Apply deletions even when the shrink guard would refuse them.
+    allow_mass_delete: bool,
+}
+
 /// Incrementally synchronize the SQLite index with the working tree.
 /// - Non-blocking `try_lock`: never blocks concurrent readers.
-/// - `rayon` multi-core parallel AST & document extraction.
+/// - `rayon` multi-core parallel AST & document extraction on a bounded pool.
 /// - 500-file batched IMMEDIATE SQLite commits.
 /// - Same-file-first, low-ambiguity edge resolution committed in ONE atomic transaction.
 pub fn sync_index(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
-    sync_index_with_mode(config, store, false)
+    run_sync(config, store, SyncOptions::default(), None)
 }
 
 pub fn sync_index_force(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
-    sync_index_with_mode(config, store, true)
+    run_sync(
+        config,
+        store,
+        SyncOptions { bypass_ttl: true, ..SyncOptions::default() },
+        None,
+    )
 }
 
-fn sync_index_with_mode(
+/// Connect-time catch-up: reconcile the whole tree against the index now, whatever the TTL
+/// says, so edits made while no server ran are absorbed before the first query.
+pub fn catch_up(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
+    sync_index_force(config, store)
+}
+
+/// Full sync that applies deletions even when they exceed the shrink guard.
+pub fn sync_index_allow_mass_delete(
     config: &Config,
     store: &mut Store,
-    force: bool,
+) -> Result<FreshnessEnvelope> {
+    run_sync(
+        config,
+        store,
+        SyncOptions { bypass_ttl: true, allow_mass_delete: true },
+        None,
+    )
+}
+
+/// Sync only the given project-relative paths (files, or directories whose content changed).
+/// Falls back to a full sync when the index needs a backfill, because that touches every file.
+pub fn sync_paths(
+    config: &Config,
+    store: &mut Store,
+    paths: &[String],
+) -> Result<FreshnessEnvelope> {
+    run_sync(
+        config,
+        store,
+        SyncOptions { bypass_ttl: true, ..SyncOptions::default() },
+        Some(paths),
+    )
+}
+
+fn path_in_scope(path: &str, scope: &[String]) -> bool {
+    scope.iter().any(|s| {
+        path == s || path.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn run_sync(
+    config: &Config,
+    store: &mut Store,
+    opts: SyncOptions,
+    scope: Option<&[String]>,
 ) -> Result<FreshnessEnvelope> {
     // Fast lock-free TTL skip for read queries within `SCHEHERAZADE_SYNC_TTL_SECS` (default 5s)
-    if !force && is_index_fresh_within_ttl(store) {
-        return Ok(FreshnessEnvelope {
-            stale: false,
-            stale_files: Vec::new(),
-        });
+    if !opts.bypass_ttl && is_index_fresh_within_ttl(store) {
+        return Ok(FreshnessEnvelope::default());
     }
 
     let Some(_sync_lock) = try_acquire_named_lock("sync", &config.db_path)? else {
         return Ok(FreshnessEnvelope {
             stale: true,
-            stale_files: vec!["<indexing_in_progress>".to_string()],
+            stale_files: vec![IN_PROGRESS.to_string()],
+            ..Default::default()
         });
     };
+    let started = std::time::Instant::now();
 
-    let mut existing: HashMap<String, (i64, i64, u64, i64, u64)> = HashMap::new();
+    let mut existing: HashMap<String, FileRecord> = HashMap::new();
     for f in store.list_files()? {
-        existing.insert(f.path, (f.id, f.mtime_ns, f.size, f.ctime_ns, f.inode));
+        existing.insert(f.path.clone(), f);
     }
 
     let mut live_paths = HashSet::new();
     let mut skipped_oversize: Vec<String> = Vec::new();
     let mut walk_had_errors = false;
     let was_in_progress = store.get_meta("sync_in_progress")?.as_deref() == Some("1");
+    let previous_sync_ts = store.get_meta("last_sync_ts")?;
     let pending_retry: HashSet<String> = match store.get_meta("pending_retry_paths")? {
         Some(raw) if !raw.is_empty() => serde_json::from_str::<Vec<String>>(&raw)
             .unwrap_or_else(|_| {
@@ -237,10 +339,13 @@ fn sync_index_with_mode(
     let policy_mismatch =
         store.get_meta("extraction_policy_version")?.as_deref() != Some(expected_policy);
     let force_backfill = store.needs_edge_hints_backfill()? || policy_mismatch;
+    // A backfill rewrites every file, so a scoped request widens to the whole tree.
+    let scope = if force_backfill { None } else { scope };
     let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
     let mut dirty = Vec::new();
+    let (mut unchanged, mut reconciled) = (0usize, 0usize);
 
-    let walker = crate::scan::build_walker(&config.project_root, None);
+    let walker = crate::scan::build_walker(&config.project_root, scope);
 
     for entry_res in walker {
         let Ok(entry) = entry_res else {
@@ -284,13 +389,26 @@ fn sync_index_with_mode(
 
         if !force_backfill
             && !pending_retry.contains(&rel_str)
-            && let Some(&(_, old_mtime, old_size, old_ctime, old_inode)) = existing.get(&rel_str)
-            && old_mtime == st.mtime_ns
-            && old_size == st.size
-            && old_ctime == st.ctime_ns
-            && old_inode == st.inode
+            && let Some(old) = existing.get(&rel_str)
         {
-            continue;
+            let stat_same = old.mtime_ns == st.mtime_ns
+                && old.size == st.size
+                && old.ctime_ns == st.ctime_ns
+                && old.inode == st.inode;
+            if stat_same && stat_signature_trusted(old.indexed_at, old.mtime_ns) {
+                unchanged += 1;
+                continue;
+            }
+            // The stat changed (touch, checkout, rsync) or cannot be trusted yet: the content
+            // hash decides. Same bytes only refresh the stat row; nothing is parsed.
+            // codegraph `src/extraction/index.ts:4197-4250` (stat pre-filter, then hash).
+            if let Ok(bytes) = std::fs::read(&abs_path)
+                && compute_blake3(&bytes) == old.blake3
+            {
+                store.upsert_file(&rel_str, old.kind, &old.lang, &st, &old.blake3, &old.rev)?;
+                reconciled += 1;
+                continue;
+            }
         }
 
         let weight = config.deprioritize_weight_for(&rel_str, false);
@@ -304,7 +422,7 @@ fn sync_index_with_mode(
         });
     }
 
-    let mut stale_files = Vec::new();
+    let mut parsed = 0usize;
     let mut extraction_failures: Vec<String> = Vec::new();
     let mut remaining_retry: HashSet<String> = pending_retry.clone();
     let mut code_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
@@ -410,18 +528,17 @@ fn sync_index_with_mode(
         for item in extracted {
             match item {
                 ExtractedItem::Code(c) => {
-                    stale_files.push(c.rel_path.clone());
+                    parsed += 1;
                     code_batch.push(c);
                     code_changed = true;
                 }
                 ExtractedItem::Doc(d) => {
-                    stale_files.push(d.rel_path.clone());
+                    parsed += 1;
                     doc_batch.push(d);
                 }
                 ExtractedItem::Failed(rel_path) => {
                     remaining_retry.insert(rel_path.clone());
                     extraction_failures.push(rel_path.clone());
-                    stale_files.push(format!("extract_failed:{rel_path}"));
                 }
             }
         }
@@ -438,13 +555,28 @@ fn sync_index_with_mode(
         }
     }
 
+    let mut deletions_refused = None;
+    let mut removed = 0usize;
     if !walk_had_errors {
-        let pruned = store.prune_missing_files(&live_paths)?;
-        remaining_retry.retain(|p| live_paths.contains(p));
-        if !pruned.is_empty() {
+        let to_remove: Vec<&String> = existing
+            .keys()
+            .filter(|p| !live_paths.contains(*p) && scope.is_none_or(|s| path_in_scope(p, s)))
+            .collect();
+        // Deletions the watcher reported file by file are declared; the ones inferred from a
+        // directory or a whole-tree walk are not.
+        let declared = scope.is_some_and(|s| to_remove.iter().all(|p| s.contains(*p)));
+        let allow = opts.allow_mass_delete || mass_delete_allowed_by_env();
+        deletions_refused = shrink_guard_reason(existing.len(), to_remove.len(), declared, allow);
+        if deletions_refused.is_none() && !to_remove.is_empty() {
+            let keep: HashSet<String> = existing
+                .keys()
+                .filter(|p| !to_remove.contains(p))
+                .cloned()
+                .collect();
+            removed = store.prune_missing_files(&keep)?.len();
             code_changed = true;
-            stale_files.extend(pruned);
         }
+        remaining_retry.retain(|p| live_paths.contains(p) || scope.is_some_and(|s| !path_in_scope(p, s)));
     }
 
     if code_changed {
@@ -560,27 +692,62 @@ fn sync_index_with_mode(
     } else {
         serde_json::to_string(&retry_list)?
     };
-    let all_clean = !walk_had_errors && extraction_failures.is_empty() && retry_list.is_empty();
+    let skipped_json = serde_json::to_string(&skipped_oversize)?;
+    let all_clean = !walk_had_errors
+        && extraction_failures.is_empty()
+        && retry_list.is_empty()
+        && deletions_refused.is_none();
     let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(6);
     if needs_write || was_in_progress {
         end_meta.push(("sync_in_progress", "0"));
     }
-    if !walk_had_errors {
-        end_meta.push(("extraction_policy_version", expected_policy));
+    if scope.is_none() {
+        if !walk_had_errors {
+            end_meta.push(("extraction_policy_version", expected_policy));
+        }
+        end_meta.push(("skipped_oversize", skipped_json.as_str()));
+    } else if let Some(prev) = previous_sync_ts.as_deref() {
+        // A scoped sync does not prove the whole tree fresh: put the old timestamp back.
+        end_meta.push(("last_sync_ts", prev));
     }
     end_meta.push(("pending_retry_paths", retry_joined.as_str()));
-    let skipped_json = serde_json::to_string(&skipped_oversize)?;
-    end_meta.push(("skipped_oversize", skipped_json.as_str()));
     if all_clean {
         end_meta.push(("last_sync_incomplete", "0"));
-        end_meta.push(("last_sync_ts", now_str.as_str()));
+        if scope.is_none() {
+            end_meta.retain(|(k, _)| *k != "last_sync_ts");
+            end_meta.push(("last_sync_ts", now_str.as_str()));
+        }
     } else {
         end_meta.push(("last_sync_incomplete", "1"));
     }
     store.set_meta_batch(&end_meta)?;
+
+    let extract_failed_count = retry_list.len();
+    let extract_failed: Vec<String> = retry_list
+        .into_iter()
+        .take(MAX_REPORTED_FAILURES)
+        .collect();
+    let stale_files = extract_failed
+        .iter()
+        .map(|p| format!("extract_failed:{p}"))
+        .collect();
+    tracing::info!(
+        scope = scope.map_or("full".to_string(), |s| format!("{} path(s)", s.len())),
+        parsed,
+        reconciled,
+        unchanged,
+        removed,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "sync finished"
+    );
     Ok(FreshnessEnvelope {
-        stale: !stale_files.is_empty() || !all_clean,
+        stale: !all_clean,
         stale_files,
+        synced_files: parsed,
+        extract_failed,
+        extract_failed_count,
+        deletions_refused,
+        ..Default::default()
     })
 }
 
@@ -619,7 +786,7 @@ mod tests {
         std::fs::write(dir.path().join("keep.rs"), "pub fn keep_fn() {}\n").unwrap();
         std::fs::write(dir.path().join("gone.rs"), "pub fn gone_fn() {}\n").unwrap();
         let f1 = sync_index_force(&cfg, &mut store).unwrap();
-        assert!(f1.stale);
+        assert!(!f1.stale);
         assert!(is_index_fresh_within_ttl(&store));
         assert_eq!(
             store
@@ -649,6 +816,190 @@ mod tests {
         );
         // Incomplete sync MUST NOT be marked fresh within TTL
         assert!(!is_index_fresh_within_ttl(&store));
+    }
+
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Config, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let cfg = Config::for_project(dir.path());
+        let store = Store::open(&cfg.db_path).unwrap();
+        (dir, cfg, store)
+    }
+
+    fn numbered(n: usize) -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| (format!("src/m{i}.rs"), format!("pub fn f{i}() {{}}\n")))
+            .collect()
+    }
+
+    fn project_of(files: &[(String, String)]) -> (tempfile::TempDir, Config, Store) {
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        project(&refs)
+    }
+
+    #[test]
+    fn cold_index_reports_a_count_not_every_file() {
+        let files = numbered(40);
+        let (_dir, cfg, mut store) = project_of(&files);
+        let f = sync_index_force(&cfg, &mut store).unwrap();
+        assert!(!f.stale, "a completed sync is fresh: {:?}", f.stale_files);
+        assert!(f.stale_files.is_empty());
+        assert_eq!(f.synced_files, 40);
+    }
+
+    #[test]
+    fn unchanged_files_are_not_reparsed() {
+        let files = numbered(5);
+        let (dir, cfg, mut store) = project_of(&files);
+        assert_eq!(catch_up(&cfg, &mut store).unwrap().synced_files, 5);
+        assert_eq!(catch_up(&cfg, &mut store).unwrap().synced_files, 0);
+        std::fs::write(dir.path().join("src/m2.rs"), "pub fn changed() {}\n").unwrap();
+        let f = catch_up(&cfg, &mut store).unwrap();
+        assert_eq!(f.synced_files, 1);
+        assert_eq!(store.get_symbols_by_exact_name("changed", 5).unwrap().len(), 1);
+        assert!(store.get_symbols_by_exact_name("f2", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn touched_file_with_identical_content_is_reconciled_by_hash_not_reparsed() {
+        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn a() {}\n")]);
+        catch_up(&cfg, &mut store).unwrap();
+        let before = store.list_files().unwrap().remove(0);
+        let path = dir.path().join("a.rs");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let f = catch_up(&cfg, &mut store).unwrap();
+        assert_eq!(f.synced_files, 0, "same bytes must not be parsed again");
+        let after = store.list_files().unwrap().remove(0);
+        assert_ne!(before.mtime_ns, after.mtime_ns, "stat must be refreshed");
+        assert_eq!(before.blake3, after.blake3);
+        assert_eq!(before.id, after.id, "the row must be kept, not replaced");
+    }
+
+    #[test]
+    fn edits_made_while_no_server_ran_are_absorbed_and_only_they_are_parsed() {
+        let files = numbered(6);
+        let (dir, cfg, mut store) = project_of(&files);
+        catch_up(&cfg, &mut store).unwrap();
+        drop(store);
+        std::fs::write(dir.path().join("src/m1.rs"), "pub fn edited_offline() {}\n").unwrap();
+        std::fs::remove_file(dir.path().join("src/m4.rs")).unwrap();
+        let mut reopened = Store::open(&cfg.db_path).unwrap();
+        let f = catch_up(&cfg, &mut reopened).unwrap();
+        assert_eq!(f.synced_files, 1);
+        assert_eq!(reopened.get_symbols_by_exact_name("edited_offline", 5).unwrap().len(), 1);
+        assert!(reopened.get_symbols_by_exact_name("f4", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_reextraction_keeps_last_good_records_and_is_reported() {
+        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn good_fn() {}\n"), ("b.rs", "pub fn b() {}\n")]);
+        catch_up(&cfg, &mut store).unwrap();
+        std::fs::write(dir.path().join("a.rs"), [0xFF, 0xFE, 0x00, 0xFF]).unwrap();
+        let f = catch_up(&cfg, &mut store).unwrap();
+        assert!(f.stale);
+        assert_eq!(f.extract_failed, vec!["a.rs".to_string()]);
+        assert!(f.stale_files.iter().any(|p| p == "extract_failed:a.rs"));
+        assert_eq!(
+            store.get_symbols_by_exact_name("good_fn", 5).unwrap().len(),
+            1,
+            "last good records must survive a failed re-extraction"
+        );
+        // The file stays dirty and heals on the first clean save.
+        std::fs::write(dir.path().join("a.rs"), "pub fn healed() {}\n").unwrap();
+        let f = catch_up(&cfg, &mut store).unwrap();
+        assert!(!f.stale, "{:?}", f.stale_files);
+        assert!(f.extract_failed.is_empty());
+        assert_eq!(store.get_symbols_by_exact_name("healed", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shrink_guard_decision_needs_more_than_half_of_a_real_index() {
+        assert!(shrink_guard_reason(20, 11, false, false).is_some());
+        assert!(shrink_guard_reason(20, 10, false, false).is_none());
+        assert!(shrink_guard_reason(4, 4, false, false).is_none(), "tiny trees are exempt");
+        assert!(shrink_guard_reason(20, 15, true, false).is_none(), "declared deletions pass");
+        assert!(shrink_guard_reason(20, 15, false, true).is_none(), "forced");
+        assert!(shrink_guard_reason(20, 0, false, false).is_none());
+    }
+
+    #[test]
+    fn mass_deletion_is_refused_until_forced() {
+        let files = numbered(12);
+        let (dir, cfg, mut store) = project_of(&files);
+        catch_up(&cfg, &mut store).unwrap();
+        for i in 0..8 {
+            std::fs::remove_file(dir.path().join(format!("src/m{i}.rs"))).unwrap();
+        }
+        let f = catch_up(&cfg, &mut store).unwrap();
+        assert!(f.stale);
+        let why = f.deletions_refused.expect("guard must report why");
+        assert!(why.contains("8 of 12"), "{why}");
+        assert_eq!(store.get_symbols_by_exact_name("f0", 5).unwrap().len(), 1);
+        assert!(!is_index_fresh_within_ttl(&store));
+
+        let forced = sync_index_allow_mass_delete(&cfg, &mut store).unwrap();
+        assert!(forced.deletions_refused.is_none());
+        assert!(store.get_symbols_by_exact_name("f0", 5).unwrap().is_empty());
+        assert_eq!(store.get_symbols_by_exact_name("f11", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scoped_sync_parses_only_the_given_paths() {
+        let files = numbered(6);
+        let (dir, cfg, mut store) = project_of(&files);
+        catch_up(&cfg, &mut store).unwrap();
+        std::fs::write(dir.path().join("src/m0.rs"), "pub fn scoped_new() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/m3.rs"), "pub fn not_listed() {}\n").unwrap();
+        let f = sync_paths(&cfg, &mut store, &["src/m0.rs".to_string()]).unwrap();
+        assert_eq!(f.synced_files, 1);
+        assert_eq!(store.get_symbols_by_exact_name("scoped_new", 5).unwrap().len(), 1);
+        assert!(store.get_symbols_by_exact_name("not_listed", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scoped_sync_applies_a_declared_deletion_without_the_guard() {
+        let files = numbered(9);
+        let (dir, cfg, mut store) = project_of(&files);
+        catch_up(&cfg, &mut store).unwrap();
+        let gone: Vec<String> = (0..9).map(|i| format!("src/m{i}.rs")).collect();
+        for rel in &gone {
+            std::fs::remove_file(dir.path().join(rel)).unwrap();
+        }
+        let f = sync_paths(&cfg, &mut store, &gone).unwrap();
+        assert!(f.deletions_refused.is_none());
+        assert!(store.get_symbols_by_exact_name("f0", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scoped_sync_does_not_index_what_a_nested_gitignore_hides() {
+        let (dir, cfg, mut store) = project(&[("a/.gitignore", "hidden.rs\n"), ("a/ok.rs", "pub fn ok() {}\n")]);
+        catch_up(&cfg, &mut store).unwrap();
+        std::fs::write(dir.path().join("a/hidden.rs"), "pub fn hidden_fn() {}\n").unwrap();
+        sync_paths(&cfg, &mut store, &["a/hidden.rs".to_string()]).unwrap();
+        assert!(store.get_symbols_by_exact_name("hidden_fn", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn racy_stat_signature_is_not_trusted() {
+        let granularity = STAT_TRUST_GRANULARITY_NS;
+        let mtime = 100 * 1_000_000_000_i64;
+        let indexed_at_secs = 100;
+        assert!(!stat_signature_trusted(indexed_at_secs, mtime), "indexed in the same tick");
+        let safe = (mtime + granularity) / 1_000_000_000 + 1;
+        assert!(stat_signature_trusted(safe, mtime));
     }
 
     #[test]

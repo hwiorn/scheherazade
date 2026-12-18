@@ -48,7 +48,11 @@ enum Commands {
         enable_basic_tools: bool,
     },
     /// Build or incrementally synchronize the SQLite code & document index
-    Index,
+    Index {
+        /// Apply deletions even when they would remove more than half of the indexed files
+        #[arg(long)]
+        allow_mass_delete: bool,
+    },
     /// Query indexed symbols, documents, or graph analytics
     Query {
         #[command(subcommand)]
@@ -214,9 +218,13 @@ async fn main() -> Result<()> {
             let srv = mcp::McpServer::new(config).await?;
             srv.serve_stdio().await?;
         }
-        Commands::Index => {
+        Commands::Index { allow_mass_delete } => {
             let mut store = Store::open(&config.db_path)?;
-            let freshness = indexer::sync_index_force(&config, &mut store)?;
+            let freshness = if allow_mass_delete {
+                indexer::sync_index_allow_mass_delete(&config, &mut store)?
+            } else {
+                indexer::sync_index_force(&config, &mut store)?
+            };
             let stats = store.get_stats()?;
             let _ = store.wal_heal()?;
             let out = json!({ "freshness": freshness, "stats": stats });
@@ -244,6 +252,7 @@ async fn main() -> Result<()> {
                         sch_core::FreshnessEnvelope {
                             stale: false,
                             stale_files: Vec::new(),
+                            ..Default::default()
                         },
                     )
                 } else if sch_core::try_acquire_named_lock("sync", &config.db_path)?.is_none() {
@@ -252,6 +261,7 @@ async fn main() -> Result<()> {
                         sch_core::FreshnessEnvelope {
                             stale: true,
                             stale_files: vec!["<indexing_in_progress>".to_string()],
+                            ..Default::default()
                         },
                     )
                 } else {
