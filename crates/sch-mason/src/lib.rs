@@ -448,6 +448,19 @@ impl MasonManager {
         Ok(())
     }
 
+    /// Fail fast, without staging anything, when the toolchain the package's installer needs is missing.
+    pub async fn preflight_package(&self, pkg_name: &str) -> Result<()> {
+        let entries = self.load_registry().await?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name == pkg_name)
+            .with_context(|| format!("package '{pkg_name}' not found in mason-registry"))?;
+        if let Some(tool) = Toolchain::for_purl(&entry.source.id) {
+            tool.check(pkg_name, &self.search_dirs()).await?;
+        }
+        Ok(())
+    }
+
     /// Install a Mason package into a staging dir first, validate executables, then atomically promote
     /// under an advisory lock so concurrent installs never corrupt shared Neovim/Emacs Mason state.
     pub async fn install_package(&self, pkg_name: &str) -> Result<InstalledPackageInfo> {
@@ -1497,5 +1510,25 @@ mod tests {
         assert!(matches!(err.downcast_ref::<MasonError>(), Some(MasonError::InstallTimeout { .. })), "{err:#}");
         assert!(started.elapsed() < Duration::from_secs(8));
         assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn preflight_package_checks_the_toolchain_without_installing() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_tools = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf()).with_search_path(vec![no_tools.path().to_path_buf()]);
+        registry_with(
+            &mgr,
+            serde_json::json!([
+                {"name": "npm-lsp", "source": {"id": "pkg:npm/npm-lsp@1.0.0"}, "bin": {"npm-lsp": "npm:npm-lsp"}},
+                {"name": "clangd", "source": {"id": "pkg:github/clangd/clangd@1", "asset": []}, "bin": {"clangd": "x"}}
+            ]),
+        );
+        let err = mgr.preflight_package("npm-lsp").await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<MasonError>(), Some(MasonError::MissingToolchain { tool: "npm", .. })), "{err:#}");
+        mgr.preflight_package("clangd").await.unwrap();
+        let unknown = mgr.preflight_package("nope").await.unwrap_err().to_string();
+        assert!(unknown.contains("not found in mason-registry"), "{unknown}");
+        assert!(!mgr.staging_dir().exists(), "preflight must not stage anything");
     }
 }
