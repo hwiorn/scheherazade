@@ -124,13 +124,16 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
         let Ok(content) = std::fs::read_to_string(&abs) else { continue };
         for (idx, line) in content.lines().enumerate() {
             for (target, rx) in &wanted {
-                if rx.is_match(line) {
-                    scan.by_name.entry(target.name.clone()).or_default().push(Hit {
-                        path: rel.clone(),
-                        line: idx as u32 + 1,
-                        text: line.trim().to_string(),
-                    });
+                if !rx.is_match(line) {
+                    continue;
                 }
+                let hits = scan.by_name.entry(target.name.clone()).or_default();
+                let line_no = idx as u32 + 1;
+                // Two same-named definitions are two targets over the same files.
+                if hits.last().is_some_and(|h| h.path == *rel && h.line == line_no) {
+                    continue;
+                }
+                hits.push(Hit { path: rel.clone(), line: line_no, text: line.trim().to_string() });
             }
         }
     }

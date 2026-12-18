@@ -1364,6 +1364,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("src/other.rs"), "pub fn dup() -> i32 { 2 }\n").unwrap();
+        std::fs::write(dir.path().join("src/third.rs"), "pub fn uses_both() -> i32 {\n    dup()\n}\n").unwrap();
         std::fs::write(
             dir.path().join("tests/it.rs"),
             "fn checks_validation() {\n    validate_args(5);\n}\n",
@@ -1384,7 +1385,8 @@ mod tests {
         assert!(out.contains("tests: tests/it.rs:2 checks_validation~"), "{out}");
         assert!(out.contains("unlinked: src/lib.rs:6"), "the macro call the graph cannot see: {out}");
         let dup = call_text(&srv, "explore", json!({"query":"dup"})).await;
-        assert!(dup.contains("uses_dup?"), "two definitions share the name so the edge is ambiguous: {dup}");
+        assert!(dup.contains("src/third.rs:2 uses_both?"), "a caller elsewhere cannot tell the two definitions apart: {dup}");
+        assert!(dup.contains("src/lib.rs:9 uses_dup\n") || dup.contains("src/lib.rs:9 uses_dup,"), "same-file call is exact, one site line: {dup}");
         assert!(dup.contains("skipped (name shared by 1 other definitions)"), "{dup}");
         let none = call_text(&srv, "explore", json!({"query":"sneaky"})).await;
         assert!(none.contains("<- none") && none.contains("not proof of unused"), "{none}");
