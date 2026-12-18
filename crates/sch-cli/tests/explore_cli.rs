@@ -196,3 +196,15 @@ fn no_index_answers_carry_the_snapshot_caveat() {
     );
     assert!(printed.contains("indexed snapshot"), "{printed}");
 }
+
+#[test]
+fn a_query_that_looks_like_an_option_is_taken_as_the_query_after_a_double_dash() {
+    let d = indexed_project();
+    let o = sch(d.path(), &["explore", "--no-index", "--", "-h.md"]);
+    assert_eq!(o.status.code(), Some(4), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("no symbols match \"-h.md\""),
+        "{}",
+        stdout(&o)
+    );
+}
