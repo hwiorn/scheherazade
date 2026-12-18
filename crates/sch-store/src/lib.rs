@@ -1474,22 +1474,30 @@ impl Store {
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id",
             )?;
-            let rows = stmt.query_map([], Self::map_symbol)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+            let count: i64 = tx.query_row("SELECT count(*) FROM symbols", [], |r| r.get(0))?;
+            let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            for row in stmt.query_map([], Self::map_symbol)? {
+                out.push(row?);
+            }
+            out
         };
+        // Rows come in primary-key order, so each source's edges are contiguous.
         let edges = {
             let mut stmt =
                 tx.prepare("SELECT src_id, dst_id, kind, provenance, confidence FROM edges")?;
-            let rows = stmt.query_map([], |r| {
-                Ok(EdgeRecord {
+            let count: i64 = tx.query_row("SELECT count(*) FROM edges", [], |r| r.get(0))?;
+            let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                out.push(EdgeRecord {
                     src_id: r.get(0)?,
                     dst_id: r.get(1)?,
-                    kind: EdgeKind::from_str_lossy(&r.get::<_, String>(2)?),
-                    provenance: EdgeProvenance::from_str_lossy(&r.get::<_, String>(3)?),
+                    kind: EdgeKind::from_str_lossy(r.get_ref(2)?.as_str()?),
+                    provenance: EdgeProvenance::from_str_lossy(r.get_ref(3)?.as_str()?),
                     confidence: r.get(4)?,
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                });
+            }
+            out
         };
         let mut file_revs = std::collections::HashMap::new();
         {

@@ -124,6 +124,24 @@ pub struct Subgraph {
     pub edges: Vec<EdgeRecord>,
 }
 
+/// Edges keyed by one endpoint, each key's list allocated once at its final size.
+fn group_edges(edges: &[EdgeRecord], key: fn(&EdgeRecord) -> i64) -> HashMap<i64, Vec<EdgeRecord>> {
+    let mut degree: HashMap<i64, usize> = HashMap::new();
+    for e in edges {
+        *degree.entry(key(e)).or_default() += 1;
+    }
+    let mut grouped: HashMap<i64, Vec<EdgeRecord>> = degree
+        .into_iter()
+        .map(|(id, n)| (id, Vec::with_capacity(n)))
+        .collect();
+    for e in edges {
+        if let Some(list) = grouped.get_mut(&key(e)) {
+            list.push(e.clone());
+        }
+    }
+    grouped
+}
+
 pub struct GraphEngine {
     symbols: HashMap<i64, SymbolRecord>,
     outgoing: HashMap<i64, Vec<EdgeRecord>>,
@@ -137,12 +155,8 @@ impl GraphEngine {
         for s in all_syms {
             symbols.insert(s.id, s);
         }
-        let mut outgoing: HashMap<i64, Vec<EdgeRecord>> = HashMap::new();
-        let mut incoming: HashMap<i64, Vec<EdgeRecord>> = HashMap::new();
-        for e in all_edges {
-            outgoing.entry(e.src_id).or_default().push(e.clone());
-            incoming.entry(e.dst_id).or_default().push(e);
-        }
+        let outgoing = group_edges(&all_edges, |e| e.src_id);
+        let incoming = group_edges(&all_edges, |e| e.dst_id);
         Self {
             symbols,
             outgoing,
