@@ -416,6 +416,15 @@ impl Store {
     /// Recompute `doc_refs` and the resolved targets of `doc_links` from the stored mentions,
     /// links and current symbols. Writes only when the result differs from what is stored.
     pub fn resolve_doc_refs(&mut self) -> Result<DocRefStats> {
+        let has_work: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM doc_mentions) OR EXISTS(SELECT 1 FROM doc_links)
+                    OR EXISTS(SELECT 1 FROM doc_refs)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_work {
+            return Ok(DocRefStats::default());
+        }
         let (new_refs, new_links, mentions) = {
             let mut rs = Resolver::new(&self.conn)?;
             compute(&mut rs)?
@@ -911,6 +920,14 @@ mod tests {
             st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
         assert!(s.doc_stale_reasons(&fine).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_project_without_document_mentions_resolves_nothing_and_writes_nothing() {
+        let mut s = store();
+        put_code(&mut s, "src/w.rs", vec![sym("src/w.rs", "Widget", "struct", 1, 3)]);
+        put_doc(&mut s, "d.md", "# T\nplain prose\n");
+        assert_eq!(s.resolve_doc_refs().unwrap(), DocRefStats::default());
     }
 
     #[test]
