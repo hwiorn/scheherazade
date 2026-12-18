@@ -8,7 +8,8 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::info;
+use std::time::Duration;
+use tracing::{info, warn};
 
 mod archive;
 mod error;
@@ -65,8 +66,84 @@ pub struct MasonStatus {
     pub registry_cached: bool,
 }
 
+pub const INSTALL_TIMEOUT_ENV: &str = "SCHEHERAZADE_INSTALL_TIMEOUT_SECS";
+const DEFAULT_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a timed-out installer gets to exit after SIGTERM before its process group is killed outright.
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// Installer stderr kept for error messages; the rest is drained and dropped so a chatty child never blocks.
+const STDERR_TAIL_BYTES: usize = 16 * 1024;
+
+fn parse_install_timeout(raw: Option<&str>) -> Result<Duration> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_INSTALL_TIMEOUT);
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+        _ => bail!("{INSTALL_TIMEOUT_ENV} must be a positive whole number of seconds, got '{raw}'"),
+    }
+}
+
+/// Time limit shared by every step of one install (toolchain subprocesses and the release download).
+struct InstallBudget<'a> {
+    package: &'a str,
+    limit: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl InstallBudget<'_> {
+    fn timed_out(&self) -> MasonError {
+        MasonError::InstallTimeout {
+            package: self.package.to_string(),
+            secs: self.limit.as_secs_f64().ceil() as u64,
+        }
+    }
+}
+
+/// Keep only the last `keep` bytes of a pipe while reading it to the end.
+async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, keep: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut reader) = reader else {
+        return Vec::new();
+    };
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => return tail,
+            Ok(n) => {
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > keep {
+                    tail.drain(..tail.len() - keep);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: i32) {
+    // SAFETY: killpg only delivers a signal. `pgid` is the id of a process group this process created by
+    // spawning the installer with `process_group(0)`, so no unrelated process is addressed.
+    unsafe {
+        libc::killpg(pgid as libc::pid_t, signal);
+    }
+}
+
+/// Stop an installer that ran out of time: SIGTERM its process group, give it [`TERMINATE_GRACE`] to exit,
+/// then SIGKILL the group and reap the direct child. Only the group this install spawned is signalled.
+async fn terminate_installer(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pgid) = child.id() {
+        signal_process_group(pgid, libc::SIGTERM);
+        let _ = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await;
+        signal_process_group(pgid, libc::SIGKILL);
+    }
+    let _ = child.kill().await;
+}
+
 pub struct MasonManager {
     pub root: PathBuf,
+    install_timeout: Duration,
     /// Directories searched for installer executables (npm, python3, go, cargo); `None` means the process `PATH`.
     search_path: Option<Vec<PathBuf>>,
 }
@@ -127,10 +204,22 @@ fn unsupported_source_hint(pkg_name: &str, purl: &str) -> String {
 
 impl MasonManager {
     pub fn new(root: PathBuf) -> Self {
+        let install_timeout = parse_install_timeout(std::env::var(INSTALL_TIMEOUT_ENV).ok().as_deref())
+            .unwrap_or_else(|e| {
+                warn!("{e:#}; using the default of {}s", DEFAULT_INSTALL_TIMEOUT.as_secs());
+                DEFAULT_INSTALL_TIMEOUT
+            });
         Self {
             root,
+            install_timeout,
             search_path: None,
         }
+    }
+
+    /// Limit for one whole install (default 10 minutes, overridable with `SCHEHERAZADE_INSTALL_TIMEOUT_SECS`).
+    pub fn with_install_timeout(mut self, limit: Duration) -> Self {
+        self.install_timeout = limit;
+        self
     }
 
     /// Search `dirs` instead of the process `PATH` for installer executables; the installers run with that `PATH`.
@@ -310,6 +399,7 @@ impl MasonManager {
     /// Run an installer command with stdin detached and stdout/stderr captured so MCP JSON-RPC stdout is NEVER polluted.
     async fn run_isolated_cmd(
         &self,
+        budget: &InstallBudget<'_>,
         program: &Path,
         args: &[&str],
         envs: &[(&str, String)],
@@ -319,7 +409,11 @@ impl MasonManager {
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // Own process group: a timeout then stops npm/go/pip together with the node/compiler children they spawn.
+        #[cfg(unix)]
+        cmd.process_group(0);
         if let Some(dirs) = &self.search_path {
             let joined = std::env::join_paths(dirs).context("join installer search path")?;
             cmd.env("PATH", joined);
@@ -327,16 +421,27 @@ impl MasonManager {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let out = cmd
-            .output()
-            .await
+        let mut child = cmd
+            .spawn()
             .with_context(|| format!("failed to execute {program_name}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = tokio::spawn(drain_tail(child.stdout.take(), 0));
+        let stderr = tokio::spawn(drain_tail(child.stderr.take(), STDERR_TAIL_BYTES));
+        let status = match tokio::time::timeout_at(budget.deadline, child.wait()).await {
+            Ok(waited) => waited.with_context(|| format!("failed to wait for {program_name}"))?,
+            Err(_) => {
+                terminate_installer(&mut child).await;
+                stdout.abort();
+                stderr.abort();
+                return Err(budget.timed_out().into());
+            }
+        };
+        let _ = stdout.await;
+        let stderr = stderr.await.unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
             bail!(
-                "{program_name} {:?} failed ({}): {}",
+                "{program_name} {:?} failed ({status}): {}",
                 args,
-                out.status,
                 stderr.lines().take(5).collect::<Vec<_>>().join(" | ")
             );
         }
@@ -353,6 +458,11 @@ impl MasonManager {
     /// [`Self::install_package`] with the host serving GitHub release downloads made explicit (tests point it
     /// at a local server).
     async fn install_package_from(&self, pkg_name: &str, github_base: &str) -> Result<InstalledPackageInfo> {
+        let budget = InstallBudget {
+            package: pkg_name,
+            limit: self.install_timeout,
+            deadline: tokio::time::Instant::now() + self.install_timeout,
+        };
         let entries = self.load_registry().await?;
         let entry = entries
             .into_iter()
@@ -402,9 +512,15 @@ impl MasonManager {
         let install_res: Result<()> = if let Some(asset) = &github_assets {
             match github_asset::GithubPurl::parse(purl) {
                 Ok(parsed) => {
-                    github_asset::install_asset(github_base, &parsed, asset, &entry.bin, &stage_dir)
-                        .await
-                        .map(|rendered| bins = rendered)
+                    match tokio::time::timeout_at(
+                        budget.deadline,
+                        github_asset::install_asset(github_base, &parsed, asset, &entry.bin, &stage_dir),
+                    )
+                    .await
+                    {
+                        Ok(installed) => installed.map(|rendered| bins = rendered),
+                        Err(_) => Err(budget.timed_out().into()),
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -412,6 +528,7 @@ impl MasonManager {
             let spec = rest.split('?').next().unwrap_or(rest).replace("%40", "@");
             let stage_s = stage_dir.to_string_lossy().to_string();
             self.run_isolated_cmd(
+                &budget,
                 &self.tool_program(Toolchain::Npm),
                 &["install", "--prefix", &stage_s, &spec],
                 &[],
@@ -422,6 +539,7 @@ impl MasonManager {
             let venv = stage_dir.join("venv");
             let venv_s = venv.to_string_lossy().to_string();
             self.run_isolated_cmd(
+                &budget,
                 &self.tool_program(Toolchain::Python),
                 &["-m", "venv", &venv_s],
                 &[],
@@ -432,13 +550,14 @@ impl MasonManager {
             } else {
                 venv.join("bin").join("pip")
             };
-            self.run_isolated_cmd(&pip, &["install", "--no-input", &spec], &[])
+            self.run_isolated_cmd(&budget, &pip, &["install", "--no-input", &spec], &[])
                 .await
         } else if let Some(rest) = purl.strip_prefix("pkg:cargo/") {
             let crate_name = rest.split('@').next().unwrap_or(rest);
             let stage_s = stage_dir.to_string_lossy().to_string();
             if version != "latest" {
                 self.run_isolated_cmd(
+                &budget,
                     &self.tool_program(Toolchain::Cargo),
                     &[
                         "install",
@@ -453,6 +572,7 @@ impl MasonManager {
                 .await
             } else {
                 self.run_isolated_cmd(
+                &budget,
                     &self.tool_program(Toolchain::Cargo),
                     &["install", "--root", &stage_s, crate_name],
                     &[],
@@ -463,6 +583,7 @@ impl MasonManager {
             let mod_spec = rest.split('?').next().unwrap_or(rest);
             let gobin = stage_dir.join("bin").to_string_lossy().to_string();
             self.run_isolated_cmd(
+                &budget,
                 &self.tool_program(Toolchain::Go),
                 &["install", mod_spec],
                 &[("GOBIN", gobin)],
@@ -1281,5 +1402,100 @@ mod tests {
             }]),
         );
         mgr.install_package_from("tool", &base).await.unwrap();
+    }
+
+    #[test]
+    fn install_timeout_setting_defaults_to_ten_minutes_and_rejects_nonsense() {
+        assert_eq!(parse_install_timeout(None).unwrap(), Duration::from_secs(600));
+        assert_eq!(parse_install_timeout(Some(" 2 ")).unwrap(), Duration::from_secs(2));
+        for bad in ["0", "-5", "abc", "", "1.5"] {
+            let err = parse_install_timeout(Some(bad)).unwrap_err().to_string();
+            assert!(err.contains("SCHEHERAZADE_INSTALL_TIMEOUT_SECS"), "{bad}: {err}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::await_holding_lock)] // the spawn guard must span the whole fake-installer run
+    #[tokio::test]
+    async fn a_slow_installer_is_killed_with_its_children_and_staging_is_removed() {
+        let _spawn = script_spawn_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        // The fake npm forks a grandchild like real npm does (node, postinstall scripts) and then blocks.
+        script(
+            fake.path(),
+            "npm",
+            &format!("sleep 300 &\necho $! > {p}\nwait", p = pids.display()),
+        );
+        let bystander = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        let mgr = MasonManager::new(dir.path().join("mason"))
+            .with_search_path(vec![fake.path().to_path_buf(), "/usr/bin".into(), "/bin".into()])
+            .with_install_timeout(Duration::from_secs(1));
+        registry_with(
+            &mgr,
+            serde_json::json!([{"name": "slow-lsp", "source": {"id": "pkg:npm/slow-lsp@1.0.0"}, "bin": {"slow-lsp": "npm:slow-lsp"}}]),
+        );
+
+        let started = std::time::Instant::now();
+        let err = mgr.install_package("slow-lsp").await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        match err.downcast_ref::<MasonError>() {
+            Some(MasonError::InstallTimeout { package, secs }) => {
+                assert_eq!((package.as_str(), *secs), ("slow-lsp", 1));
+            }
+            other => panic!("expected InstallTimeout, got {other:?} / {err:#}"),
+        }
+        assert!(elapsed < Duration::from_secs(8), "timeout did not fire promptly: {elapsed:?}");
+        assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0, "staging dir must be removed");
+        assert!(!mgr.packages_dir().join("slow-lsp").exists());
+
+        let grandchild: u32 = fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            if !pid_alive(grandchild) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "the installer's child process {grandchild} survived the timeout");
+        assert!(pid_alive(bystander.id()), "an unrelated process was killed");
+        let mut bystander = bystander;
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_github_download_times_out_and_leaves_no_staging() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MasonManager::new(dir.path().to_path_buf()).with_install_timeout(Duration::from_secs(1));
+        registry_with(
+            &mgr,
+            serde_json::json!([{
+                "name": "stalled", "source": {"id": "pkg:github/o/r@v1",
+                "asset": [{"target": host_label(), "file": "tool", "bin": "tool"}]},
+                "bin": {"stalled": "{{source.asset.bin}}"}
+            }]),
+        );
+        let started = std::time::Instant::now();
+        let err = mgr.install_package_from("stalled", &base).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<MasonError>(), Some(MasonError::InstallTimeout { .. })), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert_eq!(fs::read_dir(mgr.staging_dir()).unwrap().count(), 0);
     }
 }
