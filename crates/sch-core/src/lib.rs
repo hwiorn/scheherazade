@@ -1,4 +1,5 @@
 pub mod routes;
+pub mod xlang;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,7 @@ pub enum EdgeKind {
     Route,
     Ipc,
     DocRef,
+    HttpCall,
 }
 
 impl EdgeKind {
@@ -77,6 +79,7 @@ impl EdgeKind {
             Self::Route => "route",
             Self::Ipc => "ipc",
             Self::DocRef => "doc_ref",
+            Self::HttpCall => "http_call",
         }
     }
 
@@ -88,6 +91,7 @@ impl EdgeKind {
             "route" => Self::Route,
             "ipc" => Self::Ipc,
             "doc_ref" => Self::DocRef,
+            "http_call" => Self::HttpCall,
             _ => Self::Calls,
         }
     }
