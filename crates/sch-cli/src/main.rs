@@ -1,4 +1,5 @@
 mod coverage_cmd;
+mod explore_cmd;
 mod indexer;
 mod mcp;
 #[cfg(test)]
@@ -50,6 +51,17 @@ enum Commands {
         /// Enable host-overlapping basic tools (read_file)
         #[arg(long)]
         enable_basic_tools: bool,
+    },
+    /// Print what the MCP `explore` tool returns for a query (exit 3: no index and --no-index, 4: no match)
+    Explore {
+        /// Symbol name, file path or phrase
+        query: String,
+        /// Character budget of the answer (MCP `budget_chars`)
+        #[arg(long)]
+        budget_chars: Option<u64>,
+        /// Exit 3 instead of building an index when the project has none
+        #[arg(long)]
+        no_index: bool,
     },
     /// Build or incrementally synchronize the SQLite code & document index
     Index {
@@ -226,6 +238,16 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Coverage { action } => {
             let code = coverage_cmd::run(&config, action, cli.json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::Explore {
+            query,
+            budget_chars,
+            no_index,
+        } => {
+            let code = explore_cmd::run(config, &query, budget_chars, no_index).await?;
             if code != 0 {
                 std::process::exit(code);
             }

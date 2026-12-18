@@ -36,8 +36,21 @@ pub struct McpServer {
     dashboard_url: Mutex<Option<String>>,
 }
 
+/// First words of the `explore` answer when nothing matched; `scheherazade explore` maps it to
+/// exit code 4.
+pub(crate) const NO_MATCH_PREFIX: &str = "no symbols match ";
+
 impl McpServer {
     pub async fn new(config: Config) -> Result<Arc<Self>> {
+        Self::open(config, true).await
+    }
+
+    /// A server for one in-process tool call: no Emacs IPC socket and no idle LSP reaper.
+    pub async fn one_shot(config: Config) -> Result<Arc<Self>> {
+        Self::open(config, false).await
+    }
+
+    async fn open(config: Config, long_lived: bool) -> Result<Arc<Self>> {
         let store = Store::open(&config.db_path)?;
         let lsp_pool = Arc::new(LspPool::new(
             config.project_root.clone(),
@@ -46,17 +59,19 @@ impl McpServer {
         ));
         let sock = default_socket_path(&config.project_root);
         let bridge = Arc::new(EmacsBridge::with_db(sock, Some(config.db_path.clone())));
-        let _ = bridge.clone().start_ipc_listener().await;
+        if long_lived {
+            let _ = bridge.clone().start_ipc_listener().await;
 
-        // Background 15-minute idle LSP reaper
-        let pool_bg = Arc::clone(&lsp_pool);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                let _ = pool_bg.reap_idle().await;
-            }
-        });
+            // Background 15-minute idle LSP reaper
+            let pool_bg = Arc::clone(&lsp_pool);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let _ = pool_bg.reap_idle().await;
+                }
+            });
+        }
 
         Ok(Arc::new(Self {
             config,
