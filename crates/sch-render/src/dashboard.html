@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Scheherazade — __TITLE__</title>
+<style>
+  :root { --bg:#0b1020; --panel:#12192b; --card:#182238; --border:#24314f; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --gold:#f0b429; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; display:grid; grid-template-rows:50px 1fr; height:100vh; overflow:hidden; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:0 18px; background:var(--panel); border-bottom:1px solid var(--border); }
+  header h1 { font-size:14px; margin:0; color:var(--gold); letter-spacing:0.3px; }
+  .stats { display:flex; gap:14px; font-size:12px; color:var(--muted); }
+  .stats strong { color:var(--ok); }
+  main { display:grid; grid-template-columns:1fr 340px; height:calc(100vh - 50px); }
+  #graph-wrap { position:relative; overflow:hidden; background:radial-gradient(circle at 50% 45%, #111a30 0%, #0b1020 75%); }
+  #toolbar { position:absolute; top:12px; left:12px; z-index:10; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  input, button { background:rgba(18,25,43,0.92); color:var(--text); border:1px solid var(--border); padding:5px 10px; border-radius:6px; font-family:inherit; font-size:11px; backdrop-filter:blur(6px); }
+  input { width:210px; }
+  input:focus { outline:none; border-color:var(--accent); }
+  button:hover { border-color:var(--accent); cursor:pointer; }
+  button.active { border-color:var(--gold); color:var(--gold); }
+  #legend { position:absolute; bottom:12px; left:12px; z-index:10; display:flex; gap:8px; flex-wrap:wrap; max-width:calc(100% - 24px); background:rgba(18,25,43,0.85); border:1px solid var(--border); padding:6px 10px; border-radius:8px; font-size:11px; }
+  .leg-item { display:inline-flex; align-items:center; gap:5px; color:var(--muted); cursor:pointer; }
+  .leg-item:hover { color:var(--text); }
+  .leg-cb { margin:0; accent-color:var(--accent); cursor:pointer; }
+  .leg-item.dimmed { text-decoration:line-through; }
+  .leg-dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+  canvas { width:100%; height:100%; display:block; cursor:grab; }
+  canvas.dragging { cursor:grabbing; }
+  aside { background:var(--panel); border-left:1px solid var(--border); display:flex; flex-direction:column; overflow:hidden; }
+  .pane { padding:12px; border-bottom:1px solid var(--border); overflow:auto; }
+  .pane h2 { margin:0 0 8px 0; font-size:11px; text-transform:uppercase; letter-spacing:0.6px; color:var(--accent); }
+  .node-card { font-size:12px; line-height:1.5; }
+  .node-title { font-size:13px; font-weight:700; color:var(--gold); word-break:break-all; }
+  .node-meta { color:var(--muted); font-size:11px; margin:2px 0 8px 0; word-break:break-all; }
+  .pill-row { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+  .pill { background:var(--card); border:1px solid var(--border); color:var(--text); border-radius:4px; padding:2px 6px; font-size:11px; cursor:pointer; }
+  .pill:hover { border-color:var(--accent); color:var(--accent); }
+  .pill.caller { border-left:2px solid var(--gold); }
+  .pill.callee { border-left:2px solid var(--accent); }
+  .sec-lbl { font-size:10px; text-transform:uppercase; color:var(--muted); margin-top:8px; }
+  .btn-emacs { margin-top:8px; background:#1b2c4a; border-color:var(--accent); color:var(--accent); width:100%; font-weight:600; }
+  #logs { flex:1; font-size:11px; line-height:1.45; white-space:pre-wrap; }
+  .log-item { padding:4px 0; border-bottom:1px dashed #1f2a44; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Scheherazade · __TITLE__</h1>
+  <div class="stats" id="stats">Loading index &amp; token stats…</div>
+</header>
+<main>
+  <section id="graph-wrap">
+    <div id="toolbar">
+      <input id="filter" placeholder="Filter symbol / file…" />
+      <button id="ego-btn" title="Show only selected node and direct callers/callees">Ego Focus</button>
+      <button id="fit-btn">Fit View</button>
+      <button id="refresh">Refresh</button>
+    </div>
+    <canvas id="canvas"></canvas>
+    <div id="legend"></div>
+  </section>
+  <aside>
+    <div class="pane" style="max-height:54%">
+      <h2>Selected Symbol</h2>
+      <div id="node-info" class="node-card" style="color:var(--muted)">Hover or click any node to inspect callers, callees &amp; jump in Emacs.</div>
+    </div>
+    <div class="pane" id="logs">
+      <h2>Live MCP &amp; LSP Event Stream (SSE)</h2>
+      <div id="log-list"></div>
+    </div>
+  </aside>
+</main>
+<script>
+__SCRIPT__</script>
+</body>
+</html>
