@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use ignore::WalkBuilder;
 use rayon::prelude::*;
 use sch_core::{
     Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileStat, FreshnessEnvelope,
@@ -140,6 +139,31 @@ fn compact_text_doc_lines(lines: Vec<DocLine>, lang: &str) -> Vec<DocLine> {
     }
 }
 
+/// Rayon pool sized from the cgroup-aware CPU count and the available memory
+/// (`sch_core::sizing`); `SCHEHERAZADE_INDEX_THREADS` overrides. Built once per process.
+fn index_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let explicit = std::env::var("SCHEHERAZADE_INDEX_THREADS").ok();
+        let threads = sch_core::sizing::index_threads(
+            &sch_core::sizing::current_resources(),
+            explicit.as_deref(),
+        );
+        tracing::info!("index workers: {threads}");
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("sch-index-{i}"))
+            .build()
+            .unwrap_or_else(|e| {
+                tracing::warn!("cannot build a {threads}-thread pool ({e}); using one thread");
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("a single-thread rayon pool always builds")
+            })
+    })
+}
+
 struct DirtyCandidate {
     rel_str: String,
     abs_path: PathBuf,
@@ -216,34 +240,7 @@ fn sync_index_with_mode(
     let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
     let mut dirty = Vec::new();
 
-    let walker = WalkBuilder::new(&config.project_root)
-        .hidden(true)
-        .git_ignore(true)
-        .add_custom_ignore_filename(".scheherazadeignore")
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git"
-                    | ".scheherazade"
-                    | ".omnia"
-                    | ".worktrees"
-                    | "target"
-                    | "node_modules"
-                    | ".venv"
-                    | "vendor"
-                    | "dist"
-                    | "build"
-                    | ".next"
-                    | "__pycache__"
-                    | ".pytest_cache"
-                    | ".mypy_cache"
-                    | "refs"
-                    | "handoff"
-                    | "tmp"
-            )
-        })
-        .build();
+    let walker = crate::scan::build_walker(&config.project_root, None);
 
     for entry_res in walker {
         let Ok(entry) = entry_res else {
@@ -333,76 +330,82 @@ fn sync_index_with_mode(
         if chunk.is_empty() {
             break;
         }
-        let extracted: Vec<ExtractedItem> = chunk
-            .into_par_iter()
-            .map(|cand| {
-                let Ok(bytes) = std::fs::read(&cand.abs_path) else {
-                    return ExtractedItem::Failed(cand.rel_str);
-                };
-                let hash = compute_blake3(&bytes);
-                let rev = compute_rev(&bytes);
-                match cand.kind {
-                    FileKind::Code => {
-                        let Ok(src) = String::from_utf8(bytes) else {
-                            return ExtractedItem::Failed(cand.rel_str);
-                        };
-                        let Ok(ext) =
-                            sch_ast::extract_file(0, &cand.rel_str, &cand.lang, &src, cand.weight)
-                        else {
-                            return ExtractedItem::Failed(cand.rel_str);
-                        };
-                        let hints: Vec<_> = ext
-                            .edge_hints
-                            .into_iter()
-                            .map(|h| (h.src_name, h.dst_name, h.kind))
-                            .collect();
-                        ExtractedItem::Code(CodeFileBatchItem {
-                            rel_path: cand.rel_str,
-                            lang: cand.lang,
-                            stat: cand.stat,
-                            blake3: hash,
-                            rev,
-                            symbols: ext.symbols,
-                            edge_hints: hints,
-                        })
-                    }
-                    FileKind::Doc => {
-                        let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
-                            return ExtractedItem::Failed(cand.rel_str);
-                        };
-                        if matches!(cand.lang.as_str(), "markdown" | "org") {
-                            lines = compact_text_doc_lines(lines, &cand.lang);
-                        } else {
-                            lines.truncate(MAX_BINARY_DOC_LINES);
+        let extracted: Vec<ExtractedItem> = index_pool().install(|| {
+            chunk
+                .into_par_iter()
+                .map(|cand| {
+                    let Ok(bytes) = std::fs::read(&cand.abs_path) else {
+                        return ExtractedItem::Failed(cand.rel_str);
+                    };
+                    let hash = compute_blake3(&bytes);
+                    let rev = compute_rev(&bytes);
+                    match cand.kind {
+                        FileKind::Code => {
+                            let Ok(src) = String::from_utf8(bytes) else {
+                                return ExtractedItem::Failed(cand.rel_str);
+                            };
+                            let Ok(ext) = sch_ast::extract_file(
+                                0,
+                                &cand.rel_str,
+                                &cand.lang,
+                                &src,
+                                cand.weight,
+                            ) else {
+                                return ExtractedItem::Failed(cand.rel_str);
+                            };
+                            let hints: Vec<_> = ext
+                                .edge_hints
+                                .into_iter()
+                                .map(|h| (h.src_name, h.dst_name, h.kind))
+                                .collect();
+                            ExtractedItem::Code(CodeFileBatchItem {
+                                rel_path: cand.rel_str,
+                                lang: cand.lang,
+                                stat: cand.stat,
+                                blake3: hash,
+                                rev,
+                                symbols: ext.symbols,
+                                edge_hints: hints,
+                            })
                         }
-                        ExtractedItem::Doc(DocFileBatchItem {
-                            rel_path: cand.rel_str,
-                            kind: cand.kind,
-                            lang: cand.lang,
-                            stat: cand.stat,
-                            blake3: hash,
-                            rev,
-                            lines,
-                        })
+                        FileKind::Doc => {
+                            let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
+                                return ExtractedItem::Failed(cand.rel_str);
+                            };
+                            if matches!(cand.lang.as_str(), "markdown" | "org") {
+                                lines = compact_text_doc_lines(lines, &cand.lang);
+                            } else {
+                                lines.truncate(MAX_BINARY_DOC_LINES);
+                            }
+                            ExtractedItem::Doc(DocFileBatchItem {
+                                rel_path: cand.rel_str,
+                                kind: cand.kind,
+                                lang: cand.lang,
+                                stat: cand.stat,
+                                blake3: hash,
+                                rev,
+                                lines,
+                            })
+                        }
+                        FileKind::Config => {
+                            let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
+                                return ExtractedItem::Failed(cand.rel_str);
+                            };
+                            lines.truncate(MAX_BINARY_DOC_LINES);
+                            ExtractedItem::Doc(DocFileBatchItem {
+                                rel_path: cand.rel_str,
+                                kind: cand.kind,
+                                lang: cand.lang,
+                                stat: cand.stat,
+                                blake3: hash,
+                                rev,
+                                lines,
+                            })
+                        }
                     }
-                    FileKind::Config => {
-                        let Ok(mut lines) = sch_docs::extract_document(&cand.abs_path) else {
-                            return ExtractedItem::Failed(cand.rel_str);
-                        };
-                        lines.truncate(MAX_BINARY_DOC_LINES);
-                        ExtractedItem::Doc(DocFileBatchItem {
-                            rel_path: cand.rel_str,
-                            kind: cand.kind,
-                            lang: cand.lang,
-                            stat: cand.stat,
-                            blake3: hash,
-                            rev,
-                            lines,
-                        })
-                    }
-                }
-            })
-            .collect();
+                })
+                .collect()
+        });
 
         for item in extracted {
             match item {
