@@ -18,6 +18,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+mod explore;
+
 pub struct McpServer {
     config: Config,
     session_id: String,
@@ -227,6 +229,7 @@ impl McpServer {
         self.validate_args(name, &args)?;
         let route = route_of(name, &args);
         match route.as_str() {
+            "explore" => self.explore(&args, name).await,
             "get_symbols_overview" => {
                 let file_path = args["file_path"].as_str().unwrap_or("");
                 let mut store = self.store.lock().await;
@@ -1287,5 +1290,150 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(empty.contains("allow_empty"), "{empty}");
+    }
+
+    /// Ceiling for the default (core) `tools/list`, in serialized characters.
+    const DEFAULT_SCHEMA_BUDGET_CHARS: usize = 2500;
+    /// Ceiling for the `full` profile.
+    const FULL_SCHEMA_BUDGET_CHARS: usize = 4200;
+
+    fn schema_chars(srv: &McpServer) -> usize {
+        serde_json::to_string(&srv.tool_schemas()).unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn default_tool_list_is_the_seven_core_tools_within_budget() {
+        let (_dir, srv) = server_with(ToolProfile::Core).await;
+        assert_eq!(
+            listed_names(&srv),
+            [
+                "explore",
+                "find_symbol",
+                "find_referencing_symbols",
+                "get_symbols_overview",
+                "analyze_impact",
+                "search_documents",
+                "read_ranges"
+            ]
+        );
+        let size = schema_chars(&srv);
+        assert!(size <= DEFAULT_SCHEMA_BUDGET_CHARS, "core schema grew to {size} chars");
+    }
+
+    #[tokio::test]
+    async fn full_profile_schema_stays_within_budget() {
+        let (_dir, srv) = server_with(ToolProfile::Full).await;
+        let size = schema_chars(&srv);
+        assert!(size <= FULL_SCHEMA_BUDGET_CHARS, "full schema grew to {size} chars");
+        let (_c, core) = server_with(ToolProfile::Core).await;
+        assert!(schema_chars(&core) < size);
+    }
+
+    #[tokio::test]
+    async fn only_the_hot_tools_are_always_loaded() {
+        let (_dir, srv) = server_with(ToolProfile::Full).await;
+        let hot: Vec<String> = srv
+            .tool_schemas()
+            .iter()
+            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == json!(true))
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(hot, ["explore", "find_symbol", "find_referencing_symbols"]);
+    }
+
+    #[tokio::test]
+    async fn descriptions_are_terse_and_guidance_lives_in_initialize_instructions() {
+        let (_dir, srv) = server_with(ToolProfile::Full).await;
+        for tool in srv.tool_schemas() {
+            let desc = tool["description"].as_str().unwrap();
+            assert!(desc.len() <= 90, "{} description is {} chars: {desc}", tool["name"], desc.len());
+            assert!(!desc.contains("e.g.") && !desc.contains("Example"), "{desc}");
+        }
+        let init = srv
+            .handle_jsonrpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize"}))
+            .await
+            .unwrap();
+        let text = init["result"]["instructions"].as_str().unwrap();
+        for needed in ["explore", "find_symbol", "1-based", "0-based", "SCHEHERAZADE_TOOL_PROFILE"] {
+            assert!(text.contains(needed), "instructions lack '{needed}': {text}");
+        }
+        assert!(text.len() <= 700, "instructions are sent once but still cost tokens: {}", text.len());
+    }
+
+    async fn callers_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\npub fn gamma() -> i32 { beta() + alpha() }\n",
+        )
+        .unwrap();
+        let mut cfg = Config::for_project(dir.path());
+        cfg.tool_profile = ToolProfile::Core;
+        (dir, McpServer::new(cfg).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn explore_returns_body_callers_callees_and_impact_in_one_call() {
+        let (_dir, srv) = callers_server().await;
+        let out = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(out.starts_with("explore \"beta\": 1 matches"), "{out}");
+        assert!(out.contains("## src/lib.rs rev="), "{out}");
+        assert!(out.contains("pub fn beta() -> i32 { alpha() }"), "verbatim body: {out}");
+        assert!(out.contains("<- src/lib.rs:3 gamma"), "caller: {out}");
+        assert!(out.contains("-> src/lib.rs:1 alpha"), "callee: {out}");
+        assert!(out.contains("impact (callers, symbols/files): beta 1/1"), "{out}");
+        assert!(!out.contains("truncated"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn explore_accepts_a_file_path_and_a_natural_phrase() {
+        let (_dir, srv) = callers_server().await;
+        let by_file = call_text(&srv, "explore", json!({"query":"src/lib.rs"})).await;
+        for name in ["alpha", "beta", "gamma"] {
+            assert!(by_file.contains(&format!("pub fn {name}()")), "{name} missing: {by_file}");
+        }
+        let (_d2, fresh) = callers_server().await;
+        let by_phrase = call_text(&fresh, "explore", json!({"query":"where is gamma and beta defined"})).await;
+        assert!(by_phrase.contains("pub fn gamma()") && by_phrase.contains("pub fn beta()"), "{by_phrase}");
+        assert!(!by_phrase.contains("pub fn alpha()"), "{by_phrase}");
+    }
+
+    #[tokio::test]
+    async fn explore_limits_symbols_and_never_exceeds_budget_chars() {
+        let (_dir, srv) = many_functions_server(30).await;
+        let (_c, core) = server_with(ToolProfile::Core).await;
+        let two = call_text(&srv, "explore", json!({"query":"widget","max_symbols":2})).await;
+        assert_eq!(two.matches("pub fn widget_").count(), 2, "{two}");
+        assert!(two.contains("truncated: 28 more symbols not shown"), "{two}");
+        for budget in [300, 500, 900] {
+            let (_d, fresh) = many_functions_server(30).await;
+            let out = call_text(&fresh, "explore", json!({"query":"widget","max_symbols":30,"budget_chars":budget})).await;
+            assert!(out.len() <= budget, "budget {budget} exceeded: {} chars\n{out}", out.len());
+            assert!(out.contains("truncated:"), "silent cut at {budget}: {out}");
+        }
+        let default = call_text(&core, "explore", json!({"query":"alpha"})).await;
+        assert!(default.len() <= 6000);
+    }
+
+    #[tokio::test]
+    async fn explore_reports_misses_and_bad_budgets_loudly() {
+        let (_dir, srv) = callers_server().await;
+        let miss = call_text(&srv, "explore", json!({"query":"zzzz_nothing"})).await;
+        assert!(miss.contains("no symbols match"), "{miss}");
+        let err = call_text(&srv, "explore", json!({"query":"alpha","budget_chars":10})).await;
+        assert!(err.starts_with("error:") && err.contains("budget_chars"), "{err}");
+        let err = call_text(&srv, "explore", json!({"query":"  "})).await;
+        assert!(err.starts_with("error:") && err.contains("query"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn explore_shares_the_session_deduplication_of_bodies() {
+        let (_dir, srv) = callers_server().await;
+        call_text(&srv, "explore", json!({"query":"beta"})).await;
+        let again = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(again.contains("<--removed duplicated-->") && !again.contains("pub fn beta"), "{again}");
+        let via_find = call_text(&srv, "find_symbol", json!({"query":"beta","include_body":true})).await;
+        assert!(via_find.contains("<--removed duplicated-->"), "{via_find}");
     }
 }

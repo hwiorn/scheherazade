@@ -121,23 +121,43 @@ fn file_header(sym: &ExploreSymbol) -> String {
     format!("## {} rev={}\n", sym.path, sym.rev)
 }
 
+/// Symbols named in the impact line; the rest are counted, not listed.
+const IMPACT_LINE_SYMBOLS: usize = 5;
+/// Longest query echoed in the header.
+const HEADER_QUERY_CHARS: usize = 60;
+/// Room kept for the closing `truncated:` note.
+const NOTE_RESERVE: usize = 120;
+
+fn impact_line(symbols: &[ExploreSymbol]) -> String {
+    if symbols.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = symbols
+        .iter()
+        .take(IMPACT_LINE_SYMBOLS)
+        .map(|s| format!("{} {}/{}", s.name, s.impact_symbols, s.impact_files))
+        .collect();
+    if symbols.len() > IMPACT_LINE_SYMBOLS {
+        parts.push(format!("+{} more", symbols.len() - IMPACT_LINE_SYMBOLS));
+    }
+    format!("impact (callers, symbols/files): {}\n", parts.join(", "))
+}
+
 /// Render the symbols (best match first) grouped by file, with one-hop relations, a one-line
 /// blast-radius summary and explicit truncation notes. The result never exceeds `budget`
-/// bytes.
+/// bytes; the impact line is the first thing dropped when space runs out, and the note says so.
 pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: usize) -> String {
-    let head = format!("explore {query:?}: {total_matches} matches\n");
-    let impact = if symbols.is_empty() {
-        String::new()
-    } else {
-        let parts: Vec<String> = symbols
-            .iter()
-            .map(|s| format!("{} {}/{}", s.name, s.impact_symbols, s.impact_files))
-            .collect();
-        format!("impact (callers, symbols/files): {}\n", parts.join(", "))
-    };
-    // Room for a truncation note that names how many symbols were left out.
-    let note_reserve = "truncated: 99999 more symbols not shown\n".len();
-    let avail = budget.saturating_sub(head.len() + impact.len() + note_reserve);
+    let shown_query: String = query.chars().take(HEADER_QUERY_CHARS).collect();
+    let head = format!("explore {shown_query:?}: {total_matches} matches\n");
+    let mut impact = impact_line(symbols);
+    let mut cuts: Vec<String> = Vec::new();
+    if head.len() + impact.len() + NOTE_RESERVE > budget {
+        if !impact.is_empty() {
+            cuts.push("impact line dropped".to_string());
+        }
+        impact.clear();
+    }
+    let avail = budget.saturating_sub(head.len() + impact.len() + NOTE_RESERVE);
 
     // Group by file, keeping the rank of each file's best symbol and lines in file order.
     let mut order: Vec<&str> = Vec::new();
@@ -155,7 +175,6 @@ pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usi
 
     let mut body = String::new();
     let mut shown = 0usize;
-    let mut cut_body = false;
     let mut last_path = "";
     for sym in &ordered {
         let header = if sym.path == last_path { String::new() } else { file_header(sym) };
@@ -177,19 +196,20 @@ pub fn render_explore(query: &str, symbols: &[ExploreSymbol], total_matches: usi
             body.push_str(&header);
             body.push_str(&symbol_block(sym, clipped, &marker));
             shown += 1;
-            cut_body = true;
+            cuts.push("last body cut to fit budget_chars".to_string());
         }
         break;
     }
 
     let omitted = total_matches.saturating_sub(shown);
+    if omitted > 0 {
+        cuts.insert(0, format!("{omitted} more symbols not shown"));
+    }
     let mut out = head;
     out.push_str(&body);
     out.push_str(&impact);
-    if omitted > 0 {
-        out.push_str(&format!("truncated: {omitted} more symbols not shown\n"));
-    } else if cut_body {
-        out.push_str("truncated: last body cut to fit budget_chars\n");
+    if !cuts.is_empty() {
+        out.push_str(&format!("truncated: {}\n", cuts.join("; ")));
     }
     clip_to_lines(&out, budget).to_string()
 }
@@ -276,6 +296,9 @@ mod tests {
         assert!(out.find("fn gamma #3").unwrap() < out.find("fn beta #1").unwrap(), "lines in file order: {out}");
         assert!(out.contains("<- src/c.rs:10 caller_of_beta"), "{out}");
         assert!(out.contains("impact (callers, symbols/files): beta 2/1, alpha 2/1, gamma 2/1"), "{out}");
+        let many: Vec<ExploreSymbol> = (0..8).map(|i| sym(i, "src/a.rs", &format!("s{i}"), i as u32 * 5 + 1, "fn s() {}")).collect();
+        let line = render_explore("s", &many, 8, 4000);
+        assert!(line.contains("s4 2/1, +3 more\n"), "{line}");
         assert!(!out.contains("truncated"), "{out}");
     }
 
@@ -292,6 +315,10 @@ mod tests {
             assert!(out.contains("truncated:"), "silent cut at {budget}: {out}");
             assert!(out.contains("explore \"alpha\": 9 matches"));
         }
+        let long_query = "x".repeat(500);
+        let out = render_explore(&long_query, &symbols, 2, MIN_EXPLORE_BUDGET_CHARS);
+        assert!(out.len() <= MIN_EXPLORE_BUDGET_CHARS, "{} chars: {out}", out.len());
+        assert!(out.contains("truncated:"), "{out}");
         let roomy = render_explore("alpha", &symbols[..1], 1, 20_000);
         assert!(!roomy.contains("truncated"), "nothing was cut: {roomy}");
         assert!(roomy.contains(big.trim_end()));

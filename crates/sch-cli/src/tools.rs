@@ -7,11 +7,11 @@ use serde_json::{Value, json};
 
 /// Sent once in the `initialize` result instead of being repeated in every tool description.
 pub const SERVER_INSTRUCTIONS: &str = "Code navigation over a symbol index. \
-Start with find_symbol (names, ids) or get_symbols_overview (one file); \
-use find_referencing_symbols for LSP references and analyze_impact for blast radius. \
-read_ranges reads exact lines. line is 1-based, character is a 0-based column. \
-Calls are validated: a wrong argument name fails and lists the expected ones. \
-Tools hidden by SCHEHERAZADE_TOOL_PROFILE (core|edit|full) are refused with the profile to set.";
+Use explore first: one call returns matching symbols' source, callers, callees and blast radius. \
+Use find_symbol for a bare list of ids and locations, get_symbols_overview for one file, \
+find_referencing_symbols for LSP references, read_ranges for exact lines. \
+line is 1-based, character is a 0-based column. A wrong argument name fails and lists the expected ones. \
+Tools outside SCHEHERAZADE_TOOL_PROFILE (core|edit|full) are refused with the profile to set.";
 
 /// A tool, the smallest profile that exposes it, and the `op` values it accepts (empty when the
 /// tool has no `op` argument). Each op lists its own required arguments.
@@ -106,13 +106,17 @@ impl ToolSpec {
 pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         ToolSpec {
-            name: "get_symbols_overview",
+            name: "explore",
             tier: ToolProfile::Core,
-            description: "Symbols of one file: #id kind name lines, plus file rev.",
-            properties: json!({ "file_path": { "type": "string" } }),
-            required: &["file_path"],
+            description: "Symbols matching a name, file path or phrase: source, callers, impact.",
+            properties: json!({
+                "query": { "type": "string" },
+                "max_symbols": { "type": "integer" },
+                "budget_chars": { "type": "integer" }
+            }),
+            required: &["query"],
             ops: &[],
-            always_load: false,
+            always_load: true,
         },
         ToolSpec {
             name: "find_symbol",
@@ -140,6 +144,15 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             required: &["file_path", "line", "character"],
             ops: &[],
             always_load: true,
+        },
+        ToolSpec {
+            name: "get_symbols_overview",
+            tier: ToolProfile::Core,
+            description: "Symbols of one file: #id kind name lines, plus file rev.",
+            properties: json!({ "file_path": { "type": "string" } }),
+            required: &["file_path"],
+            ops: &[],
+            always_load: false,
         },
         ToolSpec {
             name: "analyze_impact",
