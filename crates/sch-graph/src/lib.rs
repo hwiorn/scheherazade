@@ -531,10 +531,23 @@ impl GraphEngine {
     pub fn tests_for(&self, target_id: i64, max_depth: usize) -> Vec<GraphNodeSummary> {
         self.callers(target_id, max_depth)
             .into_iter()
-            .filter(|n| {
-                is_test_path(&n.file_path) || self.symbols.get(&n.id).is_some_and(|s| s.is_test)
-            })
+            .filter(|n| is_test_path(&n.file_path) || self.is_test_symbol(n.id))
             .collect()
+    }
+
+    /// A symbol the extractor flagged as a test, or one nested in a module named `tests`/`test`
+    /// (the Rust `#[cfg(test)] mod tests` convention; nothing in Graphify's path rules sees it
+    /// because those tests share a file with production code).
+    fn is_test_symbol(&self, id: i64) -> bool {
+        let mut cur = self.symbols.get(&id);
+        for _ in 0..MAX_ANCESTOR_HOPS {
+            let Some(sym) = cur else { return false };
+            if sym.is_test || (sym.id != id && matches!(sym.name.as_str(), "tests" | "test")) {
+                return true;
+            }
+            cur = sym.parent_id.and_then(|p| self.symbols.get(&p));
+        }
+        false
     }
 
     pub fn shortest_path(&self, src_id: i64, dst_id: i64) -> PathResult {
@@ -850,6 +863,7 @@ impl GraphEngine {
 }
 
 const MIN_SUGGEST_CHARS: usize = 3;
+const MAX_ANCESTOR_HOPS: usize = 8;
 const SCORE_EXACT: u32 = 1000;
 const SCORE_NORMALIZED: u32 = 800;
 const SCORE_QUALIFIED: u32 = 500;
@@ -1331,5 +1345,18 @@ mod tests {
         assert_eq!(ids(eng.resolve_ref("b.rs:run")), [2]);
         assert_eq!(ids(eng.resolve_ref("src/a.rs:run")), [3]);
         assert!(eng.resolve_ref("runn").is_empty(), "resolve_ref never matches substrings");
+    }
+
+    #[test]
+    fn symbols_inside_a_tests_module_count_as_tests_in_any_file() {
+        let mut module = sym(2, "src/a.rs", "tests", false);
+        module.kind = "module".into();
+        let mut case = sym(3, "src/a.rs", "checks_it", false);
+        case.parent_id = Some(2);
+        let syms = vec![sym(1, "src/a.rs", "target", false), module, case, sym(4, "src/a.rs", "prod", false)];
+        let edges = vec![call(3, 1, 0.98, EdgeProvenance::Extracted), call(4, 1, 0.98, EdgeProvenance::Extracted)];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let names: Vec<String> = eng.tests_for(1, 1).into_iter().map(|n| n.name).collect();
+        assert_eq!(names, ["checks_it"]);
     }
 }

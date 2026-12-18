@@ -124,7 +124,8 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
         let Ok(content) = std::fs::read_to_string(&abs) else { continue };
         for (idx, line) in content.lines().enumerate() {
             for (target, rx) in &wanted {
-                if !rx.is_match(line) {
+                let Some(found) = rx.find(line) else { continue };
+                if is_quoted_or_commented(line, found.start()) {
                     continue;
                 }
                 let hits = scan.by_name.entry(target.name.clone()).or_default();
@@ -138,6 +139,22 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
         }
     }
     scan
+}
+
+/// True when the match at `at` sits inside a double-quoted string or after a `//` comment marker
+/// on its own line: text that mentions a call is not a call. Quote parity ignores escaped quotes;
+/// it is a line-local heuristic, not a lexer.
+fn is_quoted_or_commented(line: &str, at: usize) -> bool {
+    let before = &line[..at];
+    let mut in_string = false;
+    let mut prev = ' ';
+    for c in before.chars() {
+        if c == '"' && prev != '\\' {
+            in_string = !in_string;
+        }
+        prev = c;
+    }
+    in_string || before.replace("://", "").contains("//")
 }
 
 /// A comment line is not a call (Graphify's `rg` pass has no such filter; scanning without a
@@ -219,8 +236,25 @@ mod tests {
         let files = vec!["src/lib.rs".to_string(), "notes.py".to_string()];
         let scan = scan_calls(dir.path(), &files, &target());
         let lines: Vec<u32> = scan.hits("validate_args").iter().map(|h| h.line).collect();
-        assert_eq!(lines, [1, 3, 6, 9], "def line, two calls and the comment; not validate_args_more, not the .py file");
+        assert_eq!(lines, [1, 3, 6], "def line and two calls; not the // comment, validate_args_more or the .py file");
         assert!(!scan.partial);
+    }
+
+    #[test]
+    fn mentions_inside_strings_and_trailing_comments_are_not_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "let a = \"validate_args(1)\";\n\
+             let b = 1; // validate_args(2)\n\
+             let c = validate_args(3);\n\
+             let d = \"x\" + validate_args(4);\n\
+             let e = \"escaped \\\" \" + validate_args(5);\n",
+        )
+        .unwrap();
+        let scan = scan_calls(dir.path(), &["a.rs".to_string()], &[Target { name: "validate_args".into(), defined_in: "a.rs".into() }]);
+        let lines: Vec<u32> = scan.hits("validate_args").iter().map(|h| h.line).collect();
+        assert_eq!(lines, [3, 4, 5]);
     }
 
     #[test]

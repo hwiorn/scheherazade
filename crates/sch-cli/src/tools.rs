@@ -10,6 +10,8 @@ pub const SERVER_INSTRUCTIONS: &str = "Code navigation over a symbol index. \
 Use explore first: one call returns matching symbols' source, callers, callees and blast radius. \
 Use find_symbol for a bare list of ids and locations, get_symbols_overview for one file, \
 find_referencing_symbols for LSP references, read_ranges for exact lines. \
+explore options: terse rows, to=<symbol> path, fields=a,b over #ids, direction/edge_types/depth. \
+~ inferred and ? ambiguous marks; unlinked = textual calls the graph lacks. \
 line is 1-based, character is a 0-based column. A wrong argument name fails and lists the expected ones. \
 Tools outside SCHEHERAZADE_TOOL_PROFILE (core|edit|full) are refused with the profile to set.";
 
