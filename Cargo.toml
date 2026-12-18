@@ -4,6 +4,7 @@ members = [
     "crates/sch-core",
     "crates/sch-store",
     "crates/sch-ast",
+    "crates/sch-structural",
     "crates/sch-docs",
     "crates/sch-graph",
     "crates/sch-mason",
