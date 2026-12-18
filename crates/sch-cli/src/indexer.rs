@@ -25,9 +25,9 @@ pub fn is_doc_full_mode() -> bool {
 
 fn current_extraction_policy_version() -> &'static str {
     if is_doc_full_mode() {
-        "6:full"
+        "7:full"
     } else {
-        "6:compact"
+        "7:compact"
     }
 }
 
@@ -542,6 +542,7 @@ fn sync_index_with_mode(
                 }
             }
         }
+        sch_graph::routes::apply_routes(store, &syms, &mut resolved)?;
         let eng = GraphEngine::from_parts(syms, resolved.clone());
         let comms = eng.detect_communities();
         store.commit_graph_rebuild(&resolved, &comms)?;

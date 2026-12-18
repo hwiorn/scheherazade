@@ -1,3 +1,5 @@
+pub mod routes;
+
 use anyhow::Result;
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::Store;
@@ -260,6 +262,18 @@ impl GraphEngine {
 
     pub fn callers(&self, target_id: i64, max_depth: usize) -> Vec<GraphNodeSummary> {
         self.bfs_neighbors(target_id, max_depth, false)
+    }
+
+    /// Route symbols bound to a handler by a `Route` edge: the URL patterns and methods that
+    /// reach it. Depth one only; routes never chain.
+    pub fn routes_to(&self, handler_id: i64) -> Vec<GraphNodeSummary> {
+        self.incoming
+            .get(&handler_id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.kind == EdgeKind::Route)
+            .filter_map(|e| self.summarize(e.src_id))
+            .collect()
     }
 
     pub fn callees(&self, source_id: i64, max_depth: usize) -> Vec<GraphNodeSummary> {
@@ -986,6 +1000,47 @@ pub fn is_test_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use sch_core::{EdgeProvenance, FileKind, FileStat};
+
+    #[test]
+    fn route_edges_surface_in_callers_and_routes_to_but_calls_do_not() {
+        let sym = |id: i64, name: &str, kind: &str| SymbolRecord {
+            id,
+            file_id: 1,
+            file_path: "app.py".into(),
+            name: name.into(),
+            fqname: format!("app.py::{name}"),
+            kind: kind.into(),
+            signature: name.into(),
+            start_line: id as u32,
+            end_line: id as u32,
+            byte_start: 0,
+            byte_end: 1,
+            parent_id: None,
+            is_test: false,
+            deprioritize_weight: 1.0,
+        };
+        let edge = |src, dst, kind| EdgeRecord {
+            src_id: src,
+            dst_id: dst,
+            kind,
+            provenance: EdgeProvenance::Extracted,
+            confidence: 1.0,
+        };
+        let eng = GraphEngine::from_parts(
+            vec![
+                sym(1, "GET /users", "route"),
+                sym(2, "list_users", "function"),
+                sym(3, "main", "function"),
+            ],
+            vec![edge(1, 2, EdgeKind::Route), edge(3, 2, EdgeKind::Calls)],
+        );
+        let routes: Vec<String> = eng.routes_to(2).into_iter().map(|n| n.name).collect();
+        assert_eq!(routes, vec!["GET /users"]);
+        let mut callers: Vec<String> = eng.callers(2, 1).into_iter().map(|n| n.name).collect();
+        callers.sort();
+        assert_eq!(callers, vec!["GET /users", "main"]);
+        assert!(eng.routes_to(1).is_empty());
+    }
 
     #[test]
     fn graph_engine_computes_shortest_path_impact_and_tarjan_cycles() {

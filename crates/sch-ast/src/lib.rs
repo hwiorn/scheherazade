@@ -1,4 +1,5 @@
 pub mod dynamic;
+pub mod routes;
 
 use anyhow::Result;
 use sch_core::{EdgeKind, SchError, SymbolRecord};
@@ -89,6 +90,11 @@ pub fn extract_file(
                 &mut edge_hints,
                 &mut seen_edges,
             );
+            let extraction = routes::extract_routes(lang, rel_path, source, Some(tree.root_node()));
+            let (route_symbols, route_hints) =
+                routes::into_symbols(extraction, file_id, rel_path, deprioritize_weight);
+            symbols.extend(route_symbols);
+            edge_hints.extend(route_hints);
             return Ok(FileExtraction {
                 symbols,
                 edge_hints,
@@ -96,12 +102,13 @@ pub fn extract_file(
         }
     }
     // Lightweight line-based fallback for non-tree-sitter languages (Elisp, C/C++, Shell, Ruby, etc.)
-    Ok(extract_fallback(
-        file_id,
-        rel_path,
-        source,
-        deprioritize_weight,
-    ))
+    let mut fallback = extract_fallback(file_id, rel_path, source, deprioritize_weight);
+    let route_extraction = routes::extract_routes(lang, rel_path, source, None);
+    let (route_symbols, route_hints) =
+        routes::into_symbols(route_extraction, file_id, rel_path, deprioritize_weight);
+    fallback.symbols.extend(route_symbols);
+    fallback.edge_hints.extend(route_hints);
+    Ok(fallback)
 }
 
 #[allow(clippy::too_many_arguments)]
