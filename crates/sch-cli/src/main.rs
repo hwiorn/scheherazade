@@ -1,5 +1,7 @@
 mod indexer;
 mod mcp;
+#[cfg(test)]
+mod routes_e2e;
 mod tools;
 mod treesit;
 
