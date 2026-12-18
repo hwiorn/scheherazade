@@ -236,6 +236,18 @@ fn a_method_on_an_unknown_receiver_is_inferred_and_only_among_methods() {
     assert!(!is_pinned(got[0].1), "never extracted-grade: {got:?}");
 }
 
+#[test]
+fn a_method_name_several_types_define_is_not_guessed_on_an_unknown_receiver() {
+    let syms = vec![
+        func(1, "a.py", "run", 1, 3),
+        sym(2, "b.py", "K", "class", 1, 10),
+        func(3, "b.py", "go", 2, 4),
+        sym(4, "c.py", "L", "class", 1, 10),
+        func(5, "c.py", "go", 2, 4),
+    ];
+    assert!(resolve(&syms, hint("a.py", "run", ".go")).is_empty());
+}
+
 // ---- Python -------------------------------------------------------------------------
 
 #[test]

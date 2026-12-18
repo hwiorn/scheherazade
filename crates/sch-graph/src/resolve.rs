@@ -19,9 +19,9 @@
 //!
 //! Confidence (stored in `EdgeRecord::confidence`; `classify_edge` turns it and the rivals of
 //! a source into the `~` / `?` markers): 0.98 same-file; 0.96 pinned by path, import or the
-//! enclosing owner and unique; 0.8 / 0.6 method call on a receiver of unknown type (one /
-//! several candidates); 0.6 several candidates left after path matching (ambiguous, every
-//! candidate listed, none preferred).
+//! enclosing owner and unique; 0.8 method call on a receiver of unknown type whose name only
+//! one method defines (inferred, never several); 0.6 several candidates left after path
+//! matching (ambiguous, every candidate listed, none preferred).
 
 use sch_core::calls::{CallTarget, parse_call_target};
 use sch_core::{EdgeProvenance, EdgeRecord, SymbolRecord};
@@ -508,7 +508,11 @@ impl ResolutionIndex {
             .filter(|id| self.file_of(*id) == h.file_path)
             .collect();
         let pool = if local.is_empty() { methods } else { local };
-        emit.candidates(pool, src_id, UNKNOWN_RECEIVER_UNIQUE, AMBIGUOUS);
+        // Without the receiver's type the name is all there is: a name that several types
+        // define says nothing, so only a single definition becomes an (inferred) edge.
+        if pool.len() == 1 {
+            emit.candidates(pool, src_id, UNKNOWN_RECEIVER_UNIQUE, AMBIGUOUS);
+        }
     }
 
     /// Members of `owner` named `name`: those in the caller's file when it has any, else in
