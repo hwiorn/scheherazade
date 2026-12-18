@@ -1,8 +1,86 @@
 use anyhow::Result;
-use sch_core::{EdgeKind, EdgeRecord, SymbolRecord};
+use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// How a call or reference edge was established, weakest first so `min` is the weakest link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeConfidence {
+    /// Several definitions carry the callee name; the edge points at one of the candidates.
+    Ambiguous,
+    /// Resolved by name across files without a qualifier that pins the target.
+    Inferred,
+    /// Resolved inside one file or through an explicit module qualifier, or confirmed by the LSP.
+    Extracted,
+}
+
+impl EdgeConfidence {
+    /// Compact suffix for a rendered symbol: nothing for extracted, `~` inferred, `?` ambiguous.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Extracted => "",
+            Self::Inferred => "~",
+            Self::Ambiguous => "?",
+        }
+    }
+}
+
+/// Edges at or above this stored confidence were resolved without guessing (same file 0.98,
+/// module-qualified and unique 0.96); lower ones are name matches across files.
+const EXTRACTED_MIN_CONFIDENCE: f64 = 0.95;
+
+/// Which way `related` walks from the start symbol (Auryn server.py:608).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    /// Nodes that point at the start symbol: callers, importers, implementors.
+    In,
+    /// Nodes the start symbol points at: callees, imports.
+    Out,
+    Both,
+}
+
+impl Direction {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Transitive walks stop here whatever the caller asks (Auryn graph_queries.py:47 `MAX_ALLOWED_DEPTH`).
+pub const MAX_RELATED_DEPTH: usize = 10;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedNode {
+    pub node: GraphNodeSummary,
+    pub direction: Direction,
+    /// Kind of the edge that first reached this node.
+    pub kind: EdgeKind,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Related {
+    pub total: usize,
+    pub truncated: bool,
+    pub nodes: Vec<RelatedNode>,
+}
+
+/// One step of `path_between`: `reversed` marks an edge walked against its direction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hop {
+    pub from_id: i64,
+    pub to_id: i64,
+    pub kind: EdgeKind,
+    pub reversed: bool,
+    pub confidence: EdgeConfidence,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphNodeSummary {
@@ -12,6 +90,9 @@ pub struct GraphNodeSummary {
     pub file_path: String,
     pub start_line: u32,
     pub degree: usize,
+    /// Weakest edge on the path that reached this node; `None` for the query root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<EdgeConfidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,26 +190,18 @@ impl GraphEngine {
 
     /// Search symbols by name, signature, or fqname directly inside the already-loaded snapshot
     /// so symbol IDs are guaranteed to match the graph edges from the same transaction.
+    /// Best match first: see `name_score` for the tiers.
     pub fn search_symbols_in_snapshot(&self, query: &str, limit: usize) -> Vec<SymbolRecord> {
         if limit == 0 {
             return Vec::new();
         }
-        let q_lower = query.to_lowercase();
-        let mut hits: Vec<SymbolRecord> = self
+        let mut hits: Vec<(u32, SymbolRecord)> = self
             .symbols
             .values()
-            .filter(|s| {
-                s.name.to_lowercase().contains(&q_lower)
-                    || s.signature.to_lowercase().contains(&q_lower)
-                    || s.fqname.to_lowercase().contains(&q_lower)
-            })
-            .cloned()
+            .filter_map(|s| name_score(query, s).map(|score| (score, s.clone())))
             .collect();
-        hits.sort_by(|a, b| {
-            let a_exact = a.name == query;
-            let b_exact = b.name == query;
-            b_exact
-                .cmp(&a_exact)
+        hits.sort_by(|(sa, a), (sb, b)| {
+            sb.cmp(sa)
                 .then_with(|| {
                     b.deprioritize_weight
                         .partial_cmp(&a.deprioritize_weight)
@@ -138,7 +211,34 @@ impl GraphEngine {
                 .then_with(|| a.id.cmp(&b.id))
         });
         hits.truncate(limit);
-        hits
+        hits.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// The symbol whose name is closest to `query` by edit distance, for a "did you mean" hint
+    /// when nothing matched. A guess to verify, never a result.
+    pub fn suggest_symbol(&self, query: &str) -> Option<SymbolRecord> {
+        let wanted = squash(query);
+        if wanted.chars().count() < MIN_SUGGEST_CHARS {
+            return None;
+        }
+        let allowed = (wanted.chars().count() / 3).max(1);
+        self.symbols
+            .values()
+            .filter_map(|s| {
+                let name = squash(&s.name);
+                if name.chars().count().abs_diff(wanted.chars().count()) > allowed {
+                    return None;
+                }
+                let dist = edit_distance(&wanted, &name);
+                (dist <= allowed).then_some((dist, s))
+            })
+            .min_by(|(da, a), (db, b)| {
+                da.cmp(db)
+                    .then_with(|| a.name.len().cmp(&b.name.len()))
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|(_, s)| s.clone())
     }
 
     fn degree(&self, id: i64) -> usize {
@@ -154,6 +254,7 @@ impl GraphEngine {
             file_path: s.file_path.clone(),
             start_line: s.start_line,
             degree: self.degree(id),
+            confidence: None,
         })
     }
 
@@ -174,10 +275,10 @@ impl GraphEngine {
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         visited.insert(start_id);
-        queue.push_back((start_id, 0usize));
+        queue.push_back((start_id, 0usize, EdgeConfidence::Extracted));
         let mut results = Vec::new();
 
-        while let Some((cur, depth)) = queue.pop_front() {
+        while let Some((cur, depth, path_conf)) = queue.pop_front() {
             if depth >= max_depth {
                 continue;
             }
@@ -190,15 +291,250 @@ impl GraphEngine {
                 for e in edges {
                     let next = if forward { e.dst_id } else { e.src_id };
                     if visited.insert(next) {
-                        if let Some(sum) = self.summarize(next) {
+                        let conf = path_conf.min(self.classify_edge(e));
+                        if let Some(mut sum) = self.summarize(next) {
+                            sum.confidence = Some(conf);
                             results.push(sum);
                         }
-                        queue.push_back((next, depth + 1));
+                        queue.push_back((next, depth + 1, conf));
                     }
                 }
             }
         }
         results
+    }
+
+    /// Grade one edge from its stored confidence and from how many same-named definitions its
+    /// source also points at (several means the resolver could not pick one).
+    fn classify_edge(&self, e: &EdgeRecord) -> EdgeConfidence {
+        let dst_name = self.symbols.get(&e.dst_id).map(|s| s.name.as_str());
+        let rivals = self.outgoing.get(&e.src_id).map_or(0, |edges| {
+            edges
+                .iter()
+                .filter(|o| o.kind == e.kind && o.dst_id != e.dst_id)
+                .filter(|o| self.symbols.get(&o.dst_id).map(|s| s.name.as_str()) == dst_name)
+                .count()
+        });
+        if rivals > 0 {
+            EdgeConfidence::Ambiguous
+        } else if e.provenance == EdgeProvenance::LspResolved || e.confidence >= EXTRACTED_MIN_CONFIDENCE {
+            EdgeConfidence::Extracted
+        } else {
+            EdgeConfidence::Inferred
+        }
+    }
+
+    /// Every node connected to `start_id` within `max_depth` hops over `kinds` (empty = any edge
+    /// kind), walking incoming edges, outgoing edges or both (Auryn graph_queries.py:1050
+    /// `related`). A node reached in both directions is reported once with `Direction::Both`.
+    /// `truncated` is set when more than `limit` nodes qualified.
+    pub fn related(
+        &self,
+        start_id: i64,
+        direction: Direction,
+        kinds: &[EdgeKind],
+        max_depth: usize,
+        limit: usize,
+    ) -> Option<Related> {
+        self.symbols.get(&start_id)?;
+        let depth_cap = max_depth.clamp(1, MAX_RELATED_DEPTH);
+        let mut merged: HashMap<i64, RelatedNode> = HashMap::new();
+        for dir in [Direction::In, Direction::Out] {
+            if direction != Direction::Both && direction != dir {
+                continue;
+            }
+            for node in self.walk(start_id, dir == Direction::Out, kinds, depth_cap) {
+                merged
+                    .entry(node.node.id)
+                    .and_modify(|seen| {
+                        if seen.direction != dir {
+                            seen.direction = Direction::Both;
+                        }
+                    })
+                    .or_insert(RelatedNode { direction: dir, ..node });
+            }
+        }
+        let mut nodes: Vec<RelatedNode> = merged.into_values().collect();
+        nodes.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.node.file_path.cmp(&b.node.file_path))
+                .then_with(|| a.node.start_line.cmp(&b.node.start_line))
+                .then_with(|| a.node.id.cmp(&b.node.id))
+        });
+        let total = nodes.len();
+        nodes.truncate(limit.max(1));
+        Some(Related { total, truncated: total > nodes.len(), nodes })
+    }
+
+    fn walk(&self, start_id: i64, forward: bool, kinds: &[EdgeKind], max_depth: usize) -> Vec<RelatedNode> {
+        let mut visited = HashSet::from([start_id]);
+        let mut queue = VecDeque::from([(start_id, 0usize, EdgeConfidence::Extracted)]);
+        let mut found = Vec::new();
+        while let Some((cur, depth, path_conf)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            let adj = if forward { self.outgoing.get(&cur) } else { self.incoming.get(&cur) };
+            for e in adj.into_iter().flatten().filter(|e| kinds.is_empty() || kinds.contains(&e.kind)) {
+                let next = if forward { e.dst_id } else { e.src_id };
+                if !visited.insert(next) {
+                    continue;
+                }
+                let conf = path_conf.min(self.classify_edge(e));
+                if let Some(mut node) = self.summarize(next) {
+                    node.confidence = Some(conf);
+                    found.push(RelatedNode {
+                        node,
+                        direction: if forward { Direction::Out } else { Direction::In },
+                        kind: e.kind,
+                        depth: depth + 1,
+                    });
+                }
+                queue.push_back((next, depth + 1, conf));
+            }
+        }
+        found
+    }
+
+    /// Shortest chain of edges from `from_id` to `to_id` within `max_depth` hops, each hop
+    /// carrying its edge kind (Auryn graph_queries.py:1846 `shortest_path`, Graphify terse.py:581
+    /// `cmd_chain`). `directed` follows edge direction; otherwise edges may be walked either way.
+    /// `Some(empty)` is never returned: no chain is `None`.
+    pub fn path_between(
+        &self,
+        from_id: i64,
+        to_id: i64,
+        max_depth: usize,
+        directed: bool,
+        kinds: &[EdgeKind],
+    ) -> Option<Vec<Hop>> {
+        if from_id == to_id || !self.symbols.contains_key(&from_id) || !self.symbols.contains_key(&to_id) {
+            return None;
+        }
+        let depth_cap = max_depth.clamp(1, MAX_RELATED_DEPTH);
+        let mut prev: HashMap<i64, (i64, EdgeRecord, bool)> = HashMap::new();
+        let mut visited = HashSet::from([from_id]);
+        let mut queue = VecDeque::from([(from_id, 0usize)]);
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= depth_cap {
+                continue;
+            }
+            let mut steps: Vec<(i64, &EdgeRecord, bool)> = Vec::new();
+            for e in self.outgoing.get(&cur).into_iter().flatten() {
+                steps.push((e.dst_id, e, false));
+            }
+            if !directed {
+                for e in self.incoming.get(&cur).into_iter().flatten() {
+                    steps.push((e.src_id, e, true));
+                }
+            }
+            steps.retain(|(_, e, _)| kinds.is_empty() || kinds.contains(&e.kind));
+            steps.sort_by_key(|(next, e, reversed)| (*next, e.kind.as_str(), *reversed));
+            for (next, e, reversed) in steps {
+                if !visited.insert(next) {
+                    continue;
+                }
+                prev.insert(next, (cur, e.clone(), reversed));
+                if next == to_id {
+                    return Some(self.unwind(&prev, from_id, to_id));
+                }
+                queue.push_back((next, depth + 1));
+            }
+        }
+        None
+    }
+
+    fn unwind(&self, prev: &HashMap<i64, (i64, EdgeRecord, bool)>, from_id: i64, to_id: i64) -> Vec<Hop> {
+        let mut hops = Vec::new();
+        let mut cur = to_id;
+        while cur != from_id {
+            let (parent, edge, reversed) = &prev[&cur];
+            hops.push(Hop {
+                from_id: *parent,
+                to_id: cur,
+                kind: edge.kind,
+                reversed: *reversed,
+                confidence: self.classify_edge(edge),
+            });
+            cur = *parent;
+        }
+        hops.reverse();
+        hops
+    }
+
+    /// Definitions a user-typed reference names, never more than the exact name asks for
+    /// (terse.py:200 `resolve`): `#id`, `name`, `name()`, `Class.method` or `Class::method`,
+    /// `path/file.rs:name` (file basename or stem). Sorted by file, line, name, id so the order is
+    /// byte-stable; several results mean the caller must fail closed and ask for a `#id`.
+    pub fn resolve_ref(&self, reference: &str) -> Vec<SymbolRecord> {
+        let reference = reference.trim();
+        if let Some(id) = reference.strip_prefix('#').and_then(|n| n.parse::<i64>().ok()) {
+            return self.symbols.get(&id).cloned().into_iter().collect();
+        }
+        let (file_filter, rest) = match reference.rsplit_once(':') {
+            Some((file, rest)) if !file.ends_with(':') && !rest.is_empty() && !rest.starts_with(':') => {
+                (Some(file), rest)
+            }
+            _ => (None, reference),
+        };
+        let wanted = rest.trim_end_matches("()").replace("::", ".");
+        let (class_part, method) = match wanted.rsplit_once('.') {
+            Some((class, method)) => (Some(class), method),
+            None => (None, wanted.as_str()),
+        };
+        let file_names: Option<(String, String)> = file_filter.map(|f| {
+            let base = f.rsplit('/').next().unwrap_or(f).to_string();
+            let stem = base.rsplit_once('.').map_or(base.clone(), |(s, _)| s.to_string());
+            (base, stem)
+        });
+        let mut hits: Vec<SymbolRecord> = self
+            .symbols
+            .values()
+            .filter(|s| s.name == method || s.fqname == wanted)
+            .filter(|s| match class_part {
+                None => true,
+                Some(class) => {
+                    s.fqname == wanted
+                        || s.fqname.replace("::", ".").ends_with(&format!("{class}.{method}"))
+                        || s.parent_id
+                            .and_then(|p| self.symbols.get(&p))
+                            .is_some_and(|parent| parent.name == class.rsplit('.').next().unwrap_or(class))
+                }
+            })
+            .filter(|s| match &file_names {
+                None => true,
+                Some((base, stem)) => {
+                    let file = s.file_path.rsplit('/').next().unwrap_or(&s.file_path);
+                    file == base || file == stem || file.rsplit_once('.').is_some_and(|(st, _)| st == stem)
+                }
+            })
+            .cloned()
+            .collect();
+        hits.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits
+    }
+
+    pub fn symbol(&self, id: i64) -> Option<&SymbolRecord> {
+        self.symbols.get(&id)
+    }
+
+    /// Callers within `max_depth` that are tests: living in a test path (terse.py:753 `cmd_tests`
+    /// uses direct callers, depth 1) or flagged `is_test` by the extractor, which also covers
+    /// Rust `#[cfg(test)]` modules that sit inside ordinary source files.
+    pub fn tests_for(&self, target_id: i64, max_depth: usize) -> Vec<GraphNodeSummary> {
+        self.callers(target_id, max_depth)
+            .into_iter()
+            .filter(|n| {
+                is_test_path(&n.file_path) || self.symbols.get(&n.id).is_some_and(|s| s.is_test)
+            })
+            .collect()
     }
 
     pub fn shortest_path(&self, src_id: i64, dst_id: i64) -> PathResult {
@@ -513,6 +849,125 @@ impl GraphEngine {
     }
 }
 
+const MIN_SUGGEST_CHARS: usize = 3;
+const SCORE_EXACT: u32 = 1000;
+const SCORE_NORMALIZED: u32 = 800;
+const SCORE_QUALIFIED: u32 = 500;
+const SCORE_PREFIX: u32 = 100;
+const SCORE_WORDS: u32 = 10;
+const SCORE_NAME_SUBSTRING: u32 = 2;
+const SCORE_OTHER_SUBSTRING: u32 = 1;
+
+/// Lowercase with word separators removed, so `validateArgs` and `validate_args` agree.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Split `snake_case`, `kebab-case` and `camelCase` identifiers into lowercase words.
+fn split_words(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Tiered relevance of `sym` for `query`, or `None` when it does not match at all:
+/// exact name 1000, same name ignoring case and separators 800, qualified (`Type::name`,
+/// `path::name`) 500, name prefix 100, all query words among the name's words 10,
+/// substring of the name 2, substring of the signature or fqname 1.
+fn name_score(query: &str, sym: &SymbolRecord) -> Option<u32> {
+    if sym.name == query {
+        return Some(SCORE_EXACT);
+    }
+    let q = query.to_lowercase();
+    let name = sym.name.to_lowercase();
+    let squashed = squash(query);
+    if !squashed.is_empty() && squashed == squash(&sym.name) {
+        return Some(SCORE_NORMALIZED);
+    }
+    let qualified = q.contains("::") || q.contains('.') || q.contains('/');
+    if qualified {
+        let fq = sym.fqname.to_lowercase();
+        if fq == q || fq.ends_with(&format!("::{q}")) || fq.ends_with(&format!(".{q}")) {
+            return Some(SCORE_QUALIFIED);
+        }
+    }
+    if name.starts_with(&q) {
+        return Some(SCORE_PREFIX);
+    }
+    let q_words = split_words(query);
+    if q_words.len() > 1 || (q_words.len() == 1 && q_words[0] != q) {
+        let name_words = split_words(&sym.name);
+        if !q_words.is_empty() && q_words.iter().all(|w| name_words.contains(w)) {
+            return Some(SCORE_WORDS);
+        }
+    }
+    if name.contains(&q) {
+        return Some(SCORE_NAME_SUBSTRING);
+    }
+    (sym.signature.to_lowercase().contains(&q) || sym.fqname.to_lowercase().contains(&q))
+        .then_some(SCORE_OTHER_SUBSTRING)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Directory names that mark everything below them as tests (paths.py:349 `_TEST_DIR_SEGMENTS`).
+const TEST_DIR_SEGMENTS: [&str; 5] = ["tests", "test", "spec", "specs", "__tests__"];
+
+/// True when `path` is a test file. Segment-aware and conservative like Graphify's
+/// `_is_test_path` (paths.py:375): a whole directory segment named tests/test/spec/specs/__tests__,
+/// or a file name shaped `test_*`, `*_test.*`, `*.test.*`, `*.spec.*`, `*_spec.*`, `*.tests.ps1`,
+/// `*Test.java`, `*Tests.java`, `*Tests.cs`. Never a raw substring, so `latest.rs` and
+/// `src/contest.rs` are not tests.
+pub fn is_test_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let mut segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(file) = segments.pop() else { return false };
+    if segments.iter().any(|seg| TEST_DIR_SEGMENTS.contains(&seg.to_lowercase().as_str())) {
+        return true;
+    }
+    let lower = file.to_lowercase();
+    let dotted_after = |marker: &str| lower.contains(marker) && !lower.ends_with(marker);
+    lower.starts_with("test_")
+        || dotted_after("_test.")
+        || dotted_after(".test.")
+        || dotted_after(".spec.")
+        || dotted_after("_spec.")
+        || lower.ends_with(".tests.ps1")
+        || file.ends_with("Test.java")
+        || file.ends_with("Tests.java")
+        || file.ends_with("Tests.cs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +1098,238 @@ mod tests {
             rep.cycles.is_empty(),
             "unrelated cycle (10<->11) must not pollute root(1) impact report"
         );
+    }
+
+    fn sym(id: i64, path: &str, name: &str, is_test: bool) -> SymbolRecord {
+        SymbolRecord {
+            id,
+            file_id: id,
+            file_path: path.into(),
+            name: name.into(),
+            fqname: format!("{path}::{name}"),
+            kind: "function".into(),
+            signature: format!("fn {name}()"),
+            start_line: 1,
+            end_line: 2,
+            byte_start: 0,
+            byte_end: 10,
+            parent_id: None,
+            is_test,
+            deprioritize_weight: 1.0,
+        }
+    }
+
+    fn call(src_id: i64, dst_id: i64, confidence: f64, provenance: EdgeProvenance) -> EdgeRecord {
+        EdgeRecord { src_id, dst_id, kind: EdgeKind::Calls, provenance, confidence }
+    }
+
+    #[test]
+    fn edge_confidence_is_extracted_inferred_or_ambiguous() {
+        let syms = vec![
+            sym(1, "src/a.rs", "caller", false),
+            sym(2, "src/a.rs", "local", false),
+            sym(3, "src/b.rs", "remote", false),
+            sym(4, "src/c.rs", "dup", false),
+            sym(5, "src/d.rs", "dup", false),
+            sym(6, "src/e.rs", "lsp", false),
+        ];
+        let edges = vec![
+            call(1, 2, 0.98, EdgeProvenance::Extracted),
+            call(1, 3, 0.92, EdgeProvenance::Extracted),
+            call(1, 4, 0.7, EdgeProvenance::Extracted),
+            call(1, 5, 0.7, EdgeProvenance::Extracted),
+            call(1, 6, 0.5, EdgeProvenance::LspResolved),
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let by_name: HashMap<String, Option<EdgeConfidence>> = eng
+            .callees(1, 1)
+            .into_iter()
+            .map(|n| (format!("{}:{}", n.name, n.file_path), n.confidence))
+            .collect();
+        assert_eq!(by_name["local:src/a.rs"], Some(EdgeConfidence::Extracted));
+        assert_eq!(by_name["remote:src/b.rs"], Some(EdgeConfidence::Inferred));
+        assert_eq!(by_name["dup:src/c.rs"], Some(EdgeConfidence::Ambiguous));
+        assert_eq!(by_name["dup:src/d.rs"], Some(EdgeConfidence::Ambiguous));
+        assert_eq!(by_name["lsp:src/e.rs"], Some(EdgeConfidence::Extracted));
+        assert_eq!(EdgeConfidence::Extracted.marker(), "");
+        assert_eq!(EdgeConfidence::Inferred.marker(), "~");
+        assert_eq!(EdgeConfidence::Ambiguous.marker(), "?");
+    }
+
+    #[test]
+    fn transitive_confidence_is_the_weakest_edge_on_the_path() {
+        let syms = vec![
+            sym(1, "src/a.rs", "root", false),
+            sym(2, "src/a.rs", "mid", false),
+            sym(3, "src/b.rs", "top", false),
+        ];
+        let edges = vec![
+            call(2, 1, 0.98, EdgeProvenance::Extracted),
+            call(3, 2, 0.92, EdgeProvenance::Extracted),
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let callers = eng.callers(1, 3);
+        let conf = |name: &str| callers.iter().find(|n| n.name == name).unwrap().confidence;
+        assert_eq!(conf("mid"), Some(EdgeConfidence::Extracted));
+        assert_eq!(conf("top"), Some(EdgeConfidence::Inferred));
+    }
+
+    #[test]
+    fn test_paths_are_segment_aware_and_conservative() {
+        for yes in [
+            "tests/a.rs", "crates/x/tests/it.rs", "src/test/Foo.java", "web/__tests__/a.js",
+            "src/a_test.go", "src/a_spec.rb", "pkg/test_util.py", "web/a.test.ts", "web/a.spec.tsx",
+            "spec/models/user.rb", "docs/Specs/a.md", "src/FooTest.java", "src/FooTests.cs", "t/Run.Tests.ps1", "SRC/TESTS/A.rs",
+        ] {
+            assert!(is_test_path(yes), "{yes} should be a test path");
+        }
+        for no in [
+            "src/latest/a.rs", "src/contest.rs", "src/attestation.rs", "src/protest/a.rs",
+            "src/testing.rs", "src/a.rs", "src/greatest.cs", "src/Latest.java", "src/a_test", "src/spectrum.rs",
+        ] {
+            assert!(!is_test_path(no), "{no} must not be a test path");
+        }
+    }
+
+    #[test]
+    fn tests_for_returns_test_callers_through_the_call_chain() {
+        let syms = vec![
+            sym(1, "src/a.rs", "target", false),
+            sym(2, "src/a.rs", "helper", false),
+            sym(3, "tests/it.rs", "checks_target", false),
+            sym(4, "src/a.rs", "inline_case", true),
+            sym(5, "src/b.rs", "plain_caller", false),
+        ];
+        let edges = vec![
+            call(2, 1, 0.98, EdgeProvenance::Extracted),
+            call(3, 2, 0.92, EdgeProvenance::Extracted),
+            call(4, 1, 0.98, EdgeProvenance::Extracted),
+            call(5, 1, 0.92, EdgeProvenance::Extracted),
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let mut names: Vec<String> = eng.tests_for(1, 1).into_iter().map(|n| n.name).collect();
+        names.sort();
+        assert_eq!(names, ["inline_case"], "direct callers only: checks_target reaches target through helper");
+        let mut deep: Vec<String> = eng.tests_for(1, 3).into_iter().map(|n| n.name).collect();
+        deep.sort();
+        assert_eq!(deep, ["checks_target", "inline_case"]);
+    }
+
+    #[test]
+    fn name_scoring_orders_exact_qualified_prefix_then_substring() {
+        let syms = vec![
+            sym(1, "src/a.rs", "open_store_cache", false),
+            sym(2, "src/b.rs", "reopen", false),
+            sym(3, "src/c.rs", "open", false),
+            sym(4, "src/d.rs", "opener", false),
+        ];
+        let eng = GraphEngine::from_parts(syms, vec![]);
+        let names: Vec<String> = eng
+            .search_symbols_in_snapshot("open", 10)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["open", "open_store_cache", "opener", "reopen"]);
+        let qualified = eng.search_symbols_in_snapshot("src/d.rs::opener", 10);
+        assert_eq!(qualified[0].name, "opener");
+    }
+
+    #[test]
+    fn camel_and_snake_case_names_find_each_other() {
+        let syms = vec![sym(1, "src/a.rs", "validate_args", false), sym(2, "src/b.rs", "unrelated", false)];
+        let eng = GraphEngine::from_parts(syms, vec![]);
+        let hits = eng.search_symbols_in_snapshot("validateArgs", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "validate_args");
+        let words = eng.search_symbols_in_snapshot("args validate", 10);
+        assert_eq!(words[0].name, "validate_args");
+    }
+
+    #[test]
+    fn suggestion_is_the_closest_name_within_a_small_edit_distance() {
+        let syms = vec![sym(1, "src/a.rs", "validate_args", false), sym(2, "src/b.rs", "render", false)];
+        let eng = GraphEngine::from_parts(syms, vec![]);
+        assert_eq!(eng.suggest_symbol("valdiate_args").unwrap().name, "validate_args");
+        assert_eq!(eng.suggest_symbol("validate_arg").unwrap().name, "validate_args");
+        assert!(eng.suggest_symbol("zzzzzzzzz").is_none());
+        assert!(eng.suggest_symbol("ab").is_none());
+    }
+
+    #[test]
+    fn related_walks_in_out_or_both_filtered_by_kind_and_depth() {
+        let syms = vec![
+            sym(1, "src/a.rs", "mid", false),
+            sym(2, "src/b.rs", "caller", false),
+            sym(3, "src/c.rs", "outer_caller", false),
+            sym(4, "src/d.rs", "callee", false),
+            sym(5, "src/e.rs", "importer", false),
+        ];
+        let mut imp = call(5, 1, 0.98, EdgeProvenance::Extracted);
+        imp.kind = EdgeKind::Imports;
+        let edges = vec![
+            call(2, 1, 0.98, EdgeProvenance::Extracted),
+            call(3, 2, 0.98, EdgeProvenance::Extracted),
+            call(1, 4, 0.98, EdgeProvenance::Extracted),
+            imp,
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let names = |r: Related| r.nodes.into_iter().map(|n| n.node.name).collect::<Vec<_>>();
+        assert_eq!(names(eng.related(1, Direction::In, &[EdgeKind::Calls], 1, 50).unwrap()), ["caller"]);
+        assert_eq!(
+            names(eng.related(1, Direction::In, &[EdgeKind::Calls], 2, 50).unwrap()),
+            ["caller", "outer_caller"]
+        );
+        assert_eq!(names(eng.related(1, Direction::Out, &[], 1, 50).unwrap()), ["callee"]);
+        assert_eq!(names(eng.related(1, Direction::In, &[EdgeKind::Imports], 3, 50).unwrap()), ["importer"]);
+        let both = eng.related(1, Direction::Both, &[], 1, 50).unwrap();
+        assert_eq!(both.total, 3);
+        let capped = eng.related(1, Direction::Both, &[], 1, 2).unwrap();
+        assert!(capped.truncated && capped.nodes.len() == 2 && capped.total == 3);
+        assert!(eng.related(99, Direction::In, &[], 1, 5).is_none());
+        assert_eq!(Direction::parse("IN"), Some(Direction::In));
+        assert_eq!(Direction::parse("sideways"), None);
+    }
+
+    #[test]
+    fn path_between_reports_the_edge_kind_of_every_hop_and_honours_direction() {
+        let syms = vec![
+            sym(1, "src/a.rs", "start", false),
+            sym(2, "src/b.rs", "middle", false),
+            sym(3, "src/c.rs", "goal", false),
+        ];
+        let mut imp = call(2, 3, 0.98, EdgeProvenance::Extracted);
+        imp.kind = EdgeKind::Imports;
+        let eng = GraphEngine::from_parts(syms, vec![call(1, 2, 0.98, EdgeProvenance::Extracted), imp]);
+        let hops = eng.path_between(1, 3, 8, true, &[]).unwrap();
+        assert_eq!(hops.len(), 2);
+        assert_eq!((hops[0].kind, hops[1].kind), (EdgeKind::Calls, EdgeKind::Imports));
+        assert!(eng.path_between(1, 3, 8, true, &[EdgeKind::Calls]).is_none());
+        assert!(eng.path_between(1, 3, 1, true, &[]).is_none());
+        assert!(eng.path_between(3, 1, 8, true, &[]).is_none());
+        let back = eng.path_between(3, 1, 8, false, &[]).unwrap();
+        assert!(back.iter().all(|h| h.reversed));
+        assert!(eng.path_between(1, 1, 8, true, &[]).is_none());
+    }
+
+    #[test]
+    fn resolve_ref_accepts_ids_qualified_names_and_file_filters() {
+        let mut m = sym(3, "src/a.rs", "run", false);
+        m.parent_id = Some(1);
+        let syms = vec![
+            sym(1, "src/a.rs", "Engine", false),
+            m,
+            sym(2, "src/b.rs", "run", false),
+        ];
+        let eng = GraphEngine::from_parts(syms, vec![]);
+        let ids = |r: Vec<SymbolRecord>| r.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(eng.resolve_ref("run")), [3, 2]);
+        assert_eq!(ids(eng.resolve_ref("run()")), [3, 2]);
+        assert_eq!(ids(eng.resolve_ref("#2")), [2]);
+        assert!(eng.resolve_ref("#99").is_empty());
+        assert_eq!(ids(eng.resolve_ref("Engine.run")), [3]);
+        assert_eq!(ids(eng.resolve_ref("Engine::run")), [3]);
+        assert_eq!(ids(eng.resolve_ref("b.rs:run")), [2]);
+        assert_eq!(ids(eng.resolve_ref("src/a.rs:run")), [3]);
+        assert!(eng.resolve_ref("runn").is_empty(), "resolve_ref never matches substrings");
     }
 }
