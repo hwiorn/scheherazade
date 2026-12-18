@@ -36,7 +36,11 @@ fn project() -> tempfile::TempDir {
 fn indexed_project() -> tempfile::TempDir {
     let d = project();
     let idx = sch(d.path(), &["index"]);
-    assert!(idx.status.success(), "{}", String::from_utf8_lossy(&idx.stderr));
+    assert!(
+        idx.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
     d
 }
 
@@ -59,16 +63,23 @@ fn mcp_explore_text(root: &Path, arguments: serde_json::Value) -> String {
     writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
     let out = child.wait_with_output().unwrap();
     let resp: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().next().unwrap())
-            .unwrap();
-    resp["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().next().unwrap()).unwrap();
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[test]
 fn prints_exactly_what_the_mcp_explore_tool_returns() {
     let d = indexed_project();
     let o = sch(d.path(), &["explore", "validate_catalog"]);
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     let printed = stdout(&o);
     assert!(printed.contains("validate_catalog"), "{printed}");
     assert_eq!(
@@ -84,7 +95,12 @@ fn budget_chars_is_passed_through_to_the_same_code_path() {
         d.path(),
         &["explore", "validate_catalog", "--budget-chars", "300"],
     );
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert_eq!(
         stdout(&o),
         mcp_explore_text(
@@ -110,7 +126,12 @@ fn no_index_flag_exits_3_without_creating_an_index() {
 fn no_index_flag_still_answers_when_an_index_exists() {
     let d = indexed_project();
     let o = sch(d.path(), &["explore", "validate_catalog", "--no-index"]);
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert!(stdout(&o).contains("validate_catalog"));
 }
 
@@ -125,7 +146,10 @@ fn nothing_matched_exits_4() {
 #[test]
 fn a_budget_below_the_minimum_is_an_error_not_an_empty_success() {
     let d = indexed_project();
-    let o = sch(d.path(), &["explore", "validate_catalog", "--budget-chars", "10"]);
+    let o = sch(
+        d.path(),
+        &["explore", "validate_catalog", "--budget-chars", "10"],
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("budget_chars"));
 }
