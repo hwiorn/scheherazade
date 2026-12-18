@@ -158,3 +158,112 @@ fn dashboard_labels_only_high_degree_nodes_and_sizes_by_degree() {
         .collect();
     assert!(r[0] > r[1] && r[1] > r[2] && r[2] > r[3], "{r:?}");
 }
+
+/// `clusters` clusters of `per` nodes: a chain inside each cluster plus a ring across cluster heads.
+fn clustered_graph(clusters: usize, per: usize) -> (Vec<RenderNode>, Vec<RenderEdge>) {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for c in 0..clusters {
+        for i in 0..per {
+            let id = (c * per + i) as i64;
+            nodes.push(node(id, &format!("sym{c}_{i}"), &format!("crates/c{c}/src/lib.rs"), 0));
+            if i > 0 {
+                edges.push(edge(id - 1, id, "EXTRACTED"));
+            }
+        }
+        if clusters > 1 {
+            edges.push(edge((c * per) as i64, (((c + 1) % clusters) * per) as i64, "EXTRACTED"));
+        }
+    }
+    sch_render::assign_degrees(&mut nodes, &edges);
+    (nodes, edges)
+}
+
+fn texts(v: &Value) -> Vec<String> {
+    v["texts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn is_cluster_name(t: &str) -> bool {
+    t.starts_with("crates/")
+}
+
+fn segments(v: &Value) -> u64 {
+    v["solidSegments"].as_u64().unwrap() + v["dashedSegments"].as_u64().unwrap()
+}
+
+#[test]
+fn large_graph_overview_shows_cluster_labels_and_cross_cluster_edges_only() {
+    let (nodes, edges) = clustered_graph(3, 20);
+    let cross = 3u64;
+    let all = edges.len() as u64;
+    let Some(out) = run_scenarios(
+        "zoom-gate",
+        &nodes,
+        &edges,
+        json!([
+            { "name": "overview", "setup": "CFG.largeGraphNodes = 10; scale = 0.4; ox = 0; oy = 0;" },
+            { "name": "zoomed", "setup": "scale = 1.0;" },
+            { "name": "small-graph", "setup": "CFG.largeGraphNodes = 5000; scale = 0.4;" }
+        ]),
+    ) else {
+        return;
+    };
+    let overview = texts(&out[0]);
+    assert!(overview.iter().all(|t| is_cluster_name(t)), "{overview:?}");
+    assert_eq!(overview.len(), 3);
+    assert_eq!(segments(&out[0]), cross, "only cross-cluster edges at low zoom");
+
+    let zoomed = texts(&out[1]);
+    assert!(zoomed.iter().any(|t| !is_cluster_name(t)), "node labels appear: {zoomed:?}");
+    assert_eq!(segments(&out[1]), all, "every edge once zoomed in");
+
+    let small = texts(&out[2]);
+    assert!(small.iter().any(|t| !is_cluster_name(t)), "small graphs are never gated: {small:?}");
+    assert_eq!(segments(&out[2]), all);
+}
+
+#[test]
+fn large_graph_caps_cluster_labels_by_zoom() {
+    let (nodes, edges) = clustered_graph(40, 3);
+    let Some(out) = run_scenarios(
+        "cluster-cap",
+        &nodes,
+        &edges,
+        json!([
+            { "name": "overview", "setup": "CFG.largeGraphNodes = 10; scale = 0.4; ox = 0; oy = 0;" },
+            { "name": "mid", "setup": "scale = 1.0;" },
+            { "name": "close", "setup": "scale = 2.0;" }
+        ]),
+    ) else {
+        return;
+    };
+    let names = |i: usize| texts(&out[i]).iter().filter(|t| is_cluster_name(t)).count();
+    assert_eq!((names(0), names(1), names(2)), (10, 30, 40));
+}
+
+#[test]
+fn edge_labels_appear_only_for_the_focused_node_and_only_when_zoomed_in() {
+    let (nodes, edges) = clustered_graph(3, 20);
+    let Some(out) = run_scenarios(
+        "edge-labels",
+        &nodes,
+        &edges,
+        json!([
+            { "name": "none-focused", "setup": "scale = 1.2; ox = 0; oy = 0; selectedId = null;" },
+            { "name": "focused", "setup": "selectedId = 0;" },
+            { "name": "focused-low-zoom", "setup": "scale = 0.8;" }
+        ]),
+    ) else {
+        return;
+    };
+    let kinds = |i: usize| texts(&out[i]).iter().filter(|t| *t == "calls").count();
+    assert_eq!(kinds(0), 0);
+    // node 0 has three incident edges (chain, ring out, ring in)
+    assert!((1..=3).contains(&kinds(1)), "{}", kinds(1));
+    assert_eq!(kinds(2), 0);
+}

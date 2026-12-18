@@ -9,6 +9,28 @@ const DASHBOARD_RADIUS_SCALE: f64 = 0.4;
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const DASHBOARD_JS: &str = include_str!("dashboard.js");
 
+/// Graphs with more nodes than this use the zoom-gated overview (Graphify keeps its large renderer
+/// for big graphs only).
+pub const LARGE_GRAPH_NODES: usize = 2_000;
+
+/// Below this zoom only cluster labels are drawn (`html_large.py:706`, 0.55).
+const OVERVIEW_SCALE: f64 = 0.55;
+/// Below this zoom only a sample of cross-cluster edges is drawn (`html_large.py:612`, 0.75).
+const CROSS_EDGE_SCALE: f64 = 0.75;
+/// Zoom that separates the low and high label caps (`html_large.py:707,731`, 1.2).
+const LABEL_CAP_SCALE: f64 = 1.2;
+/// Cluster labels at zoom below 0.55, below 1.2, and beyond (`html_large.py:731`).
+const CLUSTER_LABEL_CAPS: [usize; 3] = [10, 30, 80];
+/// Node labels below 1.2 zoom and beyond (`html_large.py:707`).
+const NODE_LABEL_CAPS: [usize; 2] = [180, 500];
+/// Cross-cluster edges sampled down to about this many per frame (`html_large.py:616`).
+const CROSS_EDGE_BUDGET: usize = 12_000;
+/// Edge labels of the focused node need this zoom (`html_large.py:882`), at most this many,
+/// and only for edges at least this long on screen (`html_large.py:898`).
+const EDGE_LABEL_SCALE: f64 = 0.9;
+const EDGE_LABEL_CAP: usize = 40;
+const EDGE_LABEL_MIN_PX: f64 = 34.0;
+
 /// Tunables shared with the page script, injected as `CFG` so Rust owns every threshold.
 fn script_config() -> serde_json::Value {
     serde_json::json!({
@@ -19,6 +41,16 @@ fn script_config() -> serde_json::Value {
         "nodeSizeSpan": NODE_SIZE_SPAN,
         "nodeRadiusScale": DASHBOARD_RADIUS_SCALE,
         "labelDegreeFraction": LABEL_DEGREE_FRACTION,
+        "largeGraphNodes": LARGE_GRAPH_NODES,
+        "overviewScale": OVERVIEW_SCALE,
+        "crossEdgeScale": CROSS_EDGE_SCALE,
+        "labelCapScale": LABEL_CAP_SCALE,
+        "clusterLabelCaps": CLUSTER_LABEL_CAPS,
+        "nodeLabelCaps": NODE_LABEL_CAPS,
+        "crossEdgeBudget": CROSS_EDGE_BUDGET,
+        "edgeLabelScale": EDGE_LABEL_SCALE,
+        "edgeLabelCap": EDGE_LABEL_CAP,
+        "edgeLabelMinPx": EDGE_LABEL_MIN_PX,
     })
 }
 

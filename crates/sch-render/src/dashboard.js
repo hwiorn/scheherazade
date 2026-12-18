@@ -227,6 +227,14 @@ function draw() {
   const q = document.getElementById('filter').value.trim().toLowerCase();
   const focus = focusSet();
   const activeId = hoveredId ?? selectedId;
+  // Zoom gating mirrors Graphify's large renderer (html_large.py:606,706): below these zoom levels the
+  // overview keeps only cluster labels and a sample of cross-cluster edges.
+  const large = nodes.length > CFG.largeGraphNodes;
+  const overview = large && scale < CFG.overviewScale;
+  const crossOnly = large && scale < CFG.crossEdgeScale && clusters.size > 2;
+  const clusterLabelCap = !large ? Infinity
+    : scale < CFG.overviewScale ? CFG.clusterLabelCaps[0]
+    : scale < CFG.labelCapScale ? CFG.clusterLabelCaps[1] : CFG.clusterLabelCaps[2];
 
   // 1. Subtle cluster halos
   const cBounds = new Map();
@@ -237,6 +245,9 @@ function draw() {
     b.sx += n.x; b.sy += n.y; b.cnt++; b.list.push(n);
     cBounds.set(n.cluster, b);
   }
+  const labelledClusters = new Set(
+    [...cBounds.entries()].sort((x, y) => y[1].cnt - x[1].cnt).slice(0, clusterLabelCap).map(([name]) => name)
+  );
   for (const [cname, b] of cBounds.entries()) {
     if (b.cnt < 2) continue;
     const cx = b.sx / b.cnt, cy = b.sy / b.cnt;
@@ -248,6 +259,7 @@ function draw() {
     ctx.strokeStyle = col + '2e';
     ctx.lineWidth = 1 / scale;
     ctx.fill(); ctx.stroke();
+    if (!labelledClusters.has(cname)) continue;
     ctx.fillStyle = col + 'bb';
     ctx.font = `600 ${Math.max(10, 11 / Math.sqrt(scale))}px monospace`;
     ctx.textAlign = 'center';
@@ -258,12 +270,15 @@ function draw() {
   //    dashed and fainter; ordinary edges are batched into one path per style.
   const batches = { lsp: new Path2D(), solid: new Path2D(), dashed: new Path2D() };
   const dashPattern = [CFG.dashOn / scale, CFG.dashOff / scale];
-  for (const e of edges) {
+  const edgeSample = crossOnly ? Math.max(1, Math.round(edges.length / CFG.crossEdgeBudget)) : 1;
+  for (let ei = 0; ei < edges.length; ei++) {
+    const e = edges[ei];
     const a = byId.get(e.src), b = byId.get(e.dst);
     if (!a || !b) continue;
     if (clusterFilter && a.cluster !== clusterFilter && b.cluster !== clusterFilter) continue;
     const isDirect = activeId != null && (e.src === activeId || e.dst === activeId);
     if (egoOnly && focus && !isDirect) continue;
+    if (crossOnly && !isDirect && (a.cluster === b.cluster || ei % edgeSample !== 0)) continue;
     const dashed = isDashed(e);
     if (isDirect) {
       const col = e.dst === activeId ? '#f0b429' : '#38bdf8';
@@ -312,7 +327,9 @@ function draw() {
   // 4. Collision-free labels (LOD by zoom + AABB overlap check)
   visible.sort((a, b) => b.prio - a.prio);
   const placed = [];
-  const maxLabels = Math.min(visible.length, Math.floor(14 + scale * 22));
+  const maxLabels = Math.min(visible.length, large
+    ? (scale < CFG.labelCapScale ? CFG.nodeLabelCaps[0] : CFG.nodeLabelCaps[1])
+    : Math.floor(14 + scale * 22));
   const fontPx = Math.max(9.5, Math.min(12, 11 / Math.sqrt(scale)));
   ctx.font = `${fontPx}px monospace`;
   ctx.textAlign = 'center';
@@ -321,6 +338,7 @@ function draw() {
   for (const item of visible) {
     const n = item.n;
     const mustShow = n.id === selectedId || n.id === hoveredId || (focus && focus.has(n.id));
+    if (overview && !mustShow) continue;
     if (!mustShow && drawn >= maxLabels) break;
     const label = n.label.length > 26 ? n.label.slice(0, 25) + '…' : n.label;
     const tw = ctx.measureText(label).width + 8;
@@ -339,6 +357,36 @@ function draw() {
   }
 
   ctx.restore();
+  drawFocusedEdgeLabels(activeId);
+}
+
+// Graphify html_large.py:880 names an edge's relation only for the focused node, once zoomed in.
+function drawFocusedEdgeLabels(activeId) {
+  if (activeId == null || scale < CFG.edgeLabelScale) return;
+  const a = byId.get(activeId);
+  if (!a) return;
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'center';
+  const placed = [];
+  const ax = a.x * scale + ox, ay = a.y * scale + oy;
+  for (const e of edges) {
+    if (placed.length >= CFG.edgeLabelCap) break;
+    if (e.src !== activeId && e.dst !== activeId) continue;
+    const other = byId.get(e.src === activeId ? e.dst : e.src);
+    if (!other || !e.kind) continue;
+    if (clusterFilter && a.cluster !== clusterFilter && other.cluster !== clusterFilter) continue;
+    const bx = other.x * scale + ox, by = other.y * scale + oy;
+    if (Math.hypot(bx - ax, by - ay) < CFG.edgeLabelMinPx) continue;
+    const mx = (ax + bx) / 2, my = (ay + by) / 2;
+    const tw = ctx.measureText(e.kind).width + 6;
+    const box = [mx - tw / 2, my - 7, mx + tw / 2, my + 7];
+    if (placed.some(p => !(box[2] < p[0] || box[0] > p[2] || box[3] < p[1] || box[1] > p[3]))) continue;
+    placed.push(box);
+    ctx.fillStyle = 'rgba(11,16,32,0.8)';
+    ctx.fillRect(box[0], box[1], tw, 14);
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillText(e.kind, mx, my + 3);
+  }
 }
 
 function screenToWorld(e) {
