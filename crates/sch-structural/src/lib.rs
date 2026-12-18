@@ -8,6 +8,25 @@
 //!   indexer's ignore and size rules, a bounded thread pool, a result cap and
 //!   a hard character budget.
 //! * [`dump_syntax_tree`] and [`test_rule`] - rule-authoring helpers.
+//!
+//! # Deviations from ast-grep / ast-grep-mcp
+//!
+//! * Matching runs in-process on `ast-grep-config` 0.36.3, not the CLI, so
+//!   rule semantics are ast-grep's; newer rule features (after 0.36.3) are
+//!   unavailable until `sch-ast` moves to a newer tree-sitter.
+//! * Text output has no `Found N matches:` header (token budget); the count
+//!   shows only as `truncated: N more`. Metavariable captures are appended as
+//!   `$NAME = text` lines, which the reference text mode omits.
+//! * Captures are whitespace-collapsed spans (`$$$ARGS` is one span, not a
+//!   node list) and `transform` captures are not reported.
+//! * `test_rule` returns the reference's "No matches found" hint as text
+//!   instead of raising.
+//! * Dump output has no `Debug CST:` style header line.
+//! * Search is limited to rust, python, typescript, tsx, javascript, go, ruby;
+//!   `--selector`, `--strictness` and `sgconfig.yml` custom languages are not
+//!   exposed (use `pattern: {context, selector, strictness}` inside a rule).
+//! * Ignore rules follow the indexer (`.gitignore`, `.scheherazadeignore`,
+//!   skip lists), not ast-grep's CLI defaults.
 
 mod author;
 mod error;
