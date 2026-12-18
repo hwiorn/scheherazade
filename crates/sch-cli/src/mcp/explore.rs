@@ -13,7 +13,7 @@ use super::answers::{
 };
 use super::callsites;
 use super::routes::{handler_ids, handler_routes, route_lines, routes_for_query};
-use super::{McpServer, note_snapshot_stale};
+use super::{McpServer, NO_MATCH_PREFIX, note_snapshot_stale};
 use crate::indexer::sync_index;
 use crate::text::{self, ExploreSymbol};
 use anyhow::{Result, bail};
@@ -277,7 +277,7 @@ impl McpServer {
         if matches.is_empty() {
             let mut out = if missing.is_empty() {
                 format!(
-                    "no symbols match {query:?}; try a shorter name, a file path, or search_documents\n"
+                    "{NO_MATCH_PREFIX}{query:?}; try a shorter name, a file path, or search_documents\n"
                 )
             } else {
                 missing_line(&missing)
