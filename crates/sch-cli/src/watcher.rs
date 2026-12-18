@@ -387,6 +387,8 @@ fn active_for(root: &Path) -> Option<Arc<Shared>> {
 }
 
 /// Pending edits right now as `(path, age_ms)`, oldest first. Empty without a watcher.
+/// Public API for freshness consumers; the envelope itself is filled by `pending_edits`.
+#[allow(dead_code)]
 pub fn pending_files() -> Vec<(String, u64)> {
     let Some(shared) = lock(&ACTIVE).clone() else {
         return Vec::new();
@@ -627,11 +629,16 @@ fn run_worker(
     // Installing the watches walks the tree: done here so the MCP handshake never waits on it
     // (codegraph issue #199, `src/sync/watch-policy.ts:1-15`).
     let mut dir_watches = 0usize;
+    let watch_started = Instant::now();
     if let Err(e) = watch_tree(&mut watcher, &config.project_root, &config.project_root, &mut dir_watches) {
         tracing::warn!("file watcher cannot watch the project ({e:#}); syncing per request instead");
         lock(&shared.state).degraded = Some(format!("cannot watch the project: {e:#}"));
         return;
     }
+    tracing::info!(
+        "watching {dir_watches} director(ies), installed in {} ms",
+        watch_started.elapsed().as_millis()
+    );
 
     let mut store = match Store::open(&config.db_path) {
         Ok(s) => s,
@@ -653,6 +660,7 @@ fn run_worker(
         Err(e) => tracing::warn!("catch-up failed: {e:#}"),
     }
     settle_catch_up(shared, outcome_of(&caught_up) == Outcome::Done);
+    refresh_communities_when_idle(config, shared, &mut store);
 
     loop {
         let now = Instant::now();
@@ -693,11 +701,25 @@ fn run_worker(
             Ok(_) => tracing::debug!("watch sync deferred: index lock held elsewhere"),
             Err(e) => tracing::warn!("watch sync failed: {e:#}"),
         }
-        if let Some(reason) = lock(&shared.state).finish(&plan, outcome, Instant::now(), shared.debounce) {
+        let finished = lock(&shared.state).finish(&plan, outcome, Instant::now(), shared.debounce);
+        if let Some(reason) = finished {
             tracing::warn!("{reason}; run `scheherazade index` to refresh");
             lock(&shared.catch_up).trusted = false;
             return;
         }
+        refresh_communities_when_idle(config, shared, &mut store);
+    }
+}
+
+/// Scoped syncs leave the communities behind; recompute them once the edits stop.
+fn refresh_communities_when_idle(config: &Config, shared: &Shared, store: &mut Store) {
+    if lock(&shared.state).has_work() {
+        return;
+    }
+    match crate::indexer::refresh_communities(config, store) {
+        Ok(true) => tracing::info!("communities recomputed"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("communities refresh failed: {e:#}"),
     }
 }
 

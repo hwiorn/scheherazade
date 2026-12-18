@@ -2,11 +2,12 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 use sch_core::{
     Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileRecord, FileStat, FreshnessEnvelope,
+    SymbolRecord,
     compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
     try_acquire_named_lock,
 };
 use sch_graph::GraphEngine;
-use sch_store::{CodeFileBatchItem, DocFileBatchItem, Store};
+use sch_store::{CodeFileBatchItem, DocFileBatchItem, Store, StoredEdgeHint};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -164,6 +165,236 @@ fn index_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Name-based edge resolution over a set of symbols. The full rebuild and the scoped
+/// re-resolution share it, so both produce the same edges for the same hints.
+struct ResolutionIndex {
+    by_name: HashMap<String, Vec<i64>>,
+    by_file_and_name: HashMap<(String, String), i64>,
+    by_module_and_name: HashMap<(String, String), Vec<i64>>,
+    id_to_file: HashMap<i64, String>,
+}
+
+impl ResolutionIndex {
+    fn build(symbols: &[SymbolRecord]) -> Self {
+        // Ids make duplicate names resolve the same way whichever query fetched them.
+        let mut ordered: Vec<&SymbolRecord> = symbols.iter().collect();
+        ordered.sort_by_key(|s| s.id);
+        ordered.dedup_by_key(|s| s.id);
+        let mut index = Self {
+            by_name: HashMap::new(),
+            by_file_and_name: HashMap::new(),
+            by_module_and_name: HashMap::new(),
+            id_to_file: HashMap::with_capacity(ordered.len()),
+        };
+        for s in ordered {
+            index.by_name.entry(s.name.clone()).or_default().push(s.id);
+            index
+                .by_file_and_name
+                .insert((s.file_path.clone(), s.name.clone()), s.id);
+            index.id_to_file.insert(s.id, s.file_path.clone());
+            if let Some(mod_name) = module_name_for_path(&s.file_path) {
+                index
+                    .by_module_and_name
+                    .entry((mod_name, s.name.clone()))
+                    .or_default()
+                    .push(s.id);
+            }
+        }
+        index
+    }
+
+    fn src_id(&self, file_path: &str, src_name: &str) -> Option<i64> {
+        self.by_file_and_name
+            .get(&(file_path.to_string(), src_name.to_string()))
+            .copied()
+    }
+
+    fn resolve(&self, h: &StoredEdgeHint, resolved: &mut Vec<EdgeRecord>) {
+        let Some(src_id) = self.src_id(&h.file_path, &h.src_name) else {
+            return;
+        };
+        let edge = |dst_id: i64, confidence: f64| EdgeRecord {
+            src_id,
+            dst_id,
+            kind: h.kind,
+            provenance: EdgeProvenance::Extracted,
+            confidence,
+        };
+        // 0. Explicitly module-qualified call (`other::format`) resolves to the target module first
+        if let Some((qual, sym_name)) = h.dst_name.rsplit_once("::") {
+            if let Some(mod_targets) = self
+                .by_module_and_name
+                .get(&(qual.to_string(), sym_name.to_string()))
+            {
+                let conf = if mod_targets.len() == 1 { 0.96 } else { 0.85 };
+                resolved.extend(
+                    mod_targets
+                        .iter()
+                        .take(4)
+                        .filter(|&&dst_id| dst_id != src_id)
+                        .map(|&dst_id| edge(dst_id, conf)),
+                );
+                return;
+            }
+            if let Some(targets) = self.by_name.get(sym_name)
+                && targets.len() <= 6
+            {
+                let conf = if targets.len() == 1 { 0.88 } else { 0.65 };
+                resolved.extend(
+                    targets
+                        .iter()
+                        .filter(|&&dst_id| {
+                            dst_id != src_id
+                                && self.id_to_file.get(&dst_id).map(String::as_str)
+                                    != Some(h.file_path.as_str())
+                        })
+                        .take(4)
+                        .map(|&dst_id| edge(dst_id, conf)),
+                );
+            }
+            return;
+        }
+        // 1. Prefer same-file target first for unqualified calls (highest precision)
+        if let Some(&local_dst) = self
+            .by_file_and_name
+            .get(&(h.file_path.clone(), h.dst_name.clone()))
+        {
+            if local_dst != src_id {
+                resolved.push(edge(local_dst, 0.98));
+            }
+            return;
+        }
+        // 2. Cross-file fallback only for low-ambiguity symbol names (<= 6 definitions)
+        if let Some(targets) = self.by_name.get(&h.dst_name)
+            && targets.len() <= 6
+        {
+            let conf = if targets.len() == 1 { 0.92 } else { 0.7 };
+            resolved.extend(
+                targets
+                    .iter()
+                    .take(4)
+                    .filter(|&&dst_id| dst_id != src_id)
+                    .map(|&dst_id| edge(dst_id, conf)),
+            );
+        }
+    }
+}
+
+fn count_names(counts: &mut HashMap<String, usize>, names: impl IntoIterator<Item = String>) {
+    for name in names {
+        *counts.entry(name).or_default() += 1;
+    }
+}
+
+/// Re-resolve every edge from scratch and recompute the communities.
+fn rebuild_graph(store: &mut Store) -> Result<()> {
+    let t_start = std::time::Instant::now();
+    let syms = store.all_symbols()?;
+    let index = ResolutionIndex::build(&syms);
+    let mut resolved = Vec::new();
+    for h in store.all_edge_hints()? {
+        index.resolve(&h, &mut resolved);
+    }
+    let t_resolved = std::time::Instant::now();
+    let eng = GraphEngine::from_parts(syms, resolved.clone());
+    let comms = eng.detect_communities();
+    let t_communities = std::time::Instant::now();
+    store.commit_graph_rebuild(&resolved, &comms)?;
+    tracing::info!(
+        resolve_ms = (t_resolved - t_start).as_millis() as u64,
+        communities_ms = (t_communities - t_resolved).as_millis() as u64,
+        commit_ms = t_communities.elapsed().as_millis() as u64,
+        "graph rebuilt"
+    );
+    Ok(())
+}
+
+/// Above this many source files the closure is no cheaper than a rebuild.
+const SCOPED_RESOLUTION_MAX_FILES: usize = 400;
+
+/// Incremental re-resolution of the edges a change can affect, as Auryn's delta sync does
+/// (docs/adr/0002-incremental-resync.md, "Algorithm" steps 3-6): resolution is name-based, so a
+/// hint resolves differently only when it starts in a changed file, targets a name whose
+/// definitions in the changed files differ before and after, or belonged to a caller that
+/// lost an edge when the changed files' symbols were replaced (ADR step 4: reverse
+/// dependencies plus newly satisfiable references). Those sources are re-resolved against
+/// the symbols they can reach; every other edge is untouched. Returns `false` when the
+/// closure is too large, and the caller rebuilds everything.
+fn resolve_scoped(
+    store: &mut Store,
+    changed_code_files: &[String],
+    changed_names: &HashSet<String>,
+    callers_before: Vec<(String, String)>,
+) -> Result<bool> {
+    if changed_code_files.len() > SCOPED_RESOLUTION_MAX_FILES {
+        return Ok(false);
+    }
+    let name_list: Vec<String> = changed_names.iter().cloned().collect();
+    let mut seeds = store.edge_hints_for_files(changed_code_files)?;
+    seeds.extend(store.edge_hints_for_dst_names(&name_list)?);
+    let mut sources: HashSet<(String, String)> = seeds
+        .into_iter()
+        .map(|h| (h.file_path, h.src_name))
+        .collect();
+    sources.extend(callers_before);
+    let mut files: Vec<String> = sources.iter().map(|(f, _)| f.clone()).collect();
+    files.sort();
+    files.dedup();
+    if files.len() > SCOPED_RESOLUTION_MAX_FILES {
+        return Ok(false);
+    }
+    // A source's edges are replaced as a whole, so all of its hints are needed.
+    let hints: Vec<StoredEdgeHint> = store
+        .edge_hints_for_files(&files)?
+        .into_iter()
+        .filter(|h| sources.contains(&(h.file_path.clone(), h.src_name.clone())))
+        .collect();
+    let mut targets: HashSet<String> = HashSet::new();
+    for h in &hints {
+        targets.insert(h.dst_name.clone());
+        if let Some((_, last)) = h.dst_name.rsplit_once("::") {
+            targets.insert(last.to_string());
+        }
+    }
+    let targets: Vec<String> = targets.into_iter().collect();
+    let mut syms = store.symbols_for_files(&files)?;
+    syms.extend(store.symbols_by_names(&targets)?);
+    let index = ResolutionIndex::build(&syms);
+    let src_ids: Vec<i64> = sources
+        .iter()
+        .filter_map(|(file, name)| index.src_id(file, name))
+        .collect();
+    let mut resolved = Vec::new();
+    for h in &hints {
+        index.resolve(h, &mut resolved);
+    }
+    store.replace_extracted_edges_from(&src_ids, &resolved)?;
+    tracing::info!(
+        files = files.len(),
+        sources = src_ids.len(),
+        edges = resolved.len(),
+        "edges re-resolved for the affected sources"
+    );
+    Ok(true)
+}
+
+/// Recompute the communities after scoped syncs left them behind. Returns whether it ran.
+pub fn refresh_communities(config: &Config, store: &mut Store) -> Result<bool> {
+    if store.get_meta("communities_stale")?.as_deref() != Some("1") {
+        return Ok(false);
+    }
+    let Some(_sync_lock) = try_acquire_named_lock("sync", &config.db_path)? else {
+        return Ok(false);
+    };
+    if store.get_meta("graph_dirty")?.as_deref() == Some("1") {
+        return Ok(false);
+    }
+    let eng = GraphEngine::from_parts(store.all_symbols()?, store.all_edges()?);
+    store.replace_communities(&eng.detect_communities())?;
+    store.set_meta("communities_stale", "0")?;
+    Ok(true)
+}
+
 struct DirtyCandidate {
     rel_str: String,
     abs_path: PathBuf,
@@ -233,6 +464,9 @@ struct SyncOptions {
     bypass_ttl: bool,
     /// Apply deletions even when the shrink guard would refuse them.
     allow_mass_delete: bool,
+    /// Re-resolve only the affected edges and leave the communities for
+    /// `refresh_communities`, even on a whole-tree walk.
+    defer_communities: bool,
 }
 
 /// Incrementally synchronize the SQLite index with the working tree.
@@ -256,7 +490,12 @@ pub fn sync_index_force(config: &Config, store: &mut Store) -> Result<FreshnessE
 /// Connect-time catch-up: reconcile the whole tree against the index now, whatever the TTL
 /// says, so edits made while no server ran are absorbed before the first query.
 pub fn catch_up(config: &Config, store: &mut Store) -> Result<FreshnessEnvelope> {
-    sync_index_force(config, store)
+    run_sync(
+        config,
+        store,
+        SyncOptions { bypass_ttl: true, defer_communities: true, ..SyncOptions::default() },
+        None,
+    )
 }
 
 /// Full sync that applies deletions even when they exceed the shrink guard.
@@ -267,7 +506,7 @@ pub fn sync_index_allow_mass_delete(
     run_sync(
         config,
         store,
-        SyncOptions { bypass_ttl: true, allow_mass_delete: true },
+        SyncOptions { bypass_ttl: true, allow_mass_delete: true, ..SyncOptions::default() },
         None,
     )
 }
@@ -348,7 +587,15 @@ fn run_sync(
     let force_backfill = store.needs_edge_hints_backfill()? || policy_mismatch;
     // A backfill rewrites every file, so a scoped request widens to the whole tree.
     let scope = if force_backfill { None } else { scope };
-    let mut code_changed = force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
+    let graph_inconsistent =
+        force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
+    let mut code_changed = graph_inconsistent;
+    // What the changed files defined before and define now, per name (a name defined twice
+    // resolves differently from one defined once), and the callers that lose an edge into them.
+    let mut names_before: HashMap<String, usize> = HashMap::new();
+    let mut names_after: HashMap<String, usize> = HashMap::new();
+    let mut callers_before: Vec<(String, String)> = Vec::new();
+    let mut changed_code_files: Vec<String> = Vec::new();
     let mut dirty = Vec::new();
     let (mut unchanged, mut reconciled) = (0usize, 0usize);
 
@@ -448,6 +695,15 @@ fn run_sync(
         store.set_meta_batch(&start_meta)?;
     }
 
+    let scoped_graph = (scope.is_some() || opts.defer_communities) && !graph_inconsistent;
+    if scoped_graph {
+        // What the changed files define now is known only after parsing; what they defined
+        // before is gone once their rows are replaced, so read it first.
+        let before: Vec<String> = dirty.iter().map(|c| c.rel_str.clone()).collect();
+        count_names(&mut names_before, store.symbol_names_for_files(&before)?);
+        callers_before.extend(store.edge_sources_into_files(&before)?);
+    }
+
     // Bounded-memory chunked parallel extraction: at most BATCH_COMMIT_SIZE files in RAM at once
     let mut dirty_iter = dirty.into_iter();
     loop {
@@ -536,6 +792,8 @@ fn run_sync(
             match item {
                 ExtractedItem::Code(c) => {
                     parsed += 1;
+                    count_names(&mut names_after, c.symbols.iter().map(|s| s.name.clone()));
+                    changed_code_files.push(c.rel_path.clone());
                     code_batch.push(c);
                     code_changed = true;
                 }
@@ -575,6 +833,11 @@ fn run_sync(
         let allow = opts.allow_mass_delete || mass_delete_allowed_by_env();
         deletions_refused = shrink_guard_reason(existing.len(), to_remove.len(), declared, allow);
         if deletions_refused.is_none() && !to_remove.is_empty() {
+            if scoped_graph {
+                let gone: Vec<String> = to_remove.iter().map(|p| (*p).clone()).collect();
+                count_names(&mut names_before, store.symbol_names_for_files(&gone)?);
+                callers_before.extend(store.edge_sources_into_files(&gone)?);
+            }
             let keep: HashSet<String> = existing
                 .keys()
                 .filter(|p| !to_remove.contains(p))
@@ -587,106 +850,23 @@ fn run_sync(
     }
 
     if code_changed {
-        let syms = store.all_symbols()?;
-        let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
-        let mut by_file_and_name: HashMap<(String, String), i64> = HashMap::new();
-        let mut by_module_and_name: HashMap<(String, String), Vec<i64>> = HashMap::new();
-        let mut id_to_file: HashMap<i64, String> = HashMap::with_capacity(syms.len());
-        for s in &syms {
-            by_name.entry(s.name.clone()).or_default().push(s.id);
-            by_file_and_name.insert((s.file_path.clone(), s.name.clone()), s.id);
-            id_to_file.insert(s.id, s.file_path.clone());
-            if let Some(mod_name) = module_name_for_path(&s.file_path) {
-                by_module_and_name
-                    .entry((mod_name, s.name.clone()))
-                    .or_default()
-                    .push(s.id);
-            }
+        let scoped_done = if scoped_graph {
+            let changed_names: HashSet<String> = names_before
+                .keys()
+                .chain(names_after.keys())
+                .filter(|n| names_before.get(*n) != names_after.get(*n))
+                .cloned()
+                .collect();
+            resolve_scoped(store, &changed_code_files, &changed_names, callers_before)?
+        } else {
+            false
+        };
+        if scoped_done {
+            store.set_meta("communities_stale", "1")?;
+        } else {
+            rebuild_graph(store)?;
+            store.set_meta("communities_stale", "0")?;
         }
-
-        let hints = store.all_edge_hints()?;
-        let mut resolved = Vec::new();
-        for h in hints {
-            let Some(&src_id) = by_file_and_name.get(&(h.file_path.clone(), h.src_name)) else {
-                continue;
-            };
-            // 0. Explicitly module-qualified call (`other::format`) resolves to the target module first
-            if let Some((qual, sym_name)) = h.dst_name.rsplit_once("::") {
-                if let Some(mod_targets) =
-                    by_module_and_name.get(&(qual.to_string(), sym_name.to_string()))
-                {
-                    let conf = if mod_targets.len() == 1 { 0.96 } else { 0.85 };
-                    for &dst_id in mod_targets.iter().take(4) {
-                        if dst_id != src_id {
-                            resolved.push(EdgeRecord {
-                                src_id,
-                                dst_id,
-                                kind: h.kind,
-                                provenance: EdgeProvenance::Extracted,
-                                confidence: conf,
-                            });
-                        }
-                    }
-                    continue;
-                }
-                if let Some(targets) = by_name.get(sym_name)
-                    && targets.len() <= 6
-                {
-                    let conf = if targets.len() == 1 { 0.88 } else { 0.65 };
-                    for &dst_id in targets
-                        .iter()
-                        .filter(|&&dst_id| {
-                            dst_id != src_id
-                                && id_to_file.get(&dst_id).map(String::as_str)
-                                    != Some(h.file_path.as_str())
-                        })
-                        .take(4)
-                    {
-                        resolved.push(EdgeRecord {
-                            src_id,
-                            dst_id,
-                            kind: h.kind,
-                            provenance: EdgeProvenance::Extracted,
-                            confidence: conf,
-                        });
-                    }
-                }
-                continue;
-            }
-            // 1. Prefer same-file target first for unqualified calls (highest precision)
-            if let Some(&local_dst) = by_file_and_name.get(&(h.file_path, h.dst_name.clone())) {
-                if local_dst != src_id {
-                    resolved.push(EdgeRecord {
-                        src_id,
-                        dst_id: local_dst,
-                        kind: h.kind,
-                        provenance: EdgeProvenance::Extracted,
-                        confidence: 0.98,
-                    });
-                }
-                continue;
-            }
-            // 2. Cross-file fallback only for low-ambiguity symbol names (<= 6 definitions)
-            if let Some(targets) = by_name.get(&h.dst_name)
-                && targets.len() <= 6
-            {
-                let conf = if targets.len() == 1 { 0.92 } else { 0.7 };
-                for &dst_id in targets.iter().take(4) {
-                    if dst_id != src_id {
-                        resolved.push(EdgeRecord {
-                            src_id,
-                            dst_id,
-                            kind: h.kind,
-                            provenance: EdgeProvenance::Extracted,
-                            confidence: conf,
-                        });
-                    }
-                }
-            }
-        }
-        let eng = GraphEngine::from_parts(syms, resolved.clone());
-        let comms = eng.detect_communities();
-        store.commit_graph_rebuild(&resolved, &comms)?;
     }
 
     // Atomically commit all end-of-sync metadata in ONE SQLite IMMEDIATE transaction
@@ -912,6 +1092,12 @@ mod tests {
         assert_eq!(f.synced_files, 1);
         assert_eq!(reopened.get_symbols_by_exact_name("edited_offline", 5).unwrap().len(), 1);
         assert!(reopened.get_symbols_by_exact_name("f4", 5).unwrap().is_empty());
+        assert_eq!(
+            reopened.get_meta("communities_stale").unwrap().as_deref(),
+            Some("1"),
+            "catch-up re-resolves only the affected edges"
+        );
+        assert_matches_full_recompute(dir.path(), &reopened, "offline edit");
     }
 
     #[test]
@@ -1001,6 +1187,131 @@ mod tests {
         std::fs::write(dir.path().join("a/hidden.rs"), "pub fn hidden_fn() {}\n").unwrap();
         sync_paths(&cfg, &mut store, &["a/hidden.rs".to_string()]).unwrap();
         assert!(store.get_symbols_by_exact_name("hidden_fn", 5).unwrap().is_empty());
+    }
+
+    /// Every extracted edge as `(src file::name, dst file::name, kind, confidence)`.
+    fn edge_set(store: &Store) -> std::collections::BTreeSet<(String, String, String, String)> {
+        let syms: HashMap<i64, String> = store
+            .all_symbols()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, format!("{}::{}", s.file_path, s.name)))
+            .collect();
+        store
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                (
+                    syms[&e.src_id].clone(),
+                    syms[&e.dst_id].clone(),
+                    format!("{:?}", e.kind),
+                    format!("{:.2}", e.confidence),
+                )
+            })
+            .collect()
+    }
+
+    /// The oracle of Auryn's ADR 0002: an incremental result must equal a full recompute.
+    fn assert_matches_full_recompute(dir: &Path, store: &Store, step: &str) {
+        let (_copy, fresh) = full_recompute(dir);
+        assert_eq!(edge_set(store), edge_set(&fresh), "edges diverge after: {step}");
+    }
+
+    fn full_recompute(dir: &Path) -> (tempfile::TempDir, Store) {
+        let copy = tempfile::tempdir().unwrap();
+        for entry in ignore::WalkBuilder::new(dir).build().flatten() {
+            let rel = entry.path().strip_prefix(dir).unwrap();
+            if entry.file_type().is_some_and(|t| t.is_file()) {
+                let to = copy.path().join(rel);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+        let cfg = Config::for_project(copy.path());
+        let mut fresh = Store::open(&cfg.db_path).unwrap();
+        catch_up(&cfg, &mut fresh).unwrap();
+        (copy, fresh)
+    }
+
+    #[test]
+    fn scoped_re_resolution_equals_a_full_recompute() {
+        let (dir, cfg, mut store) = project(&[
+            ("x.rs", "pub fn caller() { target_fn(); helper_two(); other::shared(); }\n"),
+            ("y.rs", "pub fn target_fn() {}\n"),
+            ("other.rs", "pub fn shared() {}\n"),
+            ("m.rs", "pub fn unrelated() { target_fn(); }\n"),
+        ]);
+        catch_up(&cfg, &mut store).unwrap();
+        assert_eq!(store.get_meta("communities_stale").unwrap().as_deref(), Some("0"));
+        assert_matches_full_recompute(dir.path(), &store, "initial");
+
+        let root = dir.path();
+        let steps: Vec<(&str, Box<dyn Fn()>, Vec<&str>)> = vec![
+            (
+                "a new definition satisfies a pending reference",
+                Box::new(|| std::fs::write(root.join("z.rs"), "pub fn helper_two() {}\n").unwrap()),
+                vec!["z.rs"],
+            ),
+            (
+                "a rename drops the old callers' edges",
+                Box::new(|| std::fs::write(root.join("y.rs"), "pub fn target_fn_renamed() {}\n").unwrap()),
+                vec!["y.rs"],
+            ),
+            (
+                "a second definition makes the name ambiguous",
+                Box::new(|| std::fs::write(root.join("w.rs"), "pub fn target_fn() {}\n").unwrap()),
+                vec!["w.rs"],
+            ),
+            (
+                "an edited caller resolves again",
+                Box::new(|| std::fs::write(root.join("x.rs"), "pub fn caller() { target_fn_renamed(); }\n").unwrap()),
+                vec!["x.rs"],
+            ),
+            (
+                "an unrelated edit to a callee file keeps its callers' edges",
+                Box::new(|| {
+                    std::fs::write(
+                        root.join("w.rs"),
+                        "pub fn target_fn() {}\npub fn extra_unrelated() {}\n",
+                    )
+                    .unwrap()
+                }),
+                vec!["w.rs"],
+            ),
+            (
+                "a deleted definition",
+                Box::new(|| std::fs::remove_file(root.join("z.rs")).unwrap()),
+                vec!["z.rs"],
+            ),
+        ];
+        for (name, edit, paths) in steps {
+            edit();
+            let paths: Vec<String> = paths.into_iter().map(String::from).collect();
+            sync_paths(&cfg, &mut store, &paths).unwrap();
+            assert_eq!(
+                store.get_meta("communities_stale").unwrap().as_deref(),
+                Some("1"),
+                "the scoped path must have been taken: {name}"
+            );
+            assert_matches_full_recompute(root, &store, name);
+        }
+    }
+
+    #[test]
+    fn stale_communities_are_recomputed_on_request() {
+        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn a() { b(); }\n"), ("b.rs", "pub fn b() {}\n")]);
+        catch_up(&cfg, &mut store).unwrap();
+        assert!(!refresh_communities(&cfg, &mut store).unwrap(), "nothing stale yet");
+        std::fs::write(dir.path().join("b.rs"), "pub fn b() {}\npub fn c() {}\n").unwrap();
+        sync_paths(&cfg, &mut store, &["b.rs".to_string()]).unwrap();
+        assert!(refresh_communities(&cfg, &mut store).unwrap());
+        assert_eq!(store.get_meta("communities_stale").unwrap().as_deref(), Some("0"));
+        let (_copy, fresh) = full_recompute(dir.path());
+        assert_eq!(
+            store.get_stats().unwrap().communities,
+            fresh.get_stats().unwrap().communities
+        );
     }
 
     #[test]
