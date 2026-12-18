@@ -520,13 +520,16 @@ impl Store {
         for (section, path, names, doc_path) in rows {
             let names = split_names(&names);
             let cites = names.join("::");
-            if names.is_empty() || path.starts_with('/') {
+            // An absolute path is outside the project; a bare file citation names no symbol that
+            // could vanish, but its file can still change.
+            if path.starts_with('/') {
                 continue;
             }
             match rs.files.match_cited(&path, &doc_path, false) {
-                None => push(section, format!("cites {cites}")),
+                None if !names.is_empty() => push(section, format!("cites {cites}")),
+                None => {}
                 Some(file_id) => {
-                    if rs.resolve_chain(file_id, &names)?.is_none() {
+                    if !names.is_empty() && rs.resolve_chain(file_id, &names)?.is_none() {
                         push(section, format!("cites {cites}"));
                     }
                     note_changed(&rs.files, file_id, doc_index.get(&section), section, &mut push);
@@ -881,7 +884,7 @@ mod tests {
     fn stale_flags_a_missing_cited_symbol_and_code_changed_after_the_doc_was_indexed() {
         let mut s = store();
         s.commit_file_batch(&[code_item("src/w.rs", 1, vec![sym("src/w.rs", "Real", "struct", 1, 3)])], &[]).unwrap();
-        put_doc(&mut s, "d.md", "# Gone\n`src/w.rs::Vanished`\n# Fine\n`src/w.rs::Real`\n# Missing file\n`src/old.rs::Thing`\n");
+        put_doc(&mut s, "d.md", "# Gone\n`src/w.rs::Vanished`\n# Fine\n`src/w.rs::Real`\n# Missing file\n`src/old.rs::Thing`\n# File only\n`src/old.rs` and `src/w.rs`\n");
         let ids: Vec<i64> = {
             let mut st = s.conn.prepare("SELECT id FROM doc_sections ORDER BY line_start").unwrap();
             st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
@@ -890,6 +893,7 @@ mod tests {
         assert_eq!(stale.get(&ids[0]), Some(&vec!["cites Vanished".to_string()]));
         assert_eq!(stale.get(&ids[1]), None);
         assert_eq!(stale.get(&ids[2]), Some(&vec!["cites Thing".to_string()]));
+        assert_eq!(stale.get(&ids[3]), None, "a bare file citation has no symbol to go stale");
         // Code modified after the doc was indexed (mtime far in the future).
         let mut changed = code_item("src/w.rs", 1, vec![sym("src/w.rs", "Real", "struct", 1, 3)]);
         changed.stat = stat(4_000_000_000);
@@ -898,6 +902,7 @@ mod tests {
         let stale = s.doc_stale_reasons(&ids).unwrap();
         assert_eq!(stale.get(&ids[1]), Some(&vec!["w.rs changed".to_string()]));
         assert_eq!(stale.get(&ids[0]).map(Vec::len), Some(2));
+        assert_eq!(stale.get(&ids[3]), Some(&vec!["w.rs changed".to_string()]), "a cited file counts too");
         // Re-indexing the doc after the change clears nothing here (mtime is in the future), but an
         // unchanged mtime does: put the code back and re-index the doc.
         s.commit_file_batch(&[code_item("src/w.rs", 1, vec![sym("src/w.rs", "Real", "struct", 1, 3)])], &[doc_item("d.md", "# Fine\n`src/w.rs::Real`\n")]).unwrap();

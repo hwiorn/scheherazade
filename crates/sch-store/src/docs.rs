@@ -213,6 +213,9 @@ pub(super) fn replace_file_sections(
 }
 
 pub(super) fn split_names(joined: &str) -> Vec<String> {
+    if joined.is_empty() {
+        return Vec::new();
+    }
     joined.split(MENTION_SEP).map(str::to_string).collect()
 }
 
