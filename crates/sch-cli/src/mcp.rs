@@ -768,6 +768,7 @@ impl McpServer {
                             dst: e.dst_id,
                             kind: e.kind.as_str().into(),
                             provenance: e.provenance.as_str().into(),
+                            confidence: e.confidence as f32,
                         })
                         .collect();
                     let svg = render_graph_svg(title, &nodes, &redges);

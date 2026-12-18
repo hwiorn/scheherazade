@@ -472,6 +472,7 @@ async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
                         dst: e.dst_id,
                         kind: e.kind.as_str().to_string(),
                         provenance: e.provenance.as_str().to_string(),
+                        confidence: e.confidence as f32,
                     })
                     .collect();
                 Json(json!({ "nodes": nodes, "edges": redges, "stale": stale }))

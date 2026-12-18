@@ -1,3 +1,5 @@
+const CFG = __CONFIG__;
+const EMBEDDED = __EMBEDDED__;
 const PALETTE = ['#38bdf8','#34d399','#f0b429','#a78bfa','#fb7185','#22d3ee','#fb923c','#818cf8','#2dd4bf','#a3e635'];
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
@@ -14,6 +16,10 @@ function clusterOf(fp) {
     return parts.slice(0, 2).join('/');
   }
   return parts[0] || 'root';
+}
+
+function isDashed(e) {
+  return !CFG.solidProvenances.includes(e.provenance);
 }
 
 function resize() {
@@ -139,12 +145,20 @@ function renderLegend() {
 }
 
 async function loadAll() {
-  const [st, gr] = await Promise.all([
-    fetch('/api/stats').then(r => r.json()),
-    fetch('/api/graph').then(r => r.json())
-  ]);
-  document.getElementById('stats').innerHTML =
-    `Files: <strong>${st.index.files}</strong> · Symbols: <strong>${st.index.symbols}</strong> · Edges: <strong>${st.index.edges}</strong> · Docs: <strong>${st.index.doc_lines}</strong> · Saved: <strong>${st.savings.savings_pct}%</strong> (${st.savings.saved_tokens} tok)`;
+  let gr;
+  if (EMBEDDED) {
+    gr = EMBEDDED;
+    document.getElementById('stats').innerHTML =
+      `Symbols: <strong>${gr.nodes.length}</strong> · Edges: <strong>${gr.edges.length}</strong>`;
+  } else {
+    const [st, live] = await Promise.all([
+      fetch('/api/stats').then(r => r.json()),
+      fetch('/api/graph').then(r => r.json())
+    ]);
+    gr = live;
+    document.getElementById('stats').innerHTML =
+      `Files: <strong>${st.index.files}</strong> · Symbols: <strong>${st.index.symbols}</strong> · Edges: <strong>${st.index.edges}</strong> · Docs: <strong>${st.index.doc_lines}</strong> · Saved: <strong>${st.savings.savings_pct}%</strong> (${st.savings.saved_tokens} tok)`;
+  }
   clusters = new Map();
   let cIdx = 0;
   nodes = (gr.nodes || []).map(n => {
@@ -228,22 +242,37 @@ function draw() {
     ctx.fillText(cname, cx, cy - maxR - 6);
   }
 
-  // 2. Edges (dim non-focused, highlight callers amber & callees cyan)
+  // 2. Edges (dim non-focused, highlight callers amber & callees cyan). Unverified relations are
+  //    dashed and fainter; ordinary edges are batched into one path per style.
+  const batches = { lsp: new Path2D(), solid: new Path2D(), dashed: new Path2D() };
+  const dashPattern = [CFG.dashOn / scale, CFG.dashOff / scale];
   for (const e of edges) {
     const a = byId.get(e.src), b = byId.get(e.dst);
     if (!a || !b) continue;
     if (clusterFilter && a.cluster !== clusterFilter && b.cluster !== clusterFilter) continue;
     const isDirect = activeId != null && (e.src === activeId || e.dst === activeId);
     if (egoOnly && focus && !isDirect) continue;
+    const dashed = isDashed(e);
     if (isDirect) {
       const col = e.dst === activeId ? '#f0b429' : '#38bdf8';
+      ctx.setLineDash(dashed ? dashPattern : []);
       drawArrow(a.x, a.y, b.x, b.y, b.r, col, 1.8 / Math.sqrt(scale));
+      ctx.setLineDash([]);
     } else {
-      ctx.strokeStyle = focus ? 'rgba(100,116,139,0.08)' : (e.provenance === 'LSP_RESOLVED' ? 'rgba(56,189,248,0.28)' : 'rgba(100,116,139,0.22)');
-      ctx.lineWidth = 0.9 / Math.sqrt(scale);
-      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      const path = dashed ? batches.dashed : (e.provenance === 'LSP_RESOLVED' ? batches.lsp : batches.solid);
+      path.moveTo(a.x, a.y);
+      path.lineTo(b.x, b.y);
     }
   }
+  ctx.lineWidth = 0.9 / Math.sqrt(scale);
+  ctx.strokeStyle = focus ? 'rgba(100,116,139,0.08)' : 'rgba(100,116,139,0.22)';
+  ctx.stroke(batches.solid);
+  ctx.strokeStyle = focus ? 'rgba(100,116,139,0.08)' : 'rgba(56,189,248,0.28)';
+  ctx.stroke(batches.lsp);
+  ctx.setLineDash(dashPattern);
+  ctx.strokeStyle = focus ? 'rgba(100,116,139,0.05)' : 'rgba(100,116,139,0.12)';
+  ctx.stroke(batches.dashed);
+  ctx.setLineDash([]);
 
   // 3. Nodes
   const visible = [];
@@ -415,15 +444,17 @@ document.getElementById('ego-btn').addEventListener('click', e => {
 document.getElementById('fit-btn').addEventListener('click', () => fitToView());
 document.getElementById('refresh').addEventListener('click', loadAll);
 
-const ev = new EventSource('/api/events');
-ev.onmessage = e => {
-  const el = document.createElement('div');
-  el.className = 'log-item';
-  el.textContent = `[${new Date().toLocaleTimeString()}] ${e.data}`;
-  const list = document.getElementById('log-list');
-  list.prepend(el);
-  while (list.children.length > 80) list.removeChild(list.lastChild);
-};
+if (!EMBEDDED) {
+  const ev = new EventSource('/api/events');
+  ev.onmessage = e => {
+    const el = document.createElement('div');
+    el.className = 'log-item';
+    el.textContent = `[${new Date().toLocaleTimeString()}] ${e.data}`;
+    const list = document.getElementById('log-list');
+    list.prepend(el);
+    while (list.children.length > 80) list.removeChild(list.lastChild);
+  };
+}
 
 resize();
 loadAll();

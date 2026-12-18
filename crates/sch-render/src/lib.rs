@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-const DASHBOARD_HTML: &str = include_str!("dashboard.html");
-const DASHBOARD_JS: &str = include_str!("dashboard.js");
+mod dashboard;
+
+pub use dashboard::{render_dashboard_html, render_dashboard_html_with_data};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderNode {
@@ -18,6 +19,37 @@ pub struct RenderEdge {
     pub dst: i64,
     pub kind: String,
     pub provenance: String,
+    /// Indexer confidence in `0.0..=1.0`; absent in older payloads, which were all full confidence.
+    #[serde(default = "full_confidence")]
+    pub confidence: f32,
+}
+
+fn full_confidence() -> f32 {
+    1.0
+}
+
+/// Provenances that name a verified relation. Anything else (inferred, ambiguous, unknown) is drawn
+/// dashed, as Graphify does for every non-EXTRACTED edge (`exporters/html.py:813`). `LSP_RESOLVED`
+/// is compiler-verified, so unlike Graphify's INFERRED it stays solid.
+pub(crate) const SOLID_PROVENANCES: [&str; 2] = ["EXTRACTED", "LSP_RESOLVED"];
+
+/// Dash pattern (on, off) in pixels for dashed edges.
+pub(crate) const DASH_ON: f32 = 6.0;
+pub(crate) const DASH_OFF: f32 = 4.0;
+
+/// Stroke opacity for solid vs dashed edges (Graphify `html.py:815` uses 0.7 / 0.35).
+const SOLID_EDGE_OPACITY: f32 = 0.75;
+const DASHED_EDGE_OPACITY: f32 = 0.35;
+
+impl RenderEdge {
+    /// True when the relation is not verified and must be drawn dashed.
+    pub fn is_dashed(&self) -> bool {
+        !SOLID_PROVENANCES.contains(&self.provenance.as_str())
+    }
+
+    fn tooltip(&self) -> String {
+        format!("{} [{} {:.2}]", self.kind, self.provenance, self.confidence)
+    }
 }
 
 /// Generate a standalone SVG graph visualization suitable for Emacs `image-mode` or browsers.
@@ -54,9 +86,19 @@ pub fn render_graph_svg(title: &str, nodes: &[RenderNode], edges: &[RenderEdge])
             } else {
                 "#64748b"
             };
+            let (dash, width, opacity) = if e.is_dashed() {
+                (
+                    format!(r#" stroke-dasharray="{DASH_ON} {DASH_OFF}""#),
+                    1.0,
+                    DASHED_EDGE_OPACITY,
+                )
+            } else {
+                (String::new(), 1.5, SOLID_EDGE_OPACITY)
+            };
             svg.push_str(&format!(
-                r##"<line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{color}" stroke-width="1.5" stroke-opacity="0.75"/>
-"##
+                r##"<line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{color}" stroke-width="{width}" stroke-opacity="{opacity}"{dash}><title>{}</title></line>
+"##,
+                escape_html(&e.tooltip())
             ));
         }
     }
@@ -88,14 +130,7 @@ pub fn render_org_report(title: &str, sections: &[(&str, String)]) -> String {
     out
 }
 
-/// Embedded interactive HTML + vanilla JS dashboard and force-graph explorer (no Node.js build).
-pub fn render_dashboard_html(project_name: &str) -> String {
-    DASHBOARD_HTML
-        .replace("__TITLE__", &escape_html(project_name))
-        .replace("__SCRIPT__", DASHBOARD_JS)
-}
-
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -124,5 +159,65 @@ mod tests {
         let html = render_dashboard_html("scheherazade");
         assert!(html.contains("EventSource('/api/events')"));
         assert!(html.contains("/api/emacs/open"));
+    }
+
+    fn node(id: i64, label: &str, degree: usize) -> RenderNode {
+        RenderNode {
+            id,
+            label: label.into(),
+            file_path: format!("crates/{label}/src/lib.rs"),
+            line: 1,
+            degree,
+        }
+    }
+
+    fn edge(src: i64, dst: i64, provenance: &str) -> RenderEdge {
+        RenderEdge {
+            src,
+            dst,
+            kind: "calls".into(),
+            provenance: provenance.into(),
+            confidence: 1.0,
+        }
+    }
+
+    fn line_elements(svg: &str) -> Vec<&str> {
+        svg.lines().filter(|l| l.starts_with("<line")).collect()
+    }
+
+    #[test]
+    fn svg_draws_only_unverified_edges_dashed() {
+        let nodes = vec![node(1, "a", 4), node(2, "b", 4)];
+        let edges = vec![
+            edge(1, 2, "EXTRACTED"),
+            edge(1, 2, "LSP_RESOLVED"),
+            edge(1, 2, "INFERRED"),
+            edge(1, 2, "AMBIGUOUS"),
+        ];
+        let svg = render_graph_svg("t", &nodes, &edges);
+        let dashed: Vec<bool> = line_elements(&svg)
+            .iter()
+            .map(|l| l.contains("stroke-dasharray"))
+            .collect();
+        assert_eq!(dashed, vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn dashed_edges_are_fainter_and_name_their_provenance() {
+        let nodes = vec![node(1, "a", 1), node(2, "b", 1)];
+        let svg = render_graph_svg("t", &nodes, &[edge(1, 2, "EXTRACTED"), edge(1, 2, "INFERRED")]);
+        let lines = line_elements(&svg);
+        assert!(lines[0].contains(r#"stroke-opacity="0.75""#), "{}", lines[0]);
+        assert!(lines[1].contains(r#"stroke-opacity="0.35""#), "{}", lines[1]);
+        assert!(lines[1].contains("<title>calls [INFERRED 1.00]</title>"));
+    }
+
+    #[test]
+    fn edges_without_confidence_deserialize_as_full_confidence() {
+        let e: RenderEdge =
+            serde_json::from_str(r#"{"src":1,"dst":2,"kind":"calls","provenance":"INFERRED"}"#)
+                .unwrap();
+        assert_eq!(e.confidence, 1.0);
+        assert!(e.is_dashed());
     }
 }
