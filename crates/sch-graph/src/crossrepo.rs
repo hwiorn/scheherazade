@@ -14,6 +14,8 @@
 //! from them on demand with the existing pure linkers. A sibling that changes is therefore
 //! re-resolved by the next query, and a sibling that goes away unlinks.
 
+pub mod plain;
+
 use crate::xlang::{LinkStatus, link_calls};
 use crate::xlink::link_facts;
 use anyhow::Result;
@@ -99,10 +101,43 @@ impl CrossEnd {
     }
 }
 
+/// What a cross-repository link says: a contract kind a local edge can have too, or a plain
+/// reference to a symbol of another repository. The second is no stored edge kind, so it has a
+/// name of its own (`plain::SYMBOL_REF`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Contract(EdgeKind),
+    SymbolRef,
+}
+
+impl LinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Contract(kind) => kind.as_str(),
+            Self::SymbolRef => plain::SYMBOL_REF,
+        }
+    }
+}
+
+impl From<EdgeKind> for LinkKind {
+    fn from(kind: EdgeKind) -> Self {
+        Self::Contract(kind)
+    }
+}
+
+impl std::fmt::Debug for LinkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Contract(kind) => write!(f, "{kind:?}"),
+            Self::SymbolRef => f.write_str("SymbolRef"),
+        }
+    }
+}
+
 /// `from` depends on `to`, as a local edge of the same kind would say.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossLink {
-    pub kind: EdgeKind,
+    pub kind: LinkKind,
     pub from: CrossEnd,
     pub to: CrossEnd,
     pub confidence: f64,
@@ -112,7 +147,7 @@ pub struct CrossLink {
 /// A local fact the other repositories could not settle, with why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossUnlinked {
-    pub kind: EdgeKind,
+    pub kind: LinkKind,
     pub at: CrossEnd,
     pub subject: String,
     pub reason: String,
@@ -263,7 +298,7 @@ fn link_contracts(repos: &[RepoData], report: &mut CrossReport) {
                         names.sort_unstable();
                         match end(repos, o.src_symbol_id, None) {
                             Some(at) => report.unlinked.push(CrossUnlinked {
-                                kind: o.kind,
+                                kind: o.kind.into(),
                                 at,
                                 subject: o.subject.clone(),
                                 reason: format!(
@@ -287,7 +322,7 @@ fn link_contracts(repos: &[RepoData], report: &mut CrossReport) {
                     }
                     match (end(repos, e.src_id, None), end(repos, e.dst_id, None)) {
                         (Some(from), Some(to)) => report.links.push(CrossLink {
-                            kind: e.kind,
+                            kind: e.kind.into(),
                             from,
                             to,
                             confidence: e.confidence,
@@ -300,7 +335,7 @@ fn link_contracts(repos: &[RepoData], report: &mut CrossReport) {
             LinkStatus::Ambiguous if split(o.src_symbol_id).0 == 0 => {
                 match end(repos, o.src_symbol_id, None) {
                     Some(at) => report.unlinked.push(CrossUnlinked {
-                        kind: o.kind,
+                        kind: o.kind.into(),
                         at,
                         subject: o.subject.clone(),
                         reason: o.reason.clone().unwrap_or_default(),
@@ -358,7 +393,7 @@ fn link_http(repos: &[RepoData], report: &mut CrossReport) {
                 let reason = format!("{subject} fits {}", candidates.join(", "));
                 match end(repos, link.call.src_symbol_id, Some(link.call.line)) {
                     Some(at) if call_repo == 0 => report.unlinked.push(CrossUnlinked {
-                        kind: EdgeKind::HttpCall,
+                        kind: EdgeKind::HttpCall.into(),
                         at,
                         subject,
                         reason,
@@ -383,7 +418,7 @@ fn link_http(repos: &[RepoData], report: &mut CrossReport) {
                             end(repos, dst, None),
                         ) {
                             (Some(from), Some(to)) => report.links.push(CrossLink {
-                                kind: EdgeKind::HttpCall,
+                                kind: EdgeKind::HttpCall.into(),
                                 from,
                                 to,
                                 confidence: link.confidence,

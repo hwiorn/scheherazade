@@ -44,7 +44,7 @@ const MAX_EDGES: usize = 4;
 const CONTAINER_KINDS: [&str; 4] = ["impl", "trait", "class", "interface"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
+pub(crate) enum Lang {
     Rust,
     Python,
     Script,
@@ -52,7 +52,7 @@ enum Lang {
 }
 
 impl Lang {
-    fn of(path: &str) -> Self {
+    pub(crate) fn of(path: &str) -> Self {
         match path.rsplit_once('.').map(|(_, ext)| ext) {
             Some("rs") => Self::Rust,
             Some("py" | "pyi") => Self::Python,
@@ -79,7 +79,7 @@ pub struct ResolutionIndex {
 }
 
 /// `Foo<T>` and `a::Foo` both name the type `Foo`.
-fn type_name(raw: &str) -> String {
+pub(crate) fn type_name(raw: &str) -> String {
     let head = raw.split('<').next().unwrap_or(raw).trim();
     head.rsplit("::").next().unwrap_or(head).trim().to_string()
 }
@@ -98,7 +98,7 @@ fn module_name_for_path(rel_path: &str) -> Option<String> {
 }
 
 /// The type or class whose body directly contains each symbol of one file.
-fn owners_in_file(symbols: &[&SymbolRecord]) -> HashMap<i64, String> {
+pub(crate) fn owners_in_file(symbols: &[&SymbolRecord]) -> HashMap<i64, String> {
     let mut ordered: Vec<&SymbolRecord> = symbols.to_vec();
     ordered.sort_by_key(|s| (s.start_line, std::cmp::Reverse(s.end_line), s.id));
     let mut stack: Vec<&SymbolRecord> = Vec::new();
@@ -133,16 +133,16 @@ fn stem(file_name: &str) -> &str {
 
 /// Where a Rust file sits: the root of its crate and its module path below it.
 #[derive(Debug, PartialEq, Eq)]
-struct RustLoc {
+pub(crate) struct RustLoc {
     crate_root: String,
     /// The package directory (the one above `src`, `tests`, `examples` or `benches`): its
     /// integration tests and binaries reach its library by name, not by `crate::`.
     package_root: String,
     /// Under the package's `src/` (its library and binaries), not an integration test,
     /// example or bench, each of which is a crate of its own.
-    in_src: bool,
-    crate_name: String,
-    module: Vec<String>,
+    pub(crate) in_src: bool,
+    pub(crate) crate_name: String,
+    pub(crate) module: Vec<String>,
 }
 
 impl RustLoc {
@@ -154,7 +154,7 @@ impl RustLoc {
             && (self.crate_root == cand.crate_root || cand.in_src)
     }
 
-    fn of(path: &str) -> Self {
+    pub(crate) fn of(path: &str) -> Self {
         let comps = components(path);
         let (crate_root, below): (String, Vec<&str>) =
             if let Some(i) = comps.iter().rposition(|c| *c == "src") {
@@ -220,12 +220,12 @@ impl RustLoc {
     }
 }
 
-fn module_is<'a>(module: &[String], want: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn module_is<'a>(module: &[String], want: impl IntoIterator<Item = &'a str>) -> bool {
     let want: Vec<&str> = want.into_iter().collect();
     module.len() == want.len() && module.iter().zip(&want).all(|(a, b)| a == b)
 }
 
-fn module_ends_with(module: &[String], tail: &[&str]) -> bool {
+pub(crate) fn module_ends_with(module: &[String], tail: &[&str]) -> bool {
     module.len() >= tail.len()
         && module[module.len() - tail.len()..]
             .iter()
@@ -279,7 +279,7 @@ fn rust_module_tier(qual: &[&str], cand: &RustLoc, caller: &RustLoc) -> Option<u
 }
 
 /// A Python file's dotted module as path components (`a/b.py` and `a/b/__init__.py` are `a.b`).
-fn python_module(path: &str) -> Vec<String> {
+pub(crate) fn python_module(path: &str) -> Vec<String> {
     let comps = components(path);
     let mut out: Vec<String> = comps
         .iter()
