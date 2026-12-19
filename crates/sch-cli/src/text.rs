@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::path::Path;
 
 pub const DEFAULT_MAX_RESULTS: usize = 20;
+/// Document hits return 8 by default: on 58 hand-written queries recall@8 was 67.2% against 70.7% at 20 for about 60% fewer characters.
+pub const DEFAULT_DOC_RESULTS: usize = 8;
 pub const MAX_STALE_FILES_SHOWN: usize = 10;
 /// Below this the explore header, impact line and truncation note alone would not fit.
 pub const MIN_EXPLORE_BUDGET_CHARS: usize = 300;

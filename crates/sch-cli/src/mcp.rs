@@ -469,7 +469,7 @@ impl McpServer {
                 }
             }
             "search_documents" => {
-                let limit = max_results_arg(&args);
+                let limit = max_results_or(&args, text::DEFAULT_DOC_RESULTS);
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
                 let (answer, snap_stale) =
@@ -890,9 +890,11 @@ const OVERVIEW_MAX_SYMBOLS: usize = 100;
 const DOC_OVERFLOW_PROBE: usize = 1000;
 
 fn max_results_arg(args: &Value) -> usize {
-    args["max_results"]
-        .as_u64()
-        .map_or(text::DEFAULT_MAX_RESULTS, |n| n as usize)
+    max_results_or(args, text::DEFAULT_MAX_RESULTS)
+}
+
+fn max_results_or(args: &Value, default: usize) -> usize {
+    args["max_results"].as_u64().map_or(default, |n| n as usize)
 }
 
 fn note_snapshot_stale(freshness: &mut FreshnessEnvelope, snap_stale: bool) {
@@ -1255,13 +1257,12 @@ mod tests {
             text.lines()
                 .filter(|l| l.contains("SQLite chapter"))
                 .count(),
-            20,
+            text::DEFAULT_DOC_RESULTS,
             "{text}"
         );
+        assert_eq!(text::DEFAULT_DOC_RESULTS, 8);
         assert!(
-            text.starts_with(
-                "[!] TRUNCATED: showing 20 of 25 sections; max_results=25 returns all"
-            ),
+            text.starts_with("[!] TRUNCATED: showing 8 of 25 sections; max_results=25 returns all"),
             "{text}"
         );
         let none = call_text(&srv, "search_documents", json!({"query":"zzzz-absent"})).await;
