@@ -782,6 +782,9 @@ fn run_worker(
     refresh_communities_when_idle(config, shared, &mut store);
     let mut wal = IdleWal::default();
     wal.note_write(Instant::now());
+    if let Err(e) = store.prune_hint_names_when_bloated() {
+        tracing::warn!("hint name pruning failed: {e:#}");
+    }
 
     loop {
         let now = Instant::now();
