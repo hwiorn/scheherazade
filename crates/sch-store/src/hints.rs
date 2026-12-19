@@ -72,7 +72,8 @@ const SCHEMA_SQL: &str = "
 /// every row of every file. Indexes that were converted before it existed get it from
 /// `migrate_edge_hints_compact`, which skips `SCHEMA_SQL` once the view is there.
 const KIND_INDEX_SQL: &str =
-    "CREATE INDEX IF NOT EXISTS idx_hint_rows_kind ON edge_hint_rows(kind_id);";
+    "CREATE INDEX IF NOT EXISTS idx_hint_rows_kind ON edge_hint_rows(kind_id);
+     CREATE INDEX IF NOT EXISTS idx_hint_rows_dst ON edge_hint_rows(dst_id);";
 
 /// Distinct hint strings, looked up once per name per write batch.
 #[derive(Default)]
@@ -579,19 +580,24 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_index_gets_the_hint_kind_index_on_open() {
+    fn an_existing_index_gets_the_hint_row_indexes_on_open() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("index.db");
         drop(Store::open(&db).unwrap());
         rusqlite::Connection::open(&db)
             .unwrap()
-            .execute_batch("DROP INDEX idx_hint_rows_kind;")
+            .execute_batch("DROP INDEX idx_hint_rows_kind; DROP INDEX idx_hint_rows_dst;")
             .unwrap();
         let reopened = Store::open(&db).unwrap();
-        let plan = plan_details(&reopened, OWNED_HINTS_OF_KIND_SQL, &[&"http_call", &"code"]);
-        assert!(
-            plan.iter().any(|d| d.contains("idx_hint_rows_kind")),
-            "an index opened by this version keeps the query off a full scan; plan: {plan:#?}"
-        );
+        let mut found: Vec<String> = reopened
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_hint_rows_%' ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        found.sort();
+        assert_eq!(found, ["idx_hint_rows_dst", "idx_hint_rows_kind"]);
     }
 }

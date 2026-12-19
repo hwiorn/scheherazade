@@ -4,6 +4,7 @@ mod doc_test_support;
 mod docs;
 mod hints;
 mod http_calls;
+mod plain_refs;
 mod routes;
 mod sibling;
 mod symbol_scan;
@@ -14,6 +15,7 @@ pub use docs::{
     SectionText,
 };
 pub use http_calls::HttpCallSite;
+pub use plain_refs::CallHintSite;
 pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
 pub use sibling::IndexFreshness;
 pub use symbol_scan::SymbolText;
