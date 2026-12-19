@@ -22,6 +22,10 @@ pub fn is_doc_full_mode() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Meta key naming the policy a conversion in progress is converting to. Only this binary
+/// writes it, so a blank policy without it was left by an older binary.
+const CONVERSION_TARGET_KEY: &str = "conversion_target_policy";
+
 pub(crate) fn current_extraction_policy_version() -> &'static str {
     #[cfg(test)]
     if let Some(policy) = test_hooks::policy() {
@@ -549,6 +553,12 @@ fn run_sync(
     {
         // Another policy ran to completion: its rows replaced ours whatever the stamps say.
         store.stamp_all_files(finished)?;
+    } else if recorded_policy.as_deref() == Some("")
+        && store.get_meta(CONVERSION_TARGET_KEY)?.as_deref() != Some(expected_policy)
+    {
+        // A blank policy with no record of this binary starting this conversion is the mark an
+        // older binary leaves when it starts one: it rewrites rows without touching the stamps.
+        store.stamp_all_files("")?;
     }
     for f in store.list_files()? {
         existing.insert(f.path.clone(), f);
@@ -686,6 +696,7 @@ fn run_sync(
             // Invalidate old extraction policy before committing partial batches so a crash
             // mid-transition cannot leave a mixed-policy index marked as complete.
             start_meta.push(("extraction_policy_version", ""));
+            start_meta.push((CONVERSION_TARGET_KEY, expected_policy));
         }
         store.set_meta_batch(&start_meta)?;
     }
@@ -905,6 +916,7 @@ fn run_sync(
     if scope.is_none() {
         if !walk_had_errors {
             end_meta.push(("extraction_policy_version", expected_policy));
+            end_meta.push((CONVERSION_TARGET_KEY, ""));
         }
         end_meta.push(("skipped_oversize", skipped_json.as_str()));
     } else if let Some(prev) = previous_sync_ts.as_deref() {
@@ -1167,6 +1179,58 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("new")
+        );
+    }
+
+    /// The 0.3.x binary blanks the policy meta when it starts a conversion, rewrites rows under
+    /// its own policy and leaves the stamp column alone. If it is interrupted, the blank meta
+    /// looks like this binary's own interrupted conversion, so only the conversion target this
+    /// binary recorded at its own start may vouch for the stamps.
+    #[test]
+    fn a_conversion_started_by_an_older_binary_does_not_vouch_for_the_stamps() {
+        let files = resume_fixture();
+        let (_dir, cfg, mut store) = project_of(&files);
+        test_hooks::set_policy("new");
+        sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(sync_index_force(&cfg, &mut store).unwrap().synced_files, 0);
+        store.set_meta("extraction_policy_version", "").unwrap();
+        let again = sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(
+            again.synced_files,
+            files.len(),
+            "stamps written before the older binary rewrote rows cannot be trusted"
+        );
+        assert_eq!(
+            store
+                .get_meta("extraction_policy_version")
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert_eq!(sync_index_force(&cfg, &mut store).unwrap().synced_files, 0);
+    }
+
+    #[test]
+    fn a_finished_conversion_leaves_no_target_behind() {
+        let files = resume_fixture();
+        let (_dir, cfg, mut store) = interrupted_conversion(&files, 3, |_| {});
+        assert_eq!(
+            store
+                .get_meta("conversion_target_policy")
+                .unwrap()
+                .as_deref(),
+            Some("new"),
+            "an interrupted conversion keeps the target it was started for"
+        );
+        test_hooks::interrupt_after(None);
+        sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(
+            store
+                .get_meta("conversion_target_policy")
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "a finished conversion clears its target"
         );
     }
 
