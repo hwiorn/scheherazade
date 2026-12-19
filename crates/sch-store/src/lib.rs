@@ -330,18 +330,31 @@ impl Store {
         })
     }
 
+    /// Deleting a file cascades into `session_seen`, whose primary key starts with `session_id`;
+    /// without this index every deleted file scans the whole table. Existing indexes skip the
+    /// base schema, so the index is created here as well.
+    fn migrate_session_seen_index(&self) -> Result<()> {
+        retry_busy(|| {
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_session_seen_file ON session_seen(file_id);",
+            )
+        })
+    }
+
     fn migrate(&self) -> Result<()> {
         let ver: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
         if ver >= 4 {
+            self.migrate_session_seen_index()?;
             self.migrate_test_cover()?;
             self.migrate_edge_hints_compact()?;
             return self.migrate_doc_sections();
         }
         if ver >= 3 {
             retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
+            self.migrate_session_seen_index()?;
             self.migrate_test_cover()?;
             self.migrate_edge_hints_compact()?;
             return self.migrate_doc_sections();
@@ -1864,6 +1877,27 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_existing_index_gets_the_session_seen_file_index_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        drop(Store::open(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_session_seen_file;")
+            .unwrap();
+        let reopened = Store::open(&db).unwrap();
+        let found: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_session_seen_file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1);
+    }
 
     /// A foreign key whose child column has no index makes every cascading delete scan the whole
     /// child table. `doc_sections.parent_id` once lacked one: re-indexing 57k sections took 45
