@@ -7,7 +7,8 @@
 use crate::xlang::LinkStatus;
 use anyhow::Result;
 use sch_core::xlink::{
-    FAMILY_GRPC_CLIENT, FAMILY_GRPC_SERVER, FAMILY_ORM_MODEL, RPC_KIND, TABLE_KIND,
+    FAMILY_GRAPHQL_OP, FAMILY_GRAPHQL_RESOLVER, FAMILY_GRPC_CLIENT, FAMILY_GRPC_SERVER,
+    FAMILY_ORM_MODEL, GRAPHQL_FIELD_KIND, GRAPHQL_MODE_CONVENTION, RPC_KIND, TABLE_KIND,
     normalize_rpc_method, service_candidates,
 };
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
@@ -21,6 +22,10 @@ pub const ORM_EXACT_CONFIDENCE: f64 = 0.95;
 pub const ORM_FOLDED_CONFIDENCE: f64 = 0.7;
 /// A gRPC link where the method is spelled exactly as in the `.proto`.
 pub const GRPC_EXACT_CONFIDENCE: f64 = 0.9;
+/// An operation or explicitly named resolver whose root coordinate is a schema field.
+pub const GRAPHQL_EXACT_CONFIDENCE: f64 = 0.9;
+/// A resolver found by class and method naming convention.
+pub const GRAPHQL_CONVENTION_CONFIDENCE: f64 = 0.8;
 /// A gRPC link where only the spelling convention differs (`say_hello` for `SayHello`).
 pub const GRPC_NORMALIZED_CONFIDENCE: f64 = 0.8;
 
@@ -116,6 +121,7 @@ pub fn link_facts(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
         }
     }
     out.extend(link_grpc(syms, facts));
+    out.extend(link_graphql(syms, facts));
     out
 }
 
@@ -365,6 +371,145 @@ fn link_orm(fact: &XlinkFact, tables: &[&SymbolRecord]) -> Option<Outcome> {
     ))
 }
 
+/// Port of Auryn's GraphQL stitch (`packages/graphql/.../stitch.py`): an operation reaches the
+/// schema root field it selects (`_client_edges` L485-496, exact and case-sensitive, only when
+/// the schema declares the field), a resolver reaches the field it implements
+/// (`_resolver_*_edges` L554-690; naming conventions only when the field exists), and an
+/// operation reaches the resolver through the field (`_build_invokes_edges` L803-816). With two
+/// resolvers for one field the operation-to-resolver link is ambiguous and is not written.
+fn link_graphql(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
+    let mut fields: HashMap<&str, Vec<&SymbolRecord>> = HashMap::new();
+    for s in syms.iter().filter(|s| s.kind == GRAPHQL_FIELD_KIND) {
+        fields.entry(s.name.as_str()).or_default().push(s);
+    }
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // coordinate -> resolver symbol ids with their confidence
+    let mut resolvers: HashMap<String, Vec<(i64, f64, EdgeProvenance)>> = HashMap::new();
+    for fact in facts.iter().filter(|f| f.family == FAMILY_GRAPHQL_RESOLVER) {
+        let [mode, root, candidates @ ..] = fact.parts.as_slice() else {
+            continue;
+        };
+        let convention = mode == GRAPHQL_MODE_CONVENTION;
+        let Some(field) = candidates
+            .iter()
+            .find(|c| fields.contains_key(format!("{root}.{c}").as_str()))
+        else {
+            if !convention {
+                let wanted = candidates.first().map_or("", String::as_str);
+                out.push(outcome(
+                    fact,
+                    EdgeKind::GraphqlLink,
+                    format!("resolver {} of {root}.{wanted}", fact.src_name),
+                    LinkStatus::Unresolved,
+                    Some(format!("the schema declares no {root}.{wanted}")),
+                    0.0,
+                    Vec::new(),
+                ));
+            }
+            continue;
+        };
+        let coordinate = format!("{root}.{field}");
+        let (confidence, provenance) = if convention {
+            (GRAPHQL_CONVENTION_CONFIDENCE, EdgeProvenance::Inferred)
+        } else {
+            (GRAPHQL_EXACT_CONFIDENCE, EdgeProvenance::Extracted)
+        };
+        let edges: Vec<EdgeRecord> = fields[coordinate.as_str()]
+            .iter()
+            .map(|f| {
+                edge(
+                    f.id,
+                    fact.src_symbol_id,
+                    EdgeKind::GraphqlLink,
+                    provenance,
+                    confidence,
+                )
+            })
+            .collect();
+        resolvers.entry(coordinate.clone()).or_default().push((
+            fact.src_symbol_id,
+            confidence,
+            provenance,
+        ));
+        out.push(outcome(
+            fact,
+            EdgeKind::GraphqlLink,
+            format!("resolver {} of {coordinate}", fact.src_name),
+            LinkStatus::Resolved,
+            None,
+            confidence,
+            edges,
+        ));
+    }
+    for fact in facts.iter().filter(|f| f.family == FAMILY_GRAPHQL_OP) {
+        let [root, field] = fact.parts.as_slice() else {
+            continue;
+        };
+        let coordinate = format!("{root}.{field}");
+        let subject = format!("operation {} selects {coordinate}", fact.src_name);
+        let Some(targets) = fields.get(coordinate.as_str()) else {
+            out.push(outcome(
+                fact,
+                EdgeKind::GraphqlLink,
+                subject,
+                LinkStatus::Unresolved,
+                Some(format!("the schema declares no {coordinate}")),
+                0.0,
+                Vec::new(),
+            ));
+            continue;
+        };
+        let mut edges: Vec<EdgeRecord> = targets
+            .iter()
+            .map(|t| {
+                edge(
+                    fact.src_symbol_id,
+                    t.id,
+                    EdgeKind::GraphqlLink,
+                    EdgeProvenance::Extracted,
+                    GRAPHQL_EXACT_CONFIDENCE,
+                )
+            })
+            .collect();
+        let bound = resolvers.get(&coordinate).map(Vec::as_slice).unwrap_or(&[]);
+        match bound {
+            [] => {}
+            [(resolver, conf, provenance)] => edges.push(edge(
+                fact.src_symbol_id,
+                *resolver,
+                EdgeKind::GraphqlLink,
+                *provenance,
+                GRAPHQL_EXACT_CONFIDENCE.min(*conf),
+            )),
+            many => out.push(outcome(
+                fact,
+                EdgeKind::GraphqlLink,
+                format!(
+                    "operation {} reaches a resolver of {coordinate}",
+                    fact.src_name
+                ),
+                LinkStatus::Ambiguous,
+                Some(format!("{} resolvers implement {coordinate}", many.len())),
+                0.0,
+                Vec::new(),
+            )),
+        }
+        out.push(outcome(
+            fact,
+            EdgeKind::GraphqlLink,
+            subject,
+            LinkStatus::Resolved,
+            None,
+            GRAPHQL_EXACT_CONFIDENCE,
+            edges,
+        ));
+    }
+    out
+}
+
 /// Every fact's outcome for the stored index, in a stable order.
 pub fn xlink_outcomes(store: &Store, syms: &[SymbolRecord]) -> Result<Vec<Outcome>> {
     Ok(link_facts(syms, &store.xlink_facts()?))
@@ -545,5 +690,64 @@ mod tests {
         ];
         assert!(link_grpc(&syms, &facts).is_empty());
         assert!(link_grpc(&[], &facts).is_empty());
+    }
+
+    fn field_sym(id: i64, name: &str) -> SymbolRecord {
+        sym(id, name, GRAPHQL_FIELD_KIND, "s.graphql")
+    }
+
+    fn op(id: i64, root: &str, field: &str) -> XlinkFact {
+        fact(id, "load", FAMILY_GRAPHQL_OP, &[root, field])
+    }
+
+    fn resolver(id: i64, mode: &str, root: &str, fields: &[&str]) -> XlinkFact {
+        let mut parts = vec![mode, root];
+        parts.extend_from_slice(fields);
+        fact(id, "res", FAMILY_GRAPHQL_RESOLVER, &parts)
+    }
+
+    #[test]
+    fn graphql_operation_reaches_field_and_its_single_resolver() {
+        let syms = [field_sym(1, "Query.user"), field_sym(2, "Query.me")];
+        let facts = [
+            op(10, "Query", "user"),
+            resolver(20, "explicit", "Query", &["user"]),
+            resolver(21, "convention", "Query", &["user_list", "userList"]),
+        ];
+        let out = link_graphql(&syms, &facts);
+        assert_eq!(dsts(&out), vec![(1, 20), (10, 1), (10, 20)]);
+    }
+
+    #[test]
+    fn graphql_two_resolvers_make_the_operation_to_resolver_link_ambiguous() {
+        let syms = [field_sym(1, "Query.me")];
+        let facts = [
+            op(10, "Query", "me"),
+            resolver(20, "explicit", "Query", &["me"]),
+            resolver(21, "convention", "Query", &["me"]),
+        ];
+        let out = link_graphql(&syms, &facts);
+        assert_eq!(dsts(&out), vec![(1, 20), (1, 21), (10, 1)]);
+        let amb: Vec<&Outcome> = out
+            .iter()
+            .filter(|o| o.status == LinkStatus::Ambiguous)
+            .collect();
+        assert_eq!(amb.len(), 1);
+        assert!(amb[0].reason.as_ref().unwrap().contains("2 resolvers"));
+    }
+
+    #[test]
+    fn graphql_unknown_coordinates_are_unresolved_and_conventions_stay_silent() {
+        let syms = [field_sym(1, "Query.user")];
+        let facts = [
+            op(10, "Query", "userz"),
+            resolver(20, "explicit", "Query", &["ghost"]),
+            resolver(21, "convention", "Query", &["helper"]),
+        ];
+        let out = link_graphql(&syms, &facts);
+        assert!(dsts(&out).is_empty());
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|o| o.status == LinkStatus::Unresolved));
+        assert!(link_graphql(&[], &facts).is_empty());
     }
 }

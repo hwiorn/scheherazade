@@ -11,6 +11,8 @@ pub(crate) struct Syntax {
     pub backslash_escapes: bool,
     /// `$tag$ ... $tag$` (PostgreSQL function bodies).
     pub dollar_quotes: bool,
+    /// `""" ... """` block strings (GraphQL descriptions), blanked before ordinary strings.
+    pub triple_quotes: bool,
 }
 
 pub(crate) const SQL: Syntax = Syntax {
@@ -19,6 +21,7 @@ pub(crate) const SQL: Syntax = Syntax {
     quotes: b"'",
     backslash_escapes: false,
     dollar_quotes: true,
+    triple_quotes: false,
 };
 
 pub(crate) const PROTO: Syntax = Syntax {
@@ -27,6 +30,7 @@ pub(crate) const PROTO: Syntax = Syntax {
     quotes: b"\"'",
     backslash_escapes: true,
     dollar_quotes: false,
+    triple_quotes: false,
 };
 
 /// Line and block comments of the C-like languages; strings are kept.
@@ -36,6 +40,17 @@ pub(crate) const C_LIKE: Syntax = Syntax {
     quotes: b"",
     backslash_escapes: false,
     dollar_quotes: false,
+    triple_quotes: false,
+};
+
+/// GraphQL documents: `#` comments, `".."` strings and `""".."""` block strings.
+pub(crate) const GRAPHQL: Syntax = Syntax {
+    line_comments: &["#"],
+    block_comments: false,
+    quotes: b"\"",
+    backslash_escapes: true,
+    dollar_quotes: false,
+    triple_quotes: true,
 };
 
 /// `#` comments (Python, Ruby); strings are kept.
@@ -45,6 +60,7 @@ pub(crate) const HASH: Syntax = Syntax {
     quotes: b"",
     backslash_escapes: false,
     dollar_quotes: false,
+    triple_quotes: false,
 };
 
 pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
@@ -72,6 +88,10 @@ pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
             i = end;
         } else if syntax.block_comments && bytes[i..].starts_with(b"/*") {
             let end = find(bytes, i + 2, b"*/").map_or(bytes.len(), |p| p + 2);
+            blank(&mut out, i, end);
+            i = end;
+        } else if syntax.triple_quotes && bytes[i..].starts_with(b"\"\"\"") {
+            let end = find(bytes, i + 3, b"\"\"\"").map_or(bytes.len(), |p| p + 3);
             blank(&mut out, i, end);
             i = end;
         } else if syntax.quotes.contains(&bytes[i]) {
@@ -145,6 +165,15 @@ mod tests {
     fn proto_strings_honour_backslash_escapes_and_hold_braces_and_slashes() {
         let m = mask("a \"x // } \\\" y\" b // c\nd", &PROTO);
         assert_eq!(m.split_whitespace().collect::<Vec<_>>(), ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn graphql_block_strings_strings_and_hash_comments_are_blanked() {
+        let m = mask("a \"\"\"type Q { x }\"\"\" b \"s\" c # d\ne", &GRAPHQL);
+        assert_eq!(
+            m.split_whitespace().collect::<Vec<_>>(),
+            ["a", "b", "c", "e"]
+        );
     }
 
     #[test]

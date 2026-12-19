@@ -20,6 +20,11 @@ pub const FAMILY_GRPC_CLIENT: &str = "grpc.client";
 pub const FAMILY_GRPC_SERVER: &str = "grpc.server";
 pub const FAMILY_GRAPHQL_OP: &str = "gql.op";
 pub const FAMILY_GRAPHQL_RESOLVER: &str = "gql.resolver";
+/// A resolver bound by an explicit name (Ariadne decorator, resolver map): the field must exist.
+pub const GRAPHQL_MODE_EXPLICIT: &str = "explicit";
+/// A resolver guessed from a root-type class and a method name: the first candidate that is a
+/// schema field wins, none is not an error.
+pub const GRAPHQL_MODE_CONVENTION: &str = "convention";
 pub const FAMILY_EVENT_PUBLISH: &str = "evt.pub";
 pub const FAMILY_EVENT_SUBSCRIBE: &str = "evt.sub";
 

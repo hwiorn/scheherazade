@@ -303,3 +303,131 @@ fn grpc_proto_rpcs_are_symbols_named_by_package_service_and_method() {
         ]
     );
 }
+
+// ---- GraphQL operation / schema root field / resolver ----------------------------------------
+
+const GQL_SCHEMA: (&str, &str) = (
+    "schema/schema.graphql",
+    "# type Query { commented: String }\n\
+     \"\"\"type Query { described: String }\"\"\"\n\
+     type Query {\n  user(id: ID!): User @auth(role: ADMIN)\n  me: User\n  orders(filter: OrderFilter = {a: 1}): [Order!]!\n}\n\
+     type Mutation { createOrder(input: In!): Order }\n\
+     extend type Query { search(q: String): [Hit] }\n\
+     type User { posts: [Post] }\n\
+     input OrderFilter { status: String }\n",
+);
+
+const GQL_CODE: &[(&str, &str)] = &[
+    (
+        "clients/api.ts",
+        "import { gql } from '@apollo/client';\n\
+         const GET_ME = gql`query Me { me { id } }`;\n\
+         function loadMe() { return client.query({ query: GET_ME }); }\n\
+         function loadUser() { return client.query({ query: gql`query U($id: ID!) { who: user(id: $id) { name } }` }); }\n\
+         function placeOrder() { return client.mutate({ mutation: gql`mutation { createOrder(input: {a: 1}) { id } }` }); }\n\
+         function lookAlike() { return gql`query { userz { id } }`; }\n\
+         function nested() { return gql`query { me { posts { id } } }`; }\n\
+         function plain() { return client.query({ query: 'query { user }' }); }\n\
+         function untouched() { return 1; }\n",
+    ),
+    (
+        "clients/client.py",
+        "from gql import gql\n\n\
+         def fetch_orders(c):\n    return c.execute(gql(\"\"\"query { orders { id } }\"\"\"))\n",
+    ),
+    (
+        "server/resolvers.js",
+        "const graphql = require('graphql');\n\
+         function resolveUser(parent, args) {}\n\
+         function ghostResolver() {}\n\
+         const resolvers = {\n  Query: { user: resolveUser, me() { return 1; }, orders: () => [], ghost: ghostResolver },\n  Mutation: { createOrder(_, args) {} },\n};\n",
+    ),
+    (
+        "server/ariadne_app.py",
+        "from ariadne import QueryType\nquery = QueryType()\n\n\
+         @query.field(\"search\")\ndef resolve_search(*_, q=None):\n    pass\n",
+    ),
+    (
+        "server/graphene_schema.py",
+        "import graphene\n\nclass Query(graphene.ObjectType):\n    def resolve_me(self, info):\n        pass\n\n    def helper(self):\n        pass\n",
+    ),
+];
+
+fn gql_project() -> (tempfile::TempDir, Store) {
+    project_with(&[GQL_SCHEMA], GQL_CODE)
+}
+
+#[test]
+fn graphql_schema_root_fields_are_symbols_and_nested_or_hidden_ones_are_not() {
+    let (_dir, store) = indexed(&[GQL_SCHEMA]);
+    let mut fields: Vec<String> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.kind == "graphql_field")
+        .map(|s| s.name)
+        .collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "Mutation.createOrder",
+            "Query.me",
+            "Query.orders",
+            "Query.search",
+            "Query.user"
+        ]
+    );
+}
+
+#[test]
+fn graphql_operations_link_to_root_fields_and_through_them_to_the_resolver() {
+    let (_dir, store) = gql_project();
+    let links = pairs(&store, "graphql_link");
+    for expected in [
+        ("loadMe", "Query.me"),
+        ("loadUser", "Query.user"),
+        ("loadUser", "resolveUser"),
+        ("placeOrder", "Mutation.createOrder"),
+        ("placeOrder", "createOrder"),
+        ("nested", "Query.me"),
+        ("fetch_orders", "Query.orders"),
+        ("Query.user", "resolveUser"),
+        ("Query.me", "me"),
+        ("Query.me", "resolve_me"),
+        ("Mutation.createOrder", "createOrder"),
+        ("Query.search", "resolve_search"),
+    ] {
+        assert!(
+            links.contains(&pair(expected.0, expected.1)),
+            "{expected:?} missing in {links:?}"
+        );
+    }
+}
+
+#[test]
+fn graphql_look_alikes_and_unknown_coordinates_do_not_link() {
+    let (_dir, store) = gql_project();
+    let links = pairs(&store, "graphql_link");
+    for name in ["lookAlike", "plain", "untouched", "ghostResolver", "helper"] {
+        assert!(
+            links.iter().all(|(a, b)| a != name && b != name),
+            "{name} must not link: {links:?}"
+        );
+    }
+    assert!(
+        links.iter().all(|(_, b)| b != "Query.posts"),
+        "nested fields are not root coordinates: {links:?}"
+    );
+}
+
+#[test]
+fn graphql_field_with_two_resolvers_links_the_operation_to_the_field_only() {
+    let (_dir, store) = gql_project();
+    let links = pairs(&store, "graphql_link");
+    assert!(links.contains(&pair("loadMe", "Query.me")), "{links:?}");
+    assert!(
+        !links.contains(&pair("loadMe", "me")) && !links.contains(&pair("loadMe", "resolve_me")),
+        "two resolvers make the operation-to-resolver link ambiguous: {links:?}"
+    );
+}
