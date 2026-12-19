@@ -1,11 +1,11 @@
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use sch_core::{
-    Config, DocLine, EdgeProvenance, EdgeRecord, FileKind, FileRecord, FileStat, FreshnessEnvelope,
-    SymbolRecord, compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
-    try_acquire_named_lock,
+    Config, DocLine, FileKind, FileRecord, FileStat, FreshnessEnvelope, compute_blake3,
+    compute_rev, detect_language, safe_resolve_path, stat_file, try_acquire_named_lock,
 };
 use sch_graph::GraphEngine;
+use sch_graph::resolve::ResolutionIndex;
 use sch_store::{CodeFileBatchItem, DocFileBatchItem, Store, StoredEdgeHint};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,22 +24,9 @@ pub fn is_doc_full_mode() -> bool {
 
 fn current_extraction_policy_version() -> &'static str {
     if is_doc_full_mode() {
-        "8:full"
+        "9:full"
     } else {
-        "8:compact"
-    }
-}
-
-fn module_name_for_path(rel_path: &str) -> Option<String> {
-    let p = Path::new(rel_path);
-    let stem = p.file_stem()?.to_str()?;
-    if matches!(stem, "mod" | "lib" | "index" | "__init__") {
-        p.parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-    } else {
-        Some(stem.to_string())
+        "9:compact"
     }
 }
 
@@ -164,121 +151,6 @@ fn index_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Name-based edge resolution over a set of symbols. The full rebuild and the scoped
-/// re-resolution share it, so both produce the same edges for the same hints.
-struct ResolutionIndex {
-    by_name: HashMap<String, Vec<i64>>,
-    by_file_and_name: HashMap<(String, String), i64>,
-    by_module_and_name: HashMap<(String, String), Vec<i64>>,
-    id_to_file: HashMap<i64, String>,
-}
-
-impl ResolutionIndex {
-    fn build(symbols: &[SymbolRecord]) -> Self {
-        // Ids make duplicate names resolve the same way whichever query fetched them.
-        let mut ordered: Vec<&SymbolRecord> = symbols.iter().collect();
-        ordered.sort_by_key(|s| s.id);
-        ordered.dedup_by_key(|s| s.id);
-        let mut index = Self {
-            by_name: HashMap::new(),
-            by_file_and_name: HashMap::new(),
-            by_module_and_name: HashMap::new(),
-            id_to_file: HashMap::with_capacity(ordered.len()),
-        };
-        for s in ordered {
-            index.by_name.entry(s.name.clone()).or_default().push(s.id);
-            index
-                .by_file_and_name
-                .insert((s.file_path.clone(), s.name.clone()), s.id);
-            index.id_to_file.insert(s.id, s.file_path.clone());
-            if let Some(mod_name) = module_name_for_path(&s.file_path) {
-                index
-                    .by_module_and_name
-                    .entry((mod_name, s.name.clone()))
-                    .or_default()
-                    .push(s.id);
-            }
-        }
-        index
-    }
-
-    fn src_id(&self, file_path: &str, src_name: &str) -> Option<i64> {
-        self.by_file_and_name
-            .get(&(file_path.to_string(), src_name.to_string()))
-            .copied()
-    }
-
-    fn resolve(&self, h: &StoredEdgeHint, resolved: &mut Vec<EdgeRecord>) {
-        let Some(src_id) = self.src_id(&h.file_path, &h.src_name) else {
-            return;
-        };
-        let edge = |dst_id: i64, confidence: f64| EdgeRecord {
-            src_id,
-            dst_id,
-            kind: h.kind,
-            provenance: EdgeProvenance::Extracted,
-            confidence,
-        };
-        // 0. Explicitly module-qualified call (`other::format`) resolves to the target module first
-        if let Some((qual, sym_name)) = h.dst_name.rsplit_once("::") {
-            if let Some(mod_targets) = self
-                .by_module_and_name
-                .get(&(qual.to_string(), sym_name.to_string()))
-            {
-                let conf = if mod_targets.len() == 1 { 0.96 } else { 0.85 };
-                resolved.extend(
-                    mod_targets
-                        .iter()
-                        .take(4)
-                        .filter(|&&dst_id| dst_id != src_id)
-                        .map(|&dst_id| edge(dst_id, conf)),
-                );
-                return;
-            }
-            if let Some(targets) = self.by_name.get(sym_name)
-                && targets.len() <= 6
-            {
-                let conf = if targets.len() == 1 { 0.88 } else { 0.65 };
-                resolved.extend(
-                    targets
-                        .iter()
-                        .filter(|&&dst_id| {
-                            dst_id != src_id
-                                && self.id_to_file.get(&dst_id).map(String::as_str)
-                                    != Some(h.file_path.as_str())
-                        })
-                        .take(4)
-                        .map(|&dst_id| edge(dst_id, conf)),
-                );
-            }
-            return;
-        }
-        // 1. Prefer same-file target first for unqualified calls (highest precision)
-        if let Some(&local_dst) = self
-            .by_file_and_name
-            .get(&(h.file_path.clone(), h.dst_name.clone()))
-        {
-            if local_dst != src_id {
-                resolved.push(edge(local_dst, 0.98));
-            }
-            return;
-        }
-        // 2. Cross-file fallback only for low-ambiguity symbol names (<= 6 definitions)
-        if let Some(targets) = self.by_name.get(&h.dst_name)
-            && targets.len() <= 6
-        {
-            let conf = if targets.len() == 1 { 0.92 } else { 0.7 };
-            resolved.extend(
-                targets
-                    .iter()
-                    .take(4)
-                    .filter(|&&dst_id| dst_id != src_id)
-                    .map(|&dst_id| edge(dst_id, conf)),
-            );
-        }
-    }
-}
-
 fn count_names(counts: &mut HashMap<String, usize>, names: impl IntoIterator<Item = String>) {
     for name in names {
         *counts.entry(name).or_default() += 1;
@@ -363,13 +235,18 @@ fn resolve_scoped(
     let mut targets: HashSet<String> = HashSet::new();
     for h in &hints {
         targets.insert(h.dst_name.clone());
-        if let Some((_, last)) = h.dst_name.rsplit_once("::") {
-            targets.insert(last.to_string());
-        }
+        targets.insert(sch_core::calls::leaf_name(&h.dst_name).to_string());
     }
     let targets: Vec<String> = targets.into_iter().collect();
     let mut syms = store.symbols_for_files(&files)?;
-    syms.extend(store.symbols_by_names(&targets)?);
+    let named = store.symbols_by_names(&targets)?;
+    // Which type a method belongs to comes from the type's own symbol, which the name
+    // lookup does not fetch.
+    let mut target_files: Vec<String> = named.iter().map(|s| s.file_path.clone()).collect();
+    target_files.sort();
+    target_files.dedup();
+    syms.extend(named);
+    syms.extend(store.container_symbols_for_files(&target_files)?);
     let index = ResolutionIndex::build(&syms);
     let src_ids: Vec<i64> = sources
         .iter()
@@ -1490,6 +1367,205 @@ mod tests {
                 "a deleted definition",
                 Box::new(|| std::fs::remove_file(root.join("z.rs")).unwrap()),
                 vec!["z.rs"],
+            ),
+        ];
+        for (name, edit, paths) in steps {
+            edit();
+            let paths: Vec<String> = paths.into_iter().map(String::from).collect();
+            sync_paths(&cfg, &mut store, &paths).unwrap();
+            assert_eq!(
+                store.get_meta("communities_stale").unwrap().as_deref(),
+                Some("1"),
+                "the scoped path must have been taken: {name}"
+            );
+            assert_matches_full_recompute(root, &store, name);
+        }
+    }
+
+    /// `(caller, callee, confidence)` for every edge out of `src`, as `file::name`.
+    fn callees_of(store: &Store, src: &str) -> Vec<(String, String)> {
+        edge_set(store)
+            .into_iter()
+            .filter(|(s, ..)| s == src)
+            .map(|(_, d, _, conf)| (d, conf))
+            .collect()
+    }
+
+    fn qualified_call_fixture() -> Vec<(&'static str, &'static str)> {
+        vec![
+            // The reported shape: one crate checked out twice, each copy calls its own module.
+            (
+                "a/omnia-bin/src/lib.rs",
+                "pub mod policy;\npub mod manager;\n",
+            ),
+            (
+                "a/omnia-bin/src/policy.rs",
+                "pub fn validate(root: &str) -> u8 { 1 }\npub fn other() {}\n",
+            ),
+            (
+                "a/omnia-bin/src/manager.rs",
+                "use crate::policy::other as renamed;\npub fn digest() { crate::policy::validate(\"x\"); renamed(); std::fs::read(\"p\"); }\n",
+            ),
+            (
+                "b/omnia-bin/src/lib.rs",
+                "pub mod policy;\npub mod manager;\n",
+            ),
+            (
+                "b/omnia-bin/src/policy.rs",
+                "pub fn validate(root: &str) -> u8 { 1 }\n",
+            ),
+            (
+                "b/omnia-bin/src/manager.rs",
+                "pub fn digest() { crate::policy::validate(\"y\"); }\n",
+            ),
+            // A local module that must not capture `std::fs::read`.
+            ("a/omnia-bin/src/fs.rs", "pub fn read(p: &str) {}\n"),
+            (
+                "a/omnia-bin/src/ty.rs",
+                "pub struct Foo;\nimpl Foo {\n    pub fn new() -> Self { Self::build() }\n    fn build() -> Self { Foo }\n    pub fn run(&self) { self.step(); Foo::build(); }\n    fn step(&self) {}\n}\npub struct Bar;\nimpl Bar {\n    fn build() -> Self { Bar }\n    fn step(&self) {}\n}\n",
+            ),
+            (
+                "py/app/main.py",
+                "from app.text import clean as c\nimport app.text as tx\n\nclass K:\n    def run(self):\n        self.step()\n        c()\n        tx.clean()\n    def step(self):\n        pass\n",
+            ),
+            ("py/app/text.py", "def clean():\n    pass\n"),
+            ("py/other/text.py", "def clean():\n    pass\n"),
+            (
+                "ts/src/a.ts",
+                "import { trim as t } from './util/str';\nimport * as ns from './util/str';\nexport function run() { t(); ns.trim(); lodash.trim(); }\n",
+            ),
+            ("ts/src/util/str.ts", "export function trim() {}\n"),
+            ("ts/src/other/str.ts", "export function trim() {}\n"),
+        ]
+    }
+
+    #[test]
+    fn qualified_alias_and_owner_calls_resolve_in_every_language() {
+        let (dir, cfg, mut store) = project(&qualified_call_fixture());
+        catch_up(&cfg, &mut store).unwrap();
+
+        let only = |src: &str, dst: &str| {
+            let got: Vec<String> = callees_of(&store, src)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect();
+            assert!(
+                got.iter().any(|d| d == dst),
+                "{src} -> {dst} missing in {got:?}"
+            );
+        };
+        let never = |src: &str, dst: &str| {
+            let got: Vec<String> = callees_of(&store, src)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect();
+            assert!(
+                !got.iter().any(|d| d == dst),
+                "{src} -> {dst} must not exist: {got:?}"
+            );
+        };
+        // Rust: the copy in the caller's crate, through a path and through a `use` alias.
+        only(
+            "a/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/policy.rs::validate",
+        );
+        only(
+            "a/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/policy.rs::other",
+        );
+        only(
+            "b/omnia-bin/src/manager.rs::digest",
+            "b/omnia-bin/src/policy.rs::validate",
+        );
+        never(
+            "a/omnia-bin/src/manager.rs::digest",
+            "b/omnia-bin/src/policy.rs::validate",
+        );
+        never(
+            "b/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/policy.rs::validate",
+        );
+        never(
+            "a/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/fs.rs::read",
+        );
+        // Rust: `Self::f`, `self.f` and `Type::f` bind the enclosing type, never the other type.
+        only("a/omnia-bin/src/ty.rs::new", "a/omnia-bin/src/ty.rs::build");
+        only("a/omnia-bin/src/ty.rs::run", "a/omnia-bin/src/ty.rs::step");
+        only("a/omnia-bin/src/ty.rs::run", "a/omnia-bin/src/ty.rs::build");
+        assert_eq!(
+            callees_of(&store, "a/omnia-bin/src/ty.rs::run").len(),
+            2,
+            "step and build of Foo only, not Bar's: {:?}",
+            callees_of(&store, "a/omnia-bin/src/ty.rs::run")
+        );
+        // Python: `from x import y as z`, `import x as m; m.f()` and `self.f()`.
+        only("py/app/main.py::run", "py/app/text.py::clean");
+        never("py/app/main.py::run", "py/other/text.py::clean");
+        only("py/app/main.py::run", "py/app/main.py::step");
+        // TS: `import {a as b}`, `import * as ns`, and an external package stays unlinked.
+        only("ts/src/a.ts::run", "ts/src/util/str.ts::trim");
+        never("ts/src/a.ts::run", "ts/src/other/str.ts::trim");
+        assert_matches_full_recompute(dir.path(), &store, "initial");
+    }
+
+    #[test]
+    fn qualified_resolution_scoped_equals_a_full_recompute() {
+        let (dir, cfg, mut store) = project(&qualified_call_fixture());
+        catch_up(&cfg, &mut store).unwrap();
+        let root = dir.path();
+        let w = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let steps: Vec<(&str, Box<dyn Fn()>, Vec<&str>)> = vec![
+            (
+                "a second module of the same name makes the path ambiguous",
+                Box::new(|| {
+                    w(
+                        "a/omnia-bin/src/x/policy.rs",
+                        "pub fn validate(root: &str) -> u8 { 2 }\n",
+                    );
+                    w(
+                        "a/omnia-bin/src/manager.rs",
+                        "pub fn digest() { policy::validate(\"x\"); }\n",
+                    );
+                }),
+                vec!["a/omnia-bin/src/x/policy.rs", "a/omnia-bin/src/manager.rs"],
+            ),
+            (
+                "the import alias is repointed",
+                Box::new(|| {
+                    w(
+                        "py/app/main.py",
+                        "from other.text import clean as c\n\ndef run():\n    c()\n",
+                    )
+                }),
+                vec!["py/app/main.py"],
+            ),
+            (
+                "a module moves to another path",
+                Box::new(|| {
+                    std::fs::remove_file(root.join("ts/src/util/str.ts")).unwrap();
+                    w("ts/src/util/text.ts", "export function trim() {}\n");
+                }),
+                vec!["ts/src/util/str.ts", "ts/src/util/text.ts"],
+            ),
+            (
+                "the owner type changes under an unchanged caller",
+                Box::new(|| {
+                    w(
+                        "a/omnia-bin/src/ty.rs",
+                        "pub struct Foo;\nimpl Foo {\n    pub fn run(&self) { self.step(); }\n}\npub struct Bar;\nimpl Bar {\n    fn step(&self) {}\n}\n",
+                    )
+                }),
+                vec!["a/omnia-bin/src/ty.rs"],
+            ),
+            (
+                "a deleted definition",
+                Box::new(|| std::fs::remove_file(root.join("py/app/text.py")).unwrap()),
+                vec!["py/app/text.py"],
             ),
         ];
         for (name, edit, paths) in steps {

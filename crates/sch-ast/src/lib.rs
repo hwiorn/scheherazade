@@ -1,3 +1,4 @@
+mod calls;
 pub mod dynamic;
 pub mod routes;
 pub mod xlang;
@@ -79,6 +80,7 @@ pub fn extract_file(
             let mut symbols = Vec::new();
             let mut edge_hints = Vec::new();
             let mut seen_edges = HashSet::new();
+            let imports = calls::collect_imports(lang, tree.root_node(), source.as_bytes());
             walk_node(
                 tree.root_node(),
                 source.as_bytes(),
@@ -87,6 +89,7 @@ pub fn extract_file(
                 lang,
                 deprioritize_weight,
                 None,
+                &imports,
                 &mut symbols,
                 &mut edge_hints,
                 &mut seen_edges,
@@ -130,6 +133,7 @@ fn walk_node(
     lang: &str,
     deprioritize_weight: f64,
     enclosing_fn: Option<&str>,
+    imports: &calls::ImportMap,
     symbols: &mut Vec<SymbolRecord>,
     edge_hints: &mut Vec<ExtractedEdgeHint>,
     seen_edges: &mut HashSet<(String, String)>,
@@ -182,7 +186,7 @@ fn walk_node(
                 | "function_call"
                 | "function_call_expression"
         )
-        && let Some(callee) = extract_callee_name(node, src)
+        && let Some(callee) = call_callee(lang, node, src, imports)
         && callee != *caller
         && !is_generic_stdlib_callee(&callee)
         && seen_edges.insert((caller.clone(), callee.clone()))
@@ -204,6 +208,7 @@ fn walk_node(
             lang,
             deprioritize_weight,
             current_enclosing.as_deref(),
+            imports,
             symbols,
             edge_hints,
             seen_edges,
@@ -367,6 +372,25 @@ fn classify_symbol_node(node: Node<'_>, src: &[u8], lang: &str) -> Option<(&'sta
 
 fn is_valid_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The hint target of a call: the qualified form for the languages whose imports are
+/// resolved (none for a call that cannot be resolved by design), otherwise, or when the callee
+/// has an unread shape, the plain callee name.
+fn call_callee(
+    lang: &str,
+    node: Node<'_>,
+    src: &[u8],
+    imports: &calls::ImportMap,
+) -> Option<String> {
+    if calls::handles(lang) {
+        match calls::call_target(lang, node, src, imports) {
+            calls::Target::Hint(target) => return Some(target),
+            calls::Target::Unresolvable => return None,
+            calls::Target::Unread => {}
+        }
+    }
+    extract_callee_name(node, src)
 }
 
 fn extract_callee_name(node: Node<'_>, src: &[u8]) -> Option<String> {
@@ -662,6 +686,7 @@ pub fn runner() -> i32 {
                 "c",
                 1.0,
                 None,
+                &calls::ImportMap::default(),
                 &mut symbols,
                 &mut edges,
                 &mut seen,
@@ -694,6 +719,7 @@ pub fn runner() -> i32 {
                 "java",
                 1.0,
                 None,
+                &calls::ImportMap::default(),
                 &mut symbols,
                 &mut edges,
                 &mut seen,
@@ -727,6 +753,7 @@ pub fn runner() -> i32 {
                 "lua",
                 1.0,
                 None,
+                &calls::ImportMap::default(),
                 &mut symbols,
                 &mut edges,
                 &mut seen,
