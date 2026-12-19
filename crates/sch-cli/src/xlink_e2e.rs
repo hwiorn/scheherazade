@@ -599,6 +599,40 @@ fn events_link_subscribers_to_publishers_of_the_same_literal_topic() {
 }
 
 #[test]
+fn go_events_read_the_argument_slot_the_client_uses_and_kafka_literals() {
+    let (_dir, store) = indexed(&[
+        (
+            "events/pub.go",
+            "package events\n\nfunc pubAmqp(ch *Channel) {\n\tch.Publish(\"exch\", \"rk.go\", false, false, msg)\n}\n\n\
+             func pubKafka() {\n\tm := kafka.Message{Topic: \"k.topic\", Value: v}\n\t_ = m\n}\n\n\
+             func pubExpvar() {\n\texpvar.Publish(\"metric.x\", v)\n}\n\n\
+             func pubConcat(nc *Conn, id string) {\n\tnc.Publish(\"a.\"+id, d)\n}\n\n\
+             func pubCommented(nc *Conn) {\n\t// nc.Publish(\"gone.topic\", d)\n}\n",
+        ),
+        (
+            "events/sub.go",
+            "package events\n\nfunc goSub() {\n\tr := kafka.ReaderConfig{GroupTopics: []string{\"k.topic\"}}\n\t_ = r\n}\n",
+        ),
+        (
+            "events/sub.py",
+            "def on_rk(c):\n    c.subscribe(['rk.go'])\n\ndef on_exch(c):\n    c.subscribe('exch')\n\ndef on_gone(c):\n    c.subscribe('gone.topic')\n",
+        ),
+        (
+            "events/sub.ts",
+            "function onKafka(c) { c.subscribe('k.topic'); }\nfunction onMetric(c) { c.subscribe('metric.x'); }\nfunction onDyn(c) { c.subscribe('a.'); }\n",
+        ),
+    ]);
+    assert_eq!(
+        pairs(&store, "event_link"),
+        vec![
+            pair("goSub", "pubKafka"),
+            pair("onKafka", "pubKafka"),
+            pair("on_rk", "pubAmqp"),
+        ]
+    );
+}
+
+#[test]
 fn events_with_computed_commented_or_url_topics_do_not_link() {
     let (_dir, store) = indexed(EVENT_FILES);
     let links = pairs(&store, "event_link");

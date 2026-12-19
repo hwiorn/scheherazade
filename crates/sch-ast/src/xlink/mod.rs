@@ -148,7 +148,7 @@ mod robustness {
     /// One representative source per language the extractors read. A multi-byte character
     /// inserted at every char boundary puts every cut and window of the byte-index code on every
     /// possible alignment; none may panic, because a panic in one file stops the whole sync.
-    const SOURCES: [(&str, &str, &str); 9] = [
+    const SOURCES: [(&str, &str, &str); 10] = [
         (
             "typescript",
             "a.ts",
@@ -178,6 +178,11 @@ mod robustness {
             "ruby",
             "i.rb",
             "# graphql\nrequire 'grpc'\nclass Types::QueryType < Types::Base\n  def user_list\n  end\nend\nstub = Demo::Greeter::Stub.new('x')\n",
+        ),
+        (
+            "go",
+            "j.go",
+            "package events\nfunc pub(ch *Channel, nc *Conn) {\n\tch.Publish(\"ex\", \"rk\", false, false, msg) // 가\n\tnc.Publish(ctx, `t.é`, d)\n\tm := kafka.ReaderConfig{GroupTopics: []string{\"g😀\"}, Topic: \"t\"}\n\t/* nc.Subscribe(\"x\", cb) */\n}\n",
         ),
         (
             "proto",
