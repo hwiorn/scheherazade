@@ -171,7 +171,25 @@ Each project keeps its own index. To see calls that cross repositories (an HTTP 
 {"siblings": [{"name": "orders-service", "root": "../orders-service"}]}
 ```
 
-`explore` and `analyze_impact` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only, and what linking reads from it is kept in memory only until the sibling is indexed again, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions. The siblings' contracts, facts, calls and routes are read once per sibling index and kept in memory (at most 16 siblings) until the sibling is written again; the first query after a re-index pays the read, whose cost grows with the sibling's size. This project's own side is still read on every call.
+`explore`, `analyze_impact` and `find_referencing_symbols` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only, and what linking reads from it is kept in memory only until the sibling is indexed again, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions. The siblings' contracts, facts, calls and routes are read once per sibling index and kept in memory (at most 16 siblings) until the sibling is written again; the first query after a re-index pays the read, whose cost grows with the sibling's size. This project's own side is still read on every call.
+
+#### Plain symbol references across repositories
+
+Besides contracts, a call that names a module of a sibling links to the definition that module holds: `cross-repo -> sibling:path:line name [symbol_ref, 0.90] (billing.core#charge)`, and the same pair read from the other end (`cross-repo <- caller`) for the symbol being called. Nothing is stored, and the sibling is asked only for the one name, so a query stays cheap however large the sibling is.
+
+Ported from Auryn's linkage key resolution (ADR 0004 decisions 2, 3 and 6; `reconcile_linkages` in `linkage.py`, MIT). What follows from it:
+
+- **Local first.** A call this project resolves itself, or whose module it defines itself, is never offered to a sibling.
+- **A key is a module and a name, never a bare name.** `new`, `get`, `init`, a call on a variable, `Class.method` without a module, a relative import, a standard-library module and any single-part Python module never link. A class member links only through its class; a free function never binds a method.
+- **Exact match.** Python: `from billing.core import charge` (also `import billing.core as bc; bc.charge()`) reaches `billing/core.py`, or a file whose module path merely ends in `billing.core` (`packages/x/src/billing/core.py`, shown with confidence 0.75) only when it is the one such file. Rust: `ledger::billing::charge` reaches `pub fn charge` in the module `billing` of the crate directory `ledger` (confidence 0.90), not through a re-export, not in `tests/`.
+- **Only what a sibling exports.** Private names (`_helper`), test symbols and Rust items without a plain `pub` are never a target.
+- **Two definitions are never merged.** When more than one definition fits (two siblings, or two in one), nothing links and the output says `cross-repo unlinked [symbol_ref] ...: 2 definitions fit this reference, in a, b`.
+
+Not linked, because the index has no reference for them: TypeScript and JavaScript (a package name is not a path in the sibling), Go, Java and the other languages, Rust items re-exported at a crate root, and a Rust sibling that is a single crate at the repository root (its crate name is in `Cargo.toml`, which is not indexed). Auryn does not link them either.
+
+Which tools show cross-repository lines: `explore` (each shown symbol), `analyze_impact` (the `cross_repo` field), and `find_referencing_symbols` (for the symbol at the position). `find_symbol`, `get_symbols_overview`, `find_code`, `read_ranges` and `search_documents` list or read code and have no per-symbol answer about who depends on what, so they show none.
+
+`edge_types` accepts `symbol_ref` besides the stored kinds, and selects the cross-repository links by kind too: `edge_types=symbol_ref` lists only these links (and no local edges), `edge_types=calls` hides every cross-repository link.
 
 #### Which siblings may be linked (the allowlist)
 
