@@ -5,8 +5,10 @@
 //! they match on. Contract definitions become symbols (`table`, `rpc`, `graphql_field`), the
 //! using side becomes `xlink_fact` edge hints attributed to the enclosing symbol.
 
+mod grpc;
 mod mask;
 mod orm;
+mod proto;
 mod sql;
 
 use crate::ExtractedEdgeHint;
@@ -33,9 +35,18 @@ pub fn extract(
             file_id,
             deprioritize_weight,
         )),
-        ("python", Some(root)) => hints.extend(orm::sqlalchemy_facts(root, source, symbols)),
+        ("proto", _) => new_symbols.extend(proto::rpc_symbols(
+            rel_path,
+            source,
+            file_id,
+            deprioritize_weight,
+        )),
         _ => {}
     }
+    if let ("python", Some(root)) = (lang, root) {
+        hints.extend(orm::sqlalchemy_facts(root, source, symbols));
+    }
+    hints.extend(grpc::facts(lang, source, symbols));
     (new_symbols, hints)
 }
 

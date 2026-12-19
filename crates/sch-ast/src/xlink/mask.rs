@@ -5,8 +5,10 @@
 pub(crate) struct Syntax {
     pub line_comments: &'static [&'static str],
     pub block_comments: bool,
-    /// `'...'` with `''` as the escape (SQL); otherwise strings are not blanked.
-    pub sql_strings: bool,
+    /// Quote bytes that open a string literal to blank (none: strings are left alone).
+    pub quotes: &'static [u8],
+    /// A backslash escapes the next byte inside a string; otherwise a doubled quote does (SQL).
+    pub backslash_escapes: bool,
     /// `$tag$ ... $tag$` (PostgreSQL function bodies).
     pub dollar_quotes: bool,
 }
@@ -14,8 +16,35 @@ pub(crate) struct Syntax {
 pub(crate) const SQL: Syntax = Syntax {
     line_comments: &["--"],
     block_comments: true,
-    sql_strings: true,
+    quotes: b"'",
+    backslash_escapes: false,
     dollar_quotes: true,
+};
+
+pub(crate) const PROTO: Syntax = Syntax {
+    line_comments: &["//"],
+    block_comments: true,
+    quotes: b"\"'",
+    backslash_escapes: true,
+    dollar_quotes: false,
+};
+
+/// Line and block comments of the C-like languages; strings are kept.
+pub(crate) const C_LIKE: Syntax = Syntax {
+    line_comments: &["//"],
+    block_comments: true,
+    quotes: b"",
+    backslash_escapes: false,
+    dollar_quotes: false,
+};
+
+/// `#` comments (Python, Ruby); strings are kept.
+pub(crate) const HASH: Syntax = Syntax {
+    line_comments: &["#"],
+    block_comments: false,
+    quotes: b"",
+    backslash_escapes: false,
+    dollar_quotes: false,
 };
 
 pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
@@ -45,11 +74,16 @@ pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
             let end = find(bytes, i + 2, b"*/").map_or(bytes.len(), |p| p + 2);
             blank(&mut out, i, end);
             i = end;
-        } else if syntax.sql_strings && bytes[i] == b'\'' {
+        } else if syntax.quotes.contains(&bytes[i]) {
+            let quote = bytes[i];
             let mut j = i + 1;
             while j < bytes.len() {
-                if bytes[j] == b'\'' {
-                    if bytes.get(j + 1) == Some(&b'\'') {
+                if syntax.backslash_escapes && bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote {
+                    if !syntax.backslash_escapes && bytes.get(j + 1) == Some(&quote) {
                         j += 2;
                         continue;
                     }
@@ -58,8 +92,9 @@ pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
                 }
                 j += 1;
             }
-            blank(&mut out, i, j.min(bytes.len()));
-            i = j;
+            let end = j.min(bytes.len());
+            blank(&mut out, i, end);
+            i = end;
         } else if syntax.dollar_quotes && bytes[i] == b'$' {
             match dollar_tag_end(bytes, i) {
                 Some(open_end) => {
@@ -104,6 +139,12 @@ mod tests {
         assert_eq!(m.len(), src.len());
         assert_eq!(m.split_whitespace().collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(m.matches('\n').count(), src.matches('\n').count());
+    }
+
+    #[test]
+    fn proto_strings_honour_backslash_escapes_and_hold_braces_and_slashes() {
+        let m = mask("a \"x // } \\\" y\" b // c\nd", &PROTO);
+        assert_eq!(m.split_whitespace().collect::<Vec<_>>(), ["a", "b", "d"]);
     }
 
     #[test]

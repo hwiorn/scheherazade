@@ -6,16 +6,23 @@
 
 use crate::xlang::LinkStatus;
 use anyhow::Result;
-use sch_core::xlink::{FAMILY_ORM_MODEL, TABLE_KIND};
+use sch_core::xlink::{
+    FAMILY_GRPC_CLIENT, FAMILY_GRPC_SERVER, FAMILY_ORM_MODEL, RPC_KIND, TABLE_KIND,
+    normalize_rpc_method, service_candidates,
+};
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::{Store, XlinkFact};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A model whose `__tablename__` equals a table name character for character.
 pub const ORM_EXACT_CONFIDENCE: f64 = 0.95;
 /// A model whose table name equals one only when case is ignored (Auryn's lenient fold for a
 /// dialect it does not know, `packages/orm/.../stitch.py` L124-162).
 pub const ORM_FOLDED_CONFIDENCE: f64 = 0.7;
+/// A gRPC link where the method is spelled exactly as in the `.proto`.
+pub const GRPC_EXACT_CONFIDENCE: f64 = 0.9;
+/// A gRPC link where only the spelling convention differs (`say_hello` for `SayHello`).
+pub const GRPC_NORMALIZED_CONFIDENCE: f64 = 0.8;
 
 /// What became of one fact.
 #[derive(Debug, Clone)]
@@ -107,6 +114,181 @@ pub fn link_facts(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
         if fact.family == FAMILY_ORM_MODEL {
             out.extend(link_orm(fact, &tables));
         }
+    }
+    out.extend(link_grpc(syms, facts));
+    out
+}
+
+/// One `rpc` symbol, `pkg.Service/Method`, taken apart.
+struct Rpc<'a> {
+    sym: &'a SymbolRecord,
+    /// `pkg.Service`
+    service: &'a str,
+    /// `Service`
+    short: &'a str,
+    method: &'a str,
+}
+
+fn parse_rpc(sym: &SymbolRecord) -> Option<Rpc<'_>> {
+    let (service, method) = sym.name.split_once('/')?;
+    let short = service.rsplit('.').next().unwrap_or(service);
+    Some(Rpc {
+        sym,
+        service,
+        short,
+        method,
+    })
+}
+
+fn grpc_confidence(written: &str, method: &str) -> (f64, EdgeProvenance) {
+    if written == method {
+        (GRPC_EXACT_CONFIDENCE, EdgeProvenance::Extracted)
+    } else {
+        (GRPC_NORMALIZED_CONFIDENCE, EdgeProvenance::Inferred)
+    }
+}
+
+/// Port of Auryn's gRPC stitch (`packages/grpc/.../stitch.py`): a handler is bound through the
+/// service its base names (`_stitch_servers` L180-290) and a client through the service its
+/// stub names (`_stitch_clients` L293-325), methods compared in the normalised spelling
+/// (`_norm_method` L386-390). Auryn links a service name found in two packages to both; here
+/// such a link stays unresolved, the code does not say which package it means.
+fn link_grpc(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
+    let rpcs: Vec<Rpc<'_>> = syms
+        .iter()
+        .filter(|s| s.kind == RPC_KIND)
+        .filter_map(parse_rpc)
+        .collect();
+    if rpcs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // rpc symbol id -> handlers bound to it, with the confidence of each binding.
+    let mut handlers: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+    for fact in facts.iter().filter(|f| f.family == FAMILY_GRPC_SERVER) {
+        let Some(base) = fact.parts.first() else {
+            continue;
+        };
+        let wanted = normalize_rpc_method(&fact.src_name);
+        let Some(candidates) = service_candidates(base)
+            .into_iter()
+            .map(|c| {
+                rpcs.iter()
+                    .filter(|r| r.short == c && normalize_rpc_method(r.method) == wanted)
+                    .collect::<Vec<_>>()
+            })
+            .find(|m| !m.is_empty())
+        else {
+            continue;
+        };
+        let services: BTreeSet<&str> = candidates.iter().map(|r| r.service).collect();
+        let subject = format!("handler {} of {base}", fact.src_name);
+        if services.len() > 1 {
+            out.push(outcome(
+                fact,
+                EdgeKind::GrpcLink,
+                subject,
+                LinkStatus::Ambiguous,
+                Some(format!(
+                    "service is defined as {}",
+                    services.into_iter().collect::<Vec<_>>().join(", ")
+                )),
+                0.0,
+                Vec::new(),
+            ));
+            continue;
+        }
+        let rpc = candidates[0];
+        let (confidence, provenance) = grpc_confidence(&fact.src_name, rpc.method);
+        handlers
+            .entry(rpc.sym.id)
+            .or_default()
+            .push((fact.src_symbol_id, confidence));
+        out.push(outcome(
+            fact,
+            EdgeKind::GrpcLink,
+            subject,
+            LinkStatus::Resolved,
+            None,
+            confidence,
+            vec![edge(
+                rpc.sym.id,
+                fact.src_symbol_id,
+                EdgeKind::GrpcLink,
+                provenance,
+                confidence,
+            )],
+        ));
+    }
+    // One outcome per (client function, called name): the same name reaching two stubs of
+    // different packages cannot be told apart.
+    let mut calls: BTreeMap<(i64, &str), (&XlinkFact, Vec<(&str, &Rpc<'_>)>)> = BTreeMap::new();
+    for fact in facts.iter().filter(|f| f.family == FAMILY_GRPC_CLIENT) {
+        let Some((service, called)) = fact.parts.split_first() else {
+            continue;
+        };
+        for name in called {
+            let wanted = normalize_rpc_method(name);
+            let hits: Vec<(&str, &Rpc<'_>)> = rpcs
+                .iter()
+                .filter(|r| r.short == service && normalize_rpc_method(r.method) == wanted)
+                .map(|r| (name.as_str(), r))
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            calls
+                .entry((fact.src_symbol_id, name.as_str()))
+                .or_insert_with(|| (fact, Vec::new()))
+                .1
+                .extend(hits);
+        }
+    }
+    for ((client, name), (fact, hits)) in calls {
+        let services: BTreeSet<&str> = hits.iter().map(|(_, r)| r.service).collect();
+        let subject = format!("client {} calls {name}", fact.src_name);
+        if services.len() > 1 {
+            out.push(outcome(
+                fact,
+                EdgeKind::GrpcLink,
+                subject,
+                LinkStatus::Ambiguous,
+                Some(format!(
+                    "{name} is an rpc of {}",
+                    services.into_iter().collect::<Vec<_>>().join(", ")
+                )),
+                0.0,
+                Vec::new(),
+            ));
+            continue;
+        }
+        let (written, rpc) = hits[0];
+        let (confidence, provenance) = grpc_confidence(written, rpc.method);
+        let mut edges = vec![edge(
+            client,
+            rpc.sym.id,
+            EdgeKind::GrpcLink,
+            provenance,
+            confidence,
+        )];
+        for (handler, handler_conf) in handlers.get(&rpc.sym.id).into_iter().flatten() {
+            edges.push(edge(
+                client,
+                *handler,
+                EdgeKind::GrpcLink,
+                provenance,
+                confidence.min(*handler_conf),
+            ));
+        }
+        out.push(outcome(
+            fact,
+            EdgeKind::GrpcLink,
+            subject,
+            LinkStatus::Resolved,
+            None,
+            confidence,
+            edges,
+        ));
     }
     out
 }
@@ -291,5 +473,77 @@ mod tests {
         let o = orm(&[(1, "users"), (2, "users")], "users");
         assert_eq!(o.status, LinkStatus::Resolved);
         assert_eq!(o.edges.len(), 2);
+    }
+
+    fn rpc_sym(id: i64, name: &str) -> SymbolRecord {
+        sym(id, name, RPC_KIND, "a.proto")
+    }
+
+    fn client(id: i64, service: &str, calls: &[&str]) -> XlinkFact {
+        let mut parts = vec![service];
+        parts.extend_from_slice(calls);
+        fact(id, "fn_c", FAMILY_GRPC_CLIENT, &parts)
+    }
+
+    fn server(id: i64, method: &str, base: &str) -> XlinkFact {
+        fact(id, method, FAMILY_GRPC_SERVER, &[base])
+    }
+
+    fn dsts(o: &[Outcome]) -> Vec<(i64, i64)> {
+        let mut v: Vec<(i64, i64)> = o
+            .iter()
+            .flat_map(|o| o.edges.iter().map(|e| (e.src_id, e.dst_id)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn grpc_client_reaches_the_rpc_and_the_handler_bound_to_it() {
+        let syms = [
+            rpc_sym(1, "p.Greeter/SayHello"),
+            rpc_sym(2, "p.Other/SayHello"),
+        ];
+        let facts = [
+            client(10, "Greeter", &["say_hello", "close"]),
+            server(20, "SayHello", "pb.GreeterServicer"),
+        ];
+        let out = link_grpc(&syms, &facts);
+        assert_eq!(dsts(&out), vec![(1, 20), (10, 1), (10, 20)]);
+        let c = out
+            .iter()
+            .find(|o| o.subject.starts_with("client"))
+            .unwrap();
+        assert_eq!(c.confidence, GRPC_NORMALIZED_CONFIDENCE);
+        assert_eq!(c.edges[0].provenance, EdgeProvenance::Inferred);
+        let h = out
+            .iter()
+            .find(|o| o.subject.starts_with("handler"))
+            .unwrap();
+        assert_eq!(h.confidence, GRPC_EXACT_CONFIDENCE);
+    }
+
+    #[test]
+    fn grpc_service_in_two_packages_leaves_client_and_handler_unlinked_with_a_reason() {
+        let syms = [rpc_sym(1, "a.G/Go"), rpc_sym(2, "b.G/Go")];
+        let facts = [client(10, "G", &["Go"]), server(20, "Go", "GServicer")];
+        let out = link_grpc(&syms, &facts);
+        assert!(dsts(&out).is_empty());
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|o| o.status == LinkStatus::Ambiguous));
+        assert!(out[0].reason.as_ref().unwrap().contains("a.G, b.G"));
+    }
+
+    #[test]
+    fn grpc_facts_naming_no_known_service_or_method_make_no_outcome() {
+        let syms = [rpc_sym(1, "p.Greeter/SayHello")];
+        let facts = [
+            client(10, "Http", &["say_hello"]),
+            client(11, "Greeter", &["close"]),
+            server(20, "SayHello", "Display"),
+            server(21, "other", "GreeterServicer"),
+        ];
+        assert!(link_grpc(&syms, &facts).is_empty());
+        assert!(link_grpc(&[], &facts).is_empty());
     }
 }

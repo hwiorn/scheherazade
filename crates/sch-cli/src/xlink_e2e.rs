@@ -141,3 +141,165 @@ fn orm_sql_table_symbols_are_searchable() {
     assert_eq!(hit[0].kind, "table");
     assert_eq!(hit[0].file_path, "db/schema.sql");
 }
+
+// ---- gRPC client / .proto service / server handler ------------------------------------------
+
+const PROTO: (&str, &str) = (
+    "proto/greeter.proto",
+    "syntax = \"proto3\";\n\
+     package demo.v1;\n\
+     // service Fake { rpc Nope (A) returns (B); }\n\
+     service Greeter {\n\
+       rpc SayHello (HelloRequest) returns (HelloReply);\n\
+       rpc Chat (stream Msg) returns (stream Msg) { option (x) = { y: \"}\" }; }\n\
+     }\n\
+     service Other {\n\
+       rpc SayHello (A) returns (B);\n\
+     }\n",
+);
+
+const GRPC_CLIENTS: &[(&str, &str)] = &[
+    (
+        "clients/client.py",
+        "import greeter_pb2_grpc\n\n\
+         def greet_py(channel):\n    stub = greeter_pb2_grpc.GreeterStub(channel)\n    return stub.SayHello(req)\n\n\
+         def look_alike_stub(channel):\n    stub = GreeterStubby(channel)\n    return stub.SayHello(req)\n\n\
+         def no_stub(thing):\n    return thing.SayHello(1)\n",
+    ),
+    (
+        "clients/client.rs",
+        "use tonic::transport::Channel;\n\
+         async fn greet_rs() {\n    let mut client = GreeterClient::connect(\"http://x\").await.unwrap();\n    client.say_hello(r).await;\n}\n\
+         async fn http_rs() {\n    let c = HttpClient::new();\n    c.say_hello(r);\n}\n",
+    ),
+    (
+        "clients/client.ts",
+        "import * as grpc from '@grpc/grpc-js';\n\
+         function greetTs() {\n  const client = new GreeterClient(addr, creds);\n  client.sayHello(req, cb);\n}\n",
+    ),
+    (
+        "clients/client.rb",
+        "require 'greeter_services_pb'\n\
+         def greet_rb\n  stub = Demo::V1::Greeter::Stub.new(addr, :this_channel_is_insecure)\n  stub.say_hello(req)\nend\n",
+    ),
+];
+
+const GRPC_SERVERS: &[(&str, &str)] = &[
+    (
+        "servers/server.py",
+        "import greeter_pb2_grpc\n\n\
+         class GreeterImpl(greeter_pb2_grpc.GreeterServicer):\n    def SayHello(self, request, context):\n        pass\n",
+    ),
+    (
+        "servers/impostor.py",
+        "import grpc\n\nclass Impostor(object):\n    def SayHello(self, request, context):\n        pass\n",
+    ),
+    (
+        "servers/server.rs",
+        "use tonic::{Request, Response};\n\
+         struct MyGreeter;\n\
+         impl greeter_server::Greeter for MyGreeter {\n    async fn say_hello(&self, r: Request<X>) {}\n}\n\
+         impl std::fmt::Display for MyGreeter {\n    fn fmt(&self) {}\n}\n",
+    ),
+    (
+        "servers/server.rb",
+        "require 'greeter_services_pb'\n\
+         class RubyGreeter < Demo::V1::Greeter::Service\n  def say_hello(req, call)\n  end\nend\n",
+    ),
+    (
+        "servers/server.ts",
+        "import * as grpc from '@grpc/grpc-js';\n\
+         class TsGreeter implements GreeterServer {\n  sayHello(call, cb) {}\n}\n",
+    ),
+];
+
+fn project_with(base: &[(&str, &str)], more: &[(&str, &str)]) -> (tempfile::TempDir, Store) {
+    let mut files = base.to_vec();
+    files.extend_from_slice(more);
+    indexed(&files)
+}
+
+#[test]
+fn grpc_clients_link_to_the_rpc_of_their_stub_and_through_it_to_the_handlers() {
+    let (_dir, store) = project_with(&[PROTO], &[GRPC_CLIENTS, GRPC_SERVERS].concat());
+    let calls = pairs(&store, "grpc_link");
+    for client in ["greet_py", "greet_rs", "greetTs", "greet_rb"] {
+        assert!(
+            calls.contains(&pair(client, "demo.v1.Greeter/SayHello")),
+            "{client} -> rpc missing in {calls:?}"
+        );
+    }
+    for (rpc_handler, label) in [
+        ("SayHello", "python"),
+        ("say_hello", "rust/ruby"),
+        ("sayHello", "ts"),
+    ] {
+        assert!(
+            calls.contains(&pair("demo.v1.Greeter/SayHello", rpc_handler)),
+            "rpc -> {label} handler {rpc_handler} missing in {calls:?}"
+        );
+    }
+    assert!(calls.contains(&pair("greet_py", "SayHello")), "{calls:?}");
+    assert!(calls.contains(&pair("greetTs", "sayHello")), "{calls:?}");
+}
+
+#[test]
+fn grpc_look_alikes_do_not_link() {
+    let (_dir, store) = project_with(&[PROTO], &[GRPC_CLIENTS, GRPC_SERVERS].concat());
+    let calls = pairs(&store, "grpc_link");
+    for src in ["look_alike_stub", "no_stub", "http_rs", "Impostor"] {
+        assert!(
+            calls.iter().all(|(a, b)| a != src && b != src),
+            "{src} must not link: {calls:?}"
+        );
+    }
+    assert!(
+        calls.iter().all(|(a, _)| a != "demo.v1.Other/SayHello"),
+        "Other service has no client or handler: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(_, b)| b == "fmt"),
+        "a std trait impl is not a handler: {calls:?}"
+    );
+}
+
+#[test]
+fn grpc_service_name_defined_in_two_packages_is_ambiguous_and_stays_unlinked() {
+    let (_dir, store) = indexed(&[
+        (
+            "proto/v1.proto",
+            "package a.v1;\nservice Greeter { rpc SayHello (A) returns (B); }\n",
+        ),
+        (
+            "proto/v2.proto",
+            "package a.v2;\nservice Greeter { rpc SayHello (A) returns (B); }\n",
+        ),
+        GRPC_CLIENTS[0],
+    ]);
+    let calls = pairs(&store, "grpc_link");
+    assert!(
+        calls.iter().all(|(a, _)| a != "greet_py"),
+        "ambiguous service must not link: {calls:?}"
+    );
+}
+
+#[test]
+fn grpc_proto_rpcs_are_symbols_named_by_package_service_and_method() {
+    let (_dir, store) = indexed(&[PROTO]);
+    let mut rpcs: Vec<String> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.kind == "rpc")
+        .map(|s| s.name)
+        .collect();
+    rpcs.sort();
+    assert_eq!(
+        rpcs,
+        [
+            "demo.v1.Greeter/Chat",
+            "demo.v1.Greeter/SayHello",
+            "demo.v1.Other/SayHello"
+        ]
+    );
+}
