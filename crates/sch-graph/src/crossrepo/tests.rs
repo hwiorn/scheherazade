@@ -141,6 +141,18 @@ fn an_http_call_links_to_the_route_and_handler_of_a_sibling() {
     assert!(report.unlinked.is_empty());
 }
 
+/// A sibling kept in the workspace cache is lent, not copied, for every query.
+#[test]
+fn borrowed_repositories_link_exactly_like_owned_ones() {
+    let mut client = repo("client");
+    client.call(10, "app/fetch.py", 7, "GET", "/users");
+    let server = server_with_users_route();
+    let borrowed = cross_links(&[&client, &server]);
+    let owned = cross_links(&[client, server]);
+    assert_eq!(borrowed, owned);
+    assert_eq!(borrowed.links.len(), 2);
+}
+
 #[test]
 fn the_server_side_sees_the_callers_in_the_sibling() {
     let mut client = repo("client");

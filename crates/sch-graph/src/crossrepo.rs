@@ -21,6 +21,7 @@ use crate::xlink::link_facts;
 use anyhow::Result;
 use sch_core::{EdgeKind, SymbolRecord};
 use sch_store::{HttpCallSite, RouteRecord, Store, XlinkFact};
+use std::borrow::Borrow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 
@@ -206,7 +207,7 @@ fn scoped(repo: &str, path: &str) -> String {
     format!("{repo}/{path}")
 }
 
-fn end(repos: &[RepoData], shifted: i64, line: Option<u32>) -> Option<CrossEnd> {
+fn end(repos: &[&RepoData], shifted: i64, line: Option<u32>) -> Option<CrossEnd> {
     let (idx, id) = split(shifted);
     let repo = repos.get(idx)?;
     let sym = repo.symbols.get(&id)?;
@@ -227,18 +228,20 @@ type FactKey = (i64, EdgeKind, String);
 
 /// Links `repos[0]` (the project queried) with its siblings. A fact or call that its own
 /// repository already links, or finds ambiguous, is left alone; only what stayed unlinked is
-/// offered to the other repositories.
-pub fn cross_links(repos: &[RepoData]) -> CrossReport {
+/// offered to the other repositories. The repositories are only read, so owned values and
+/// shared references (a sibling kept in a cache) both work and none is copied.
+pub fn cross_links<R: Borrow<RepoData>>(repos: &[R]) -> CrossReport {
     let mut report = CrossReport::default();
     if repos.len() < 2 {
         return report;
     }
-    link_contracts(repos, &mut report);
-    link_http(repos, &mut report);
+    let repos: Vec<&RepoData> = repos.iter().map(Borrow::borrow).collect();
+    link_contracts(&repos, &mut report);
+    link_http(&repos, &mut report);
     report
 }
 
-fn link_contracts(repos: &[RepoData], report: &mut CrossReport) {
+fn link_contracts(repos: &[&RepoData], report: &mut CrossReport) {
     let mut contracts = Vec::new();
     let mut facts = Vec::new();
     let mut settled: HashSet<FactKey> = HashSet::new();
@@ -348,7 +351,7 @@ fn link_contracts(repos: &[RepoData], report: &mut CrossReport) {
     }
 }
 
-fn link_http(repos: &[RepoData], report: &mut CrossReport) {
+fn link_http(repos: &[&RepoData], report: &mut CrossReport) {
     let mut pending = Vec::new();
     let mut routes = Vec::new();
     for (idx, repo) in repos.iter().enumerate() {

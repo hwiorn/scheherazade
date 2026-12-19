@@ -175,13 +175,9 @@ impl Workspace {
 
     /// Links the local project's symbols have into the siblings that can be read.
     fn report(&self, local: &Store, local_name: &str) -> Result<CrossReport> {
-        let mut repos =
-            vec![RepoData::load(local_name, local).context("reading this project's index")?];
-        repos.extend(
-            self.siblings
-                .iter()
-                .filter_map(|s| s.data.as_deref().cloned()),
-        );
+        let local = RepoData::load(local_name, local).context("reading this project's index")?;
+        let mut repos = vec![&local];
+        repos.extend(self.siblings.iter().filter_map(|s| s.data.as_deref()));
         Ok(cross_links(&repos))
     }
 }
