@@ -551,16 +551,10 @@ impl ResolutionIndex {
                     .collect()
             })
             .unwrap_or_default();
-        let local: Vec<i64> = methods
-            .iter()
-            .copied()
-            .filter(|id| self.file_of(*id) == h.file_path)
-            .collect();
-        let pool = if local.is_empty() { methods } else { local };
         // Without the receiver's type the name is all there is: a name that several types
         // define says nothing, so only a single definition becomes an (inferred) edge.
-        if pool.len() == 1 {
-            emit.candidates(pool, src_id, UNKNOWN_RECEIVER_UNIQUE, AMBIGUOUS);
+        if methods.len() == 1 {
+            emit.candidates(methods, src_id, UNKNOWN_RECEIVER_UNIQUE, AMBIGUOUS);
         }
     }
 

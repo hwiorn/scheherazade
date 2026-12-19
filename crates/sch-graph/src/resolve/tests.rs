@@ -323,6 +323,18 @@ fn an_unknown_receiver_method_stays_in_its_crate_and_out_of_test_helpers() {
     assert_eq!(dsts(&resolve(&syms, h(".step"))), vec![7]);
 }
 
+#[test]
+fn a_same_file_method_does_not_win_over_other_methods_of_the_name() {
+    let syms = vec![
+        func(1, "k/src/a.rs", "run", 1, 3),
+        sym(2, "k/src/a.rs", "Fake", "impl", 10, 20),
+        func(3, "k/src/a.rs", "translate", 11, 13),
+        sym(4, "k/src/real.rs", "Router", "impl", 1, 10),
+        func(5, "k/src/real.rs", "translate", 2, 4),
+    ];
+    assert!(resolve(&syms, hint("k/src/a.rs", "run", ".translate")).is_empty());
+}
+
 // ---- Python -------------------------------------------------------------------------
 
 #[test]
