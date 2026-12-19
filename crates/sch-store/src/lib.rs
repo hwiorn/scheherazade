@@ -388,15 +388,6 @@ impl Store {
                 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
                 CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_id);
 
-                CREATE TABLE IF NOT EXISTS edge_hints (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                    src_name TEXT NOT NULL,
-                    dst_name TEXT NOT NULL,
-                    kind TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_edge_hints_file ON edge_hints(file_id);
-
                 CREATE TABLE IF NOT EXISTS edges (
                     src_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
                     dst_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,

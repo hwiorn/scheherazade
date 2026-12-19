@@ -303,6 +303,21 @@ mod tests {
     }
 
     #[test]
+    fn a_second_connection_that_still_sees_version_zero_does_not_index_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        drop(Store::open(&db).unwrap());
+        // The window a concurrent opener can hit: the first connection has already turned
+        // `edge_hints` into a view, but the version stamp is not visible yet.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 0;")
+            .unwrap();
+        let reopened = Store::open(&db);
+        assert!(reopened.is_ok(), "{:?}", reopened.err());
+    }
+
+    #[test]
     fn hints_read_back_in_the_order_they_were_written_before_and_after_conversion() {
         let mut store = Store::open_in_memory().unwrap();
         let written = [
