@@ -78,7 +78,7 @@ fn resolve_allow_file(
 impl Allowlist {
     pub fn load(override_path: Option<&Path>) -> Allowlist {
         match allow_file_path(override_path) {
-            Ok(file) => Allowlist::read(&file),
+            Ok(file) => Allowlist::read(&file, dirs::home_dir().as_deref()),
             Err(why) => Allowlist {
                 file: None,
                 roots: Vec::new(),
@@ -88,7 +88,7 @@ impl Allowlist {
         }
     }
 
-    fn read(file: &Path) -> Allowlist {
+    fn read(file: &Path, home: Option<&Path>) -> Allowlist {
         let mut list = Allowlist {
             file: Some(file.to_path_buf()),
             roots: Vec::new(),
@@ -114,7 +114,7 @@ impl Allowlist {
             }
         };
         for entry in parsed.allowed_roots {
-            match usable_root(&entry) {
+            match usable_root(&entry, home) {
                 Ok(root) => list.roots.push(root),
                 Err(why) => list
                     .notes
@@ -164,15 +164,19 @@ impl Allowlist {
     }
 }
 
-fn usable_root(entry: &str) -> Result<PathBuf, String> {
+fn usable_root(entry: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     let path = Path::new(entry);
     if !path.is_absolute() {
         return Err("not an absolute path".into());
     }
-    match path.canonicalize() {
-        Ok(c) if c.is_dir() => Ok(c),
-        Ok(_) => Err("not a directory".into()),
-        Err(e) => Err(e.to_string()),
+    let canonical = match path.canonicalize() {
+        Ok(c) if c.is_dir() => c,
+        Ok(_) => return Err("not a directory".into()),
+        Err(e) => return Err(e.to_string()),
+    };
+    match too_wide(&canonical, home) {
+        Some(why) => Err(format!("refusing it: {why}")),
+        None => Ok(canonical),
     }
 }
 
@@ -225,7 +229,9 @@ fn allow_with_home(file: &Path, dir: &Path, home: Option<PathBuf>) -> Result<All
     if !canonical.is_dir() {
         bail!("{} is not a directory", canonical.display());
     }
-    refuse_too_wide(&canonical, home.as_deref())?;
+    if let Some(why) = too_wide(&canonical, home.as_deref()) {
+        bail!("refusing to allow {}: {why}", canonical.display());
+    }
     let mut entries = read_entries(file)?.unwrap_or_default();
     let text = canonical.to_string_lossy().into_owned();
     if entries.contains(&text) {
@@ -236,19 +242,39 @@ fn allow_with_home(file: &Path, dir: &Path, home: Option<PathBuf>) -> Result<All
     Ok(Allowed::Added(canonical))
 }
 
-/// `/`, the home directory and anything above it would hand over every project of the user.
-fn refuse_too_wide(canonical: &Path, home: Option<&Path>) -> Result<()> {
+/// Why `canonical` must not be a root, or `None`. `/`, the home directory and anything above it
+/// would hand over every project of the user; a directory every local user can write into lets
+/// another user plant a sibling project there that the list would then trust.
+fn too_wide(canonical: &Path, home: Option<&Path>) -> Option<String> {
     let home = home.and_then(|h| h.canonicalize().ok());
     let covers_home = home.as_ref().is_some_and(|h| h.starts_with(canonical));
     if canonical.parent().is_none() || covers_home {
-        bail!(
-            "refusing to allow {}: it contains your whole home directory, so it would let any \
-             project link to every other project of yours; allow the directory of the one \
-             project you trust (or a dedicated folder that holds only trusted projects)",
-            canonical.display()
+        return Some(
+            "it contains your whole home directory, so it would let any project link to every \
+             other project of yours; allow the directory of the one project you trust (or a \
+             dedicated folder that holds only trusted projects)"
+                .into(),
         );
     }
-    Ok(())
+    if world_writable(canonical) {
+        return Some(
+            "it is writable by every local user, so another user could plant a sibling project \
+             inside it; allow a directory only you can write to"
+                .into(),
+        );
+    }
+    None
+}
+
+#[cfg(unix)]
+fn world_writable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+}
+
+#[cfg(not(unix))]
+fn world_writable(_dir: &Path) -> bool {
+    false
 }
 
 /// Removes every entry of the file that names `dir`. Returns the entries removed.
@@ -519,7 +545,7 @@ mod tests {
             fs::create_dir_all(d).unwrap();
         }
         allow_with_home(&file, &allowed, None).unwrap();
-        let list = Allowlist::read(&file);
+        let list = Allowlist::read(&file, None);
         assert!(list.notes.is_empty() && list.exists());
         for ok in [&allowed, &inside] {
             assert!(list.permits(&ok.canonicalize().unwrap()), "{ok:?}");
@@ -532,7 +558,7 @@ mod tests {
 
     #[test]
     fn the_refusal_names_the_file_and_quotes_an_awkward_path() {
-        let list = Allowlist::read(Path::new("/nonexistent-dir/allowed-roots.json"));
+        let list = Allowlist::read(Path::new("/nonexistent-dir/allowed-roots.json"), None);
         let why = list.refusal(Path::new("/srv/my repos/it's"));
         assert!(
             why.contains("no allowlist at /nonexistent-dir/allowed-roots.json"),
@@ -543,5 +569,93 @@ mod tests {
             "{why}"
         );
         assert_eq!(shell_word(Path::new("/a/b-c_d.e")), "/a/b-c_d.e");
+    }
+
+    fn write_list(file: &Path, entries: &[&Path]) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let roots: Vec<String> = entries.iter().map(|e| e.display().to_string()).collect();
+        fs::write(
+            file,
+            serde_json::json!({ "allowed_roots": roots }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_hand_edited_list_naming_the_root_the_home_or_above_it_is_ignored_with_a_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = file_in(&tmp);
+        let home = tmp.path().join("users").join("me");
+        let projects = home.join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        let wide = [Path::new("/"), home.as_path(), home.parent().unwrap()];
+        let mut all = wide.to_vec();
+        all.push(&projects);
+        write_list(&file, &all);
+        let list = Allowlist::read(&file, Some(&home));
+        assert_eq!(list.roots(), [projects.canonicalize().unwrap()]);
+        assert_eq!(list.notes.len(), 3, "{:?}", list.notes);
+        for (note, entry) in list.notes.iter().zip(wide) {
+            assert!(note.starts_with("ignored allowlist entry "), "{note}");
+            assert!(
+                note.contains(&format!("{:?}", entry.display().to_string())),
+                "{note}"
+            );
+            assert!(note.contains("whole home directory"), "{note}");
+            assert!(!note.contains('\n'), "{note}");
+        }
+        assert!(!list.permits(&projects.join("..").canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    fn world_writable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_root_is_ignored_when_the_list_is_loaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = file_in(&tmp);
+        let open = tmp.path().join("shared");
+        let normal = tmp.path().join("mine");
+        world_writable(&open);
+        fs::create_dir_all(&normal).unwrap();
+        let group = tmp.path().join("team");
+        fs::create_dir_all(&group).unwrap();
+        fs::set_permissions(&group, std::os::unix::fs::PermissionsExt::from_mode(0o775)).unwrap();
+        write_list(&file, &[&open, &normal, &group]);
+        let list = Allowlist::read(&file, None);
+        assert_eq!(
+            list.roots(),
+            [
+                normal.canonicalize().unwrap(),
+                group.canonicalize().unwrap()
+            ]
+        );
+        assert_eq!(list.notes.len(), 1, "{:?}", list.notes);
+        assert!(list.notes[0].contains(&format!("{:?}", open.display().to_string())));
+        assert!(
+            list.notes[0].contains("writable by every local user"),
+            "{:?}",
+            list.notes
+        );
+        assert!(!list.permits(&open.canonicalize().unwrap().join("planted")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_refuses_a_world_writable_directory_and_names_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = file_in(&tmp);
+        let open = tmp.path().join("shared");
+        world_writable(&open);
+        let err = allow_with_home(&file, &open, None).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("refusing to allow"), "{text}");
+        assert!(text.contains("writable by every local user"), "{text}");
+        assert!(!file.exists());
     }
 }
