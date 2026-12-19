@@ -7,7 +7,7 @@
 //! an rpc is `_RPC` (L20-23) with optional `stream` on either side. Best effort, never fails.
 
 use super::mask::{PROTO, mask};
-use super::{definition_symbol, line_at};
+use super::{Definition, definition_symbol, line_at};
 use regex::Regex;
 use sch_core::SymbolRecord;
 use sch_core::xlink::RPC_KIND;
@@ -77,12 +77,14 @@ pub(super) fn rpc_symbols(
             out.push(definition_symbol(
                 file_id,
                 rel_path,
-                &format!("{qualified}/{}", method.as_str()),
-                RPC_KIND,
-                signature,
-                (start, end),
-                line_at(source, start),
                 weight,
+                Definition {
+                    name: &format!("{qualified}/{}", method.as_str()),
+                    kind: RPC_KIND,
+                    signature,
+                    span: (start, end),
+                    line: line_at(source, start),
+                },
             ));
         }
     }

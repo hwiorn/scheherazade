@@ -7,7 +7,7 @@
 //! commented out or quoted inside a function body defines nothing.
 
 use super::mask::{SQL, mask};
-use super::{definition_symbol, line_at};
+use super::{Definition, definition_symbol, line_at};
 use regex::Regex;
 use sch_core::SymbolRecord;
 use sch_core::xlink::TABLE_KIND;
@@ -54,12 +54,14 @@ pub(super) fn table_symbols(
             Some(definition_symbol(
                 file_id,
                 rel_path,
-                &name,
-                TABLE_KIND,
-                signature,
-                (whole.start(), whole.end()),
-                line,
                 weight,
+                Definition {
+                    name: &name,
+                    kind: TABLE_KIND,
+                    signature,
+                    span: (whole.start(), whole.end()),
+                    line,
+                },
             ))
         })
         .collect()

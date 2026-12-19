@@ -22,7 +22,9 @@
 //!   L594-602). Inline arrow entries have no symbol to hang an edge on and are skipped.
 
 use super::mask::{C_LIKE, GRAPHQL, HASH, mask};
-use super::{definition_symbol, fact, line_at, unique_name};
+use super::{
+    Definition, definition_symbol, fact, innermost_callable, is_callable, line_at, unique_name,
+};
 use crate::ExtractedEdgeHint;
 use regex::Regex;
 use sch_core::SymbolRecord;
@@ -206,12 +208,14 @@ pub(super) fn field_symbols(
             definition_symbol(
                 file_id,
                 rel_path,
-                &format!("{ty}.{field}"),
-                GRAPHQL_FIELD_KIND,
-                line,
-                (at, at + field.len()),
-                line_at(source, at),
                 weight,
+                Definition {
+                    name: &format!("{ty}.{field}"),
+                    kind: GRAPHQL_FIELD_KIND,
+                    signature: line,
+                    span: (at, at + field.len()),
+                    line: line_at(source, at),
+                },
             )
         })
         .collect()
@@ -410,17 +414,6 @@ fn documents<'a>(source: &'a str, masked: &str) -> Vec<Document<'a>> {
     out
 }
 
-fn is_callable(s: &SymbolRecord) -> bool {
-    matches!(s.kind.as_str(), "function" | "method")
-}
-
-fn innermost<'a>(symbols: &'a [SymbolRecord], byte: usize) -> Option<&'a SymbolRecord> {
-    symbols
-        .iter()
-        .filter(|s| is_callable(s) && s.byte_start <= byte && byte < s.byte_end)
-        .min_by_key(|s| s.byte_end - s.byte_start)
-}
-
 /// Operation facts and resolver facts of one host file.
 pub(super) fn facts(lang: &str, source: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     if !GATE.is_match(source) {
@@ -463,7 +456,7 @@ fn operation_facts(source: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<
         if fields.is_empty() {
             continue;
         }
-        if let Some(owner) = innermost(symbols, doc.start) {
+        if let Some(owner) = innermost_callable(symbols, doc.start) {
             for (root, field) in &fields {
                 push(owner, root, field, &mut out);
             }

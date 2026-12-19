@@ -18,7 +18,7 @@
 //! `_pb` or `tonic`.
 
 use super::mask::{C_LIKE, HASH, mask};
-use super::{fact, unique_name};
+use super::{fact, innermost_callable, is_callable, unique_name};
 use crate::ExtractedEdgeHint;
 use regex::Regex;
 use sch_core::SymbolRecord;
@@ -50,10 +50,6 @@ static JS_BASES: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-fn is_callable(s: &SymbolRecord) -> bool {
-    matches!(s.kind.as_str(), "function" | "method")
-}
-
 pub(super) fn facts(lang: &str, source: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     if !GATE.is_match(source) {
         return Vec::new();
@@ -79,14 +75,6 @@ fn stub_pattern(lang: &str) -> Option<&'static Regex> {
     }
 }
 
-/// The innermost function or method holding `byte`.
-fn innermost<'a>(symbols: &'a [SymbolRecord], byte: usize) -> Option<&'a SymbolRecord> {
-    symbols
-        .iter()
-        .filter(|s| is_callable(s) && s.byte_start <= byte && byte < s.byte_end)
-        .min_by_key(|s| s.byte_end - s.byte_start)
-}
-
 fn client_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     let Some(stub) = stub_pattern(lang) else {
         return Vec::new();
@@ -97,7 +85,7 @@ fn client_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
         let (Some(whole), Some(service)) = (caps.get(0), caps.get(1)) else {
             continue;
         };
-        let Some(owner) = innermost(symbols, whole.start()) else {
+        let Some(owner) = innermost_callable(symbols, whole.start()) else {
             continue;
         };
         match owners

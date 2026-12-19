@@ -63,10 +63,7 @@ pub fn normalize_rpc_method(name: &str) -> String {
 /// (`GreeterServicer`, `GreeterImplBase`, `GreeterBase`, `GreeterServer`, `GreeterService`) name
 /// the service they wrap; a plain trait or class named like the service (tonic) is itself.
 pub fn service_candidates(base: &str) -> Vec<String> {
-    let parts: Vec<&str> = base
-        .split(|c| c == ':' || c == '.')
-        .filter(|p| !p.is_empty())
-        .collect();
+    let parts: Vec<&str> = base.split([':', '.']).filter(|p| !p.is_empty()).collect();
     let Some(simple) = parts.last().copied() else {
         return Vec::new();
     };

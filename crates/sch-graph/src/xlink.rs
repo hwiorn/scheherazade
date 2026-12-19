@@ -152,6 +152,9 @@ fn parse_rpc(sym: &SymbolRecord) -> Option<Rpc<'_>> {
     })
 }
 
+/// The facts that call one name from one client function, with the rpcs the name could mean.
+type Called<'a> = (&'a XlinkFact, Vec<(&'a str, &'a Rpc<'a>)>);
+
 fn grpc_confidence(written: &str, method: &str) -> (f64, EdgeProvenance) {
     if written == method {
         (GRPC_EXACT_CONFIDENCE, EdgeProvenance::Extracted)
@@ -234,7 +237,7 @@ fn link_grpc(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
     }
     // One outcome per (client function, called name): the same name reaching two stubs of
     // different packages cannot be told apart.
-    let mut calls: BTreeMap<(i64, &str), (&XlinkFact, Vec<(&str, &Rpc<'_>)>)> = BTreeMap::new();
+    let mut calls: BTreeMap<(i64, &str), Called<'_>> = BTreeMap::new();
     for fact in facts.iter().filter(|f| f.family == FAMILY_GRPC_CLIENT) {
         let Some((service, called)) = fact.parts.split_first() else {
             continue;

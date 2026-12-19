@@ -78,29 +78,46 @@ pub(crate) fn unique_name<'a>(symbols: &'a [SymbolRecord], name: &str) -> Option
     hits.next().is_none().then_some(first)
 }
 
-/// A contract-definition symbol on one line range.
+/// The innermost function or method holding `byte`.
+pub(crate) fn innermost_callable(symbols: &[SymbolRecord], byte: usize) -> Option<&SymbolRecord> {
+    symbols
+        .iter()
+        .filter(|s| is_callable(s) && s.byte_start <= byte && byte < s.byte_end)
+        .min_by_key(|s| s.byte_end - s.byte_start)
+}
+
+pub(crate) fn is_callable(s: &SymbolRecord) -> bool {
+    matches!(s.kind.as_str(), "function" | "method")
+}
+
+/// A contract-definition symbol: what a `.sql`, `.proto` or `.graphql` file declares.
+pub(crate) struct Definition<'a> {
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub signature: String,
+    /// Byte range in the file.
+    pub span: (usize, usize),
+    pub line: u32,
+}
+
 pub(crate) fn definition_symbol(
     file_id: i64,
     rel_path: &str,
-    name: &str,
-    kind: &str,
-    signature: String,
-    span: (usize, usize),
-    line: u32,
     weight: f64,
+    def: Definition<'_>,
 ) -> SymbolRecord {
     SymbolRecord {
         id: 0,
         file_id,
         file_path: rel_path.to_string(),
-        name: name.to_string(),
-        fqname: format!("{rel_path}::{name}"),
-        kind: kind.to_string(),
-        signature,
-        start_line: line,
-        end_line: line,
-        byte_start: span.0,
-        byte_end: span.1,
+        name: def.name.to_string(),
+        fqname: format!("{rel_path}::{}", def.name),
+        kind: def.kind.to_string(),
+        signature: def.signature,
+        start_line: def.line,
+        end_line: def.line,
+        byte_start: def.span.0,
+        byte_end: def.span.1,
         parent_id: None,
         is_test: false,
         deprioritize_weight: weight,
