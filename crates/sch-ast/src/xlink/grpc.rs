@@ -44,6 +44,7 @@ use regex::Regex;
 use sch_core::SymbolRecord;
 use sch_core::xlink::{
     FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_REGISTRATION, FAMILY_GRPC_SERVER,
+    service_in_descriptor,
 };
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -470,7 +471,9 @@ fn registration_facts(
             continue;
         }
         let (bindings, target) = handler_args(node, source);
-        let Some(target) = target else {
+        // The call shape is generic; only a descriptor with a `.service` marker can name a
+        // service (`_service_in_descriptor`), so any other target is left out of the index.
+        let Some(target) = target.filter(|t| service_in_descriptor(t, &|_| true).is_some()) else {
             continue;
         };
         for (binding, handler) in bindings {
@@ -508,8 +511,9 @@ fn is_generated_file(rel_path: &str) -> bool {
     rel_path.ends_with("_grpc.pb.go") || rel_path.ends_with("_pb2_grpc.py")
 }
 
-/// One `grpc.member` fact per method of each concrete type: the graph rebuild decides whether
-/// the type's whole method set matches a service.
+/// One `grpc.member` fact per method of each concrete type with at least two methods (a service
+/// needs two rpcs to count, `_build_contract` L139): the graph rebuild decides whether the
+/// type's whole method set matches a service.
 fn member_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     let mut types: Vec<(&SymbolRecord, Vec<&SymbolRecord>)> = Vec::new();
     if lang == "go" {
@@ -528,7 +532,7 @@ fn member_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
     let mut out = Vec::new();
     for (ty, methods) in &types {
         let defined_once = types.iter().filter(|(t, _)| t.name == ty.name).count() == 1;
-        if !defined_once || is_generated_type(&ty.name) {
+        if !defined_once || methods.len() < 2 || is_generated_type(&ty.name) {
             continue;
         }
         for method in methods {
@@ -738,15 +742,21 @@ mod tests {
                 ("helper".to_string(), strs(&["Impl"]))
             ]
         );
-        let ts = "import 'grpc';\nclass H {\n  sayHello() {}\n}\n";
+        let ts = "import 'grpc';\nclass H {\n  sayHello() {}\n  chat() {}\n}\n";
         assert_eq!(
             of_family(facts_of("typescript", "h.ts", ts), FAMILY_GRPC_MEMBER),
-            [("sayHello".to_string(), strs(&["H"]))]
+            [
+                ("chat".to_string(), strs(&["H"])),
+                ("sayHello".to_string(), strs(&["H"]))
+            ]
         );
-        let rb = "require 'x_services_pb'\nclass R\n  def say_hello(r, c)\n  end\nend\n";
+        let rb = "require 'x_services_pb'\nclass R\n  def say_hello(r, c)\n  end\n  def chat(r, c)\n  end\nend\n";
         assert_eq!(
             of_family(facts_of("ruby", "r.rb", rb), FAMILY_GRPC_MEMBER),
-            [("say_hello".to_string(), strs(&["R"]))]
+            [
+                ("chat".to_string(), strs(&["R"])),
+                ("say_hello".to_string(), strs(&["R"]))
+            ]
         );
     }
 
@@ -791,7 +801,12 @@ mod tests {
             (
                 "a.ts",
                 "typescript",
-                "import 'grpc';\ninterface I {\n  sayHello(): void;\n}\n",
+                "import 'grpc';\ninterface I {\n  sayHello(): void;\n  chat(): void;\n}\n",
+            ),
+            (
+                "a.py",
+                "python",
+                "import grpc\nclass One(object):\n    def only(self):\n        pass\n",
             ),
             (
                 "a.py",
@@ -897,12 +912,12 @@ mod tests {
 
     #[test]
     fn the_descriptor_is_the_first_argument_that_is_neither_the_object_nor_an_inline_function() {
-        let src = "import 'grpc';\nfunction f() {}\nreg(() => 1, 'name', { a: f });\ns.add({ a: f }, d.service, d.other);\n";
+        let src = "import 'grpc';\nfunction f() {}\nreg(() => 1, x.service, { a: f });\ns.add({ a: f }, d.service, d.other.service);\ncfg('Greeter', { a: f });\n";
         let targets: Vec<String> = regs("javascript", "s.js", src)
             .into_iter()
             .map(|f| f.1[0].clone())
             .collect();
-        assert_eq!(targets, ["'name'", "d.service"]);
+        assert_eq!(targets, ["d.service", "x.service"]);
     }
 
     #[test]
