@@ -133,6 +133,9 @@ fn stem(file_name: &str) -> &str {
 #[derive(Debug, PartialEq, Eq)]
 struct RustLoc {
     crate_root: String,
+    /// The package directory (the one above `src`, `tests`, `examples` or `benches`): its
+    /// integration tests and binaries reach its library by name, not by `crate::`.
+    package_root: String,
     crate_name: String,
     module: Vec<String>,
 }
@@ -174,14 +177,23 @@ impl RustLoc {
         ) {
             module.pop();
         }
-        let crate_name = crate_root
-            .trim_end_matches('/')
+        let package_root = comps
+            .iter()
+            .rposition(|c| *c == "src")
+            .or_else(|| {
+                comps
+                    .iter()
+                    .position(|c| matches!(*c, "tests" | "examples" | "benches"))
+            })
+            .map_or(String::new(), |i| comps[..i].join("/"));
+        let crate_name = package_root
             .rsplit('/')
             .next()
             .unwrap_or("")
             .replace('-', "_");
         Self {
             crate_root,
+            package_root,
             crate_name,
             module,
         }
@@ -265,7 +277,6 @@ fn python_module(path: &str) -> Vec<String> {
     }
     out
 }
-
 
 fn python_import_tier(spec: &str, cand_file: &str, caller_file: &str) -> Option<u8> {
     let dots = spec.chars().take_while(|c| *c == '.').count();
@@ -356,6 +367,20 @@ fn script_import_tier(spec: &str, cand_file: &str, caller_file: &str) -> Option<
         return None;
     }
     Some(u8::from(key.len() != tail.len()))
+}
+
+/// Test-only code: a `tests/` directory, a `*_test(s)` file or a `test_*` file.
+fn is_test_path(path: &str) -> bool {
+    let comps = components(path);
+    let Some(file) = comps.last() else {
+        return false;
+    };
+    let stem = stem(file);
+    comps[..comps.len() - 1].contains(&"tests")
+        || stem.ends_with("_tests")
+        || stem.ends_with("_test")
+        || stem.starts_with("test_")
+        || stem == "tests"
 }
 
 fn common_dir_depth(a: &str, b: &str) -> usize {
@@ -492,10 +517,22 @@ impl ResolutionIndex {
             }
             return;
         }
+        // A bare name of another file reaches the caller through a glob import or the
+        // prelude, so for Rust it names something of the caller's own crate.
+        let free = if Lang::of(&h.file_path) == Lang::Rust {
+            let caller = RustLoc::of(&h.file_path);
+            free.into_iter()
+                .filter(|id| RustLoc::of(self.file_of(*id)).package_root == caller.package_root)
+                .collect()
+        } else {
+            free
+        };
         emit.candidates(free, src_id, 0.92, 0.7);
     }
 
     fn resolve_member(&self, h: &StoredEdgeHint, src_id: i64, name: &str, emit: &mut Emitter<'_>) {
+        let caller_loc = (Lang::of(&h.file_path) == Lang::Rust).then(|| RustLoc::of(&h.file_path));
+        let caller_is_test = is_test_path(&h.file_path);
         let methods: Vec<i64> = self
             .by_name
             .get(name)
@@ -503,6 +540,14 @@ impl ResolutionIndex {
                 ids.iter()
                     .copied()
                     .filter(|id| self.owner_of(*id).is_some())
+                    // A method of another crate is not reachable without a path or an import
+                    // naming that crate, and a test helper is not called by production code.
+                    .filter(|id| {
+                        caller_loc.as_ref().is_none_or(|c| {
+                            RustLoc::of(self.file_of(*id)).package_root == c.package_root
+                        })
+                    })
+                    .filter(|id| caller_is_test || !is_test_path(self.file_of(*id)))
                     .collect()
             })
             .unwrap_or_default();
@@ -539,7 +584,7 @@ impl ResolutionIndex {
             let caller = RustLoc::of(&h.file_path);
             return all
                 .into_iter()
-                .filter(|id| RustLoc::of(self.file_of(*id)).crate_root == caller.crate_root)
+                .filter(|id| RustLoc::of(self.file_of(*id)).package_root == caller.package_root)
                 .collect();
         }
         all
@@ -555,7 +600,12 @@ impl ResolutionIndex {
         let Some(owner) = self.owner_of(src_id) else {
             return;
         };
-        emit.candidates(self.owner_members(h, owner, name), src_id, PINNED, AMBIGUOUS);
+        emit.candidates(
+            self.owner_members(h, owner, name),
+            src_id,
+            PINNED,
+            AMBIGUOUS,
+        );
     }
 
     fn resolve_owner_member(
@@ -585,12 +635,19 @@ impl ResolutionIndex {
             return self.resolve_bare(h, src_id, leaf, emit);
         }
         let caller = RustLoc::of(&h.file_path);
-        let owner_seg = qual.last().filter(|s| s.chars().next().is_some_and(char::is_uppercase));
+        let owner_seg = qual
+            .last()
+            .filter(|s| s.chars().next().is_some_and(char::is_uppercase));
         if qual == ["Self"] {
             let Some(owner) = self.owner_of(src_id) else {
                 return;
             };
-            return emit.candidates(self.owner_members(h, owner, leaf), src_id, PINNED, AMBIGUOUS);
+            return emit.candidates(
+                self.owner_members(h, owner, leaf),
+                src_id,
+                PINNED,
+                AMBIGUOUS,
+            );
         }
         let (pool, module_qual): (Vec<i64>, &[&str]) = match owner_seg {
             Some(owner) => (
@@ -608,7 +665,7 @@ impl ResolutionIndex {
             .filter_map(|id| {
                 let cand = RustLoc::of(self.file_of(id));
                 if module_qual.is_empty() {
-                    return (cand.crate_root == caller.crate_root).then_some((0, id));
+                    return (cand.package_root == caller.package_root).then_some((0, id));
                 }
                 let tier = rust_module_tier(module_qual, &cand, &caller).or_else(|| {
                     // `super::f` written inside an inline `mod tests { .. }` names the
@@ -657,7 +714,7 @@ impl ResolutionIndex {
             .filter(|id| {
                 let cand = RustLoc::of(self.file_of(*id));
                 if crate_local {
-                    cand.crate_root == caller.crate_root
+                    cand.package_root == caller.package_root
                 } else {
                     !head.is_empty() && cand.crate_name == head
                 }
@@ -691,7 +748,11 @@ impl ResolutionIndex {
             Lang::Python => python_import_tier(spec, file, &h.file_path),
             _ => script_import_tier(spec, file, &h.file_path),
         };
-        let wanted_lang = if lang == Lang::Python { Lang::Python } else { Lang::Script };
+        let wanted_lang = if lang == Lang::Python {
+            Lang::Python
+        } else {
+            Lang::Script
+        };
         let mut scored: Vec<(u8, i64)> = pool
             .into_iter()
             .filter(|id| Lang::of(self.file_of(*id)) == wanted_lang)

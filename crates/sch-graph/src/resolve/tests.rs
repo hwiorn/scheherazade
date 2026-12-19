@@ -56,10 +56,25 @@ fn is_pinned(conf: f64) -> bool {
 /// The reported case: the module is checked out several times, each copy has its own caller.
 fn omnia_like() -> Vec<SymbolRecord> {
     let mut v = Vec::new();
-    for (n, root) in ["a/omnia-bin", "b/omnia-bin", "c/omnia-bin"].iter().enumerate() {
+    for (n, root) in ["a/omnia-bin", "b/omnia-bin", "c/omnia-bin"]
+        .iter()
+        .enumerate()
+    {
         let base = (n as i64 + 1) * 100;
-        v.push(func(base + 1, &format!("{root}/src/policy.rs"), "validate", 1, 9));
-        v.push(func(base + 2, &format!("{root}/src/manager.rs"), "digest", 1, 5));
+        v.push(func(
+            base + 1,
+            &format!("{root}/src/policy.rs"),
+            "validate",
+            1,
+            9,
+        ));
+        v.push(func(
+            base + 2,
+            &format!("{root}/src/manager.rs"),
+            "digest",
+            1,
+            5,
+        ));
     }
     v
 }
@@ -138,15 +153,30 @@ fn a_path_through_a_renamed_module_binds_the_one_definition_in_its_crate_as_infe
         func(6, "k/src/b.rs", "twin", 1, 3),
     ];
     // `#[path]` test module: `super::` is cli.rs, not the file tree's parent.
-    let got = resolve(&syms, hint("k/src/cli_tests.rs", "check", "super::candidates"));
+    let got = resolve(
+        &syms,
+        hint("k/src/cli_tests.rs", "check", "super::candidates"),
+    );
     assert_eq!(dsts(&got), vec![2]);
     assert!(!is_pinned(got[0].1), "{got:?}");
     // Re-exported through another module name: still this crate's only `usage`.
-    assert_eq!(dsts(&resolve(&syms, hint("k/src/cli.rs", "candidates", "crate::ui::usage"))), vec![3]);
+    assert_eq!(
+        dsts(&resolve(
+            &syms,
+            hint("k/src/cli.rs", "candidates", "crate::ui::usage")
+        )),
+        vec![3]
+    );
     // Two definitions in the crate: not guessed between.
     assert!(resolve(&syms, hint("k/src/cli.rs", "candidates", "crate::ui::twin")).is_empty());
     // Another crate's definition never answers a `crate::` path.
-    assert!(resolve(&syms, hint("j/src/cli.rs", "candidates", "crate::ui::usage")).is_empty());
+    assert!(
+        resolve(
+            &syms,
+            hint("j/src/cli.rs", "candidates", "crate::ui::usage")
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -201,7 +231,10 @@ fn the_type_in_another_file_of_the_crate_is_found_by_its_owner() {
         sym(4, "j/src/model.rs", "Mode", "impl", 1, 10),
         func(5, "j/src/model.rs", "parse", 2, 4),
     ];
-    let got = resolve(&syms, hint("k/src/lib.rs", "run", "crate::model::Mode::parse"));
+    let got = resolve(
+        &syms,
+        hint("k/src/lib.rs", "run", "crate::model::Mode::parse"),
+    );
     assert_eq!(dsts(&got), vec![3]);
     // The other crate's `Mode` is not reachable without naming that crate.
     let got = resolve(&syms, hint("k/src/lib.rs", "run", "Mode::parse"));
@@ -215,7 +248,10 @@ fn a_workspace_crate_is_reached_by_its_name() {
         func(2, "shared/omnia-core/src/cfg.rs", "load", 1, 3),
         func(3, "app/src/cfg.rs", "load", 1, 3),
     ];
-    let got = resolve(&syms, hint("app/src/main.rs", "run", "omnia_core::cfg::load"));
+    let got = resolve(
+        &syms,
+        hint("app/src/main.rs", "run", "omnia_core::cfg::load"),
+    );
     assert_eq!(dsts(&got), vec![2], "{got:?}");
 }
 
@@ -270,6 +306,23 @@ fn a_method_name_several_types_define_is_not_guessed_on_an_unknown_receiver() {
     assert!(resolve(&syms, hint("a.py", "run", ".go")).is_empty());
 }
 
+#[test]
+fn an_unknown_receiver_method_stays_in_its_crate_and_out_of_test_helpers() {
+    let syms = vec![
+        func(1, "k/src/lib.rs", "run", 1, 3),
+        sym(2, "j/src/other.rs", "Far", "impl", 1, 10),
+        func(3, "j/src/other.rs", "output", 2, 4),
+        sym(4, "k/src/ext_tests.rs", "Ext", "impl", 1, 10),
+        func(5, "k/src/ext_tests.rs", "unwrap", 2, 4),
+        sym(6, "k/src/near.rs", "Near", "impl", 1, 10),
+        func(7, "k/src/near.rs", "step", 2, 4),
+    ];
+    let h = |dst: &str| hint("k/src/lib.rs", "run", dst);
+    assert!(resolve(&syms, h(".output")).is_empty(), "another crate");
+    assert!(resolve(&syms, h(".unwrap")).is_empty(), "a test helper");
+    assert_eq!(dsts(&resolve(&syms, h(".step"))), vec![7]);
+}
+
 // ---- Python -------------------------------------------------------------------------
 
 #[test]
@@ -281,7 +334,10 @@ fn python_self_binds_the_enclosing_class_only() {
         sym(4, "b.py", "Other", "class", 1, 10),
         func(5, "b.py", "step", 2, 4),
     ];
-    assert_eq!(dsts(&resolve(&syms, hint("a.py", "run", "self.step"))), vec![3]);
+    assert_eq!(
+        dsts(&resolve(&syms, hint("a.py", "run", "self.step"))),
+        vec![3]
+    );
     // The method is not on this class: no edge, the other class's `step` is not a guess.
     assert!(resolve(&syms, hint("a.py", "run", "self.missing")).is_empty());
 }
@@ -311,8 +367,14 @@ fn python_relative_import_is_relative_to_the_callers_package() {
         func(3, "pkg/helpers.py", "h", 1, 3),
         func(4, "other/helpers.py", "h", 1, 3),
     ];
-    assert_eq!(dsts(&resolve(&syms, hint("pkg/sub/a.py", "run", ".helpers#h"))), vec![2]);
-    assert_eq!(dsts(&resolve(&syms, hint("pkg/sub/a.py", "run", "..helpers#h"))), vec![3]);
+    assert_eq!(
+        dsts(&resolve(&syms, hint("pkg/sub/a.py", "run", ".helpers#h"))),
+        vec![2]
+    );
+    assert_eq!(
+        dsts(&resolve(&syms, hint("pkg/sub/a.py", "run", "..helpers#h"))),
+        vec![3]
+    );
 }
 
 #[test]
@@ -335,7 +397,10 @@ fn python_class_method_through_an_import() {
         sym(4, "n.py", "Cls", "class", 1, 10),
         func(5, "n.py", "make", 2, 4),
     ];
-    assert_eq!(dsts(&resolve(&syms, hint("a.py", "run", "m#Cls.make"))), vec![3]);
+    assert_eq!(
+        dsts(&resolve(&syms, hint("a.py", "run", "m#Cls.make"))),
+        vec![3]
+    );
 }
 
 // ---- TypeScript / JavaScript ----------------------------------------------------------
@@ -367,7 +432,10 @@ fn ts_this_and_static_owner_calls() {
         sym(4, "b.ts", "Svc", "class", 1, 20),
         func(5, "b.ts", "create", 2, 5),
     ];
-    assert_eq!(dsts(&resolve(&syms, hint("a.ts", "run", "self.step"))), vec![3]);
+    assert_eq!(
+        dsts(&resolve(&syms, hint("a.ts", "run", "self.step"))),
+        vec![3]
+    );
     let got = resolve(&syms, hint("a.ts", "run", "Svc.create"));
     assert_eq!(dsts(&got), vec![5]);
     assert!(resolve(&syms, hint("a.ts", "run", "Math.max")).is_empty());
@@ -379,7 +447,10 @@ fn ts_namespace_member_call_through_an_import() {
         func(1, "src/a.ts", "run", 1, 3),
         func(2, "src/util/str.ts", "trim", 1, 3),
     ];
-    assert_eq!(dsts(&resolve(&syms, hint("src/a.ts", "run", "./util/str#trim"))), vec![2]);
+    assert_eq!(
+        dsts(&resolve(&syms, hint("src/a.ts", "run", "./util/str#trim"))),
+        vec![2]
+    );
 }
 
 // ---- Other languages keep the name-based rules ----------------------------------------
@@ -392,7 +463,10 @@ fn other_languages_keep_the_legacy_name_rules() {
         func(3, "other.rb", "fmt", 1, 3),
     ];
     // module-qualified: the module whose file stem matches
-    assert_eq!(dsts(&resolve(&syms, hint("a.rb", "run", "util::fmt"))), vec![2]);
+    assert_eq!(
+        dsts(&resolve(&syms, hint("a.rb", "run", "util::fmt"))),
+        vec![2]
+    );
     // bare: both candidates, inferred
     let got = resolve(&syms, hint("a.rb", "run", "fmt"));
     assert_eq!(dsts(&got), vec![2, 3]);
@@ -407,4 +481,18 @@ fn route_hints_keep_their_own_encoding_and_never_bind_by_spec() {
     let mut h = hint("a.py", "route_fn", "flask:views#index");
     h.kind = EdgeKind::Route;
     assert!(resolve(&syms, h).is_empty());
+}
+
+#[test]
+fn a_bare_rust_name_of_another_file_stays_in_the_callers_crate() {
+    let syms = vec![
+        func(1, "k/src/a.rs", "run", 1, 3),
+        func(2, "j/src/b.rs", "helper", 1, 3),
+        func(3, "k/src/c.rs", "shared", 1, 3),
+    ];
+    assert!(resolve(&syms, hint("k/src/a.rs", "run", "helper")).is_empty());
+    assert_eq!(
+        dsts(&resolve(&syms, hint("k/src/a.rs", "run", "shared"))),
+        vec![3]
+    );
 }
