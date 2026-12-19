@@ -173,6 +173,59 @@ fn links_between_two_siblings_do_not_concern_the_local_project() {
     assert!(report.links.is_empty() && report.unlinked.is_empty());
 }
 
+fn greeter_server(name: &str) -> RepoData {
+    let mut server = repo(name);
+    server.contract(
+        1,
+        "pkg.Greeter/SayHello",
+        RPC_KIND,
+        "proto/greeter.proto",
+        5,
+    );
+    server
+}
+
+fn greet_client_fact(repo: &mut RepoData) {
+    repo.fact(
+        10,
+        "greet",
+        "app/rpc.py",
+        FAMILY_GRPC_CLIENT,
+        &["Greeter", "SayHello"],
+    );
+}
+
+#[test]
+fn a_contract_fact_the_repository_already_links_is_not_offered_to_siblings() {
+    let mut client = greeter_server("client");
+    greet_client_fact(&mut client);
+    let report = cross_links(&[client, greeter_server("server")]);
+    assert!(
+        report.links.is_empty() && report.unlinked.is_empty(),
+        "{:?}",
+        labels(&report)
+    );
+}
+
+#[test]
+fn a_contract_fact_the_repository_finds_ambiguous_is_not_settled_by_a_sibling() {
+    let mut client = greeter_server("client");
+    client.contract(
+        2,
+        "other.Greeter/SayHello",
+        RPC_KIND,
+        "proto/other.proto",
+        5,
+    );
+    greet_client_fact(&mut client);
+    let report = cross_links(&[client, greeter_server("server")]);
+    assert!(
+        report.links.is_empty() && report.unlinked.is_empty(),
+        "{:?}",
+        labels(&report)
+    );
+}
+
 #[test]
 fn a_grpc_client_links_to_the_rpc_and_the_server_handler_in_a_sibling() {
     let mut client = repo("client");
