@@ -489,6 +489,48 @@ fn graphql_operations_link_to_root_fields_and_through_them_to_the_resolver() {
 }
 
 #[test]
+fn graphql_go_resolver_structs_and_namespaced_ruby_types_resolve_root_fields() {
+    let (_dir, store) = project_with(
+        &[GQL_SCHEMA],
+        &[
+            (
+                "graph/schema.resolvers.go",
+                "package graph\n\nimport \"github.com/99designs/gqlgen/graphql\"\n\n\
+                 type queryResolver struct{ *Resolver }\ntype mutationResolver struct{ *Resolver }\ntype userResolver struct{ *Resolver }\n\n\
+                 func (r *queryResolver) User(ctx context.Context, id string) (*User, error) { return nil, nil }\n\n\
+                 func (r *queryResolver) Orders(ctx context.Context) ([]*Order, error) { return nil, nil }\n\n\
+                 func (r *queryResolver) Ghost(ctx context.Context) (*User, error) { return nil, nil }\n\n\
+                 func (r *mutationResolver) CreateOrder(ctx context.Context) (*Order, error) { return nil, nil }\n\n\
+                 func (r *userResolver) Posts(ctx context.Context) ([]*Post, error) { return nil, nil }\n",
+            ),
+            (
+                "app/types/query_type.rb",
+                "require 'graphql'\nclass Types::QueryType < Types::BaseObject\n  def me\n  end\n  def search\n  end\nend\n",
+            ),
+        ],
+    );
+    let links = pairs(&store, "graphql_link");
+    for expected in [
+        ("Query.user", "User"),
+        ("Query.orders", "Orders"),
+        ("Mutation.createOrder", "CreateOrder"),
+        ("Query.me", "me"),
+        ("Query.search", "search"),
+    ] {
+        assert!(
+            links.contains(&pair(expected.0, expected.1)),
+            "{expected:?} missing in {links:?}"
+        );
+    }
+    for absent in ["Ghost", "Posts"] {
+        assert!(
+            links.iter().all(|(_, b)| b != absent),
+            "{absent} resolves no root field: {links:?}"
+        );
+    }
+}
+
+#[test]
 fn graphql_look_alikes_and_unknown_coordinates_do_not_link() {
     let (_dir, store) = gql_project();
     let links = pairs(&store, "graphql_link");

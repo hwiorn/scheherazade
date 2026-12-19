@@ -29,7 +29,7 @@
 //! `tonic`.
 
 use super::mask::{C_LIKE, GO, HASH, mask};
-use super::{fact, innermost_callable, is_callable, unique_name};
+use super::{fact, go_receiver, innermost_callable, is_callable, unique_name};
 use crate::ExtractedEdgeHint;
 use regex::Regex;
 use sch_core::SymbolRecord;
@@ -251,14 +251,6 @@ fn go_embedded(field: &str) -> Option<String> {
         .captures(field.trim())
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
-}
-
-/// The receiver type of a Go method.
-fn go_receiver<'a>(masked: &'a str, method: &SymbolRecord) -> Option<&'a str> {
-    GO_RECEIVER
-        .captures(masked.get(method.byte_start..method.byte_end)?)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str())
 }
 
 fn go_methods_of<'a>(

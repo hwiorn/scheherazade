@@ -21,9 +21,10 @@
 //!   `QueryType` owner, method `x`, `resolve_x` or camelCase; `_coordinate_candidates`
 //!   L594-602). Inline arrow entries have no symbol to hang an edge on and are skipped.
 
-use super::mask::{C_LIKE, GRAPHQL, HASH, mask};
+use super::mask::{C_LIKE, GO, GRAPHQL, HASH, mask};
 use super::{
-    Definition, definition_symbol, fact, innermost_callable, is_callable, line_at, unique_name,
+    Definition, definition_symbol, fact, go_receiver, innermost_callable, is_callable, line_at,
+    unique_name,
 };
 use crate::ExtractedEdgeHint;
 use regex::Regex;
@@ -421,6 +422,9 @@ pub(super) fn facts(lang: &str, source: &str, symbols: &[SymbolRecord]) -> Vec<E
     if !GATE.is_match(source) {
         return Vec::new();
     }
+    if lang == "go" {
+        return convention_facts(lang, &mask(source, &GO), symbols);
+    }
     let (syntax, is_js) = match lang {
         "python" | "ruby" => (&HASH, false),
         "typescript" | "tsx" | "javascript" | "jsx" => (&C_LIKE, true),
@@ -434,7 +438,7 @@ pub(super) fn facts(lang: &str, source: &str, symbols: &[SymbolRecord]) -> Vec<E
         _ => {}
     }
     if matches!(lang, "python" | "ruby") {
-        out.extend(convention_facts(&masked, symbols));
+        out.extend(convention_facts(lang, &masked, symbols));
     }
     out
 }
@@ -632,23 +636,62 @@ fn camel(snake: &str) -> String {
     out
 }
 
-/// Port of `_owner_types` / `_coordinate_candidates` (L580-602) for classes named like a root
-/// type (graphene, strawberry, graphql-ruby): the method name, `resolve_x` -> `x`, snake -> camel.
-fn convention_facts(masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
+/// The root type a class or struct named `owner` stands for. Port of `_owner_types` (stitch.py
+/// L580-591): the last segment of a `::` or `.` path, `QueryType` (graphql-ruby), `queryResolver`
+/// (Go gqlgen) and `<Type>Resolver`; compared ignoring case, as `get_convention` L311-312 does.
+fn owner_root(owner: &str) -> Option<&'static str> {
+    let base = owner.rsplit([':', '.']).next().unwrap_or(owner);
+    let mut names = vec![base];
+    if base.len() > 4 && base.ends_with("Type") {
+        names.push(&base[..base.len() - 4]);
+    }
+    if base.len() > 8 && base.to_ascii_lowercase().ends_with("resolver") {
+        names.push(&base[..base.len() - 8]);
+    }
+    names
+        .into_iter()
+        .find_map(|n| ROOTS.iter().copied().find(|r| r.eq_ignore_ascii_case(n)))
+}
+
+/// Port of `_resolver_method_edges` / `_coordinate_candidates` (L548-602) for classes (graphene,
+/// strawberry, graphql-ruby) and Go structs (gqlgen: `func (r *queryResolver) Todos`) named like
+/// a root type: the method name, `resolve_x` -> `x`, snake -> camel. The schema field is found
+/// at link time, ignoring case.
+fn convention_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
+    let mut owners: Vec<(&'static str, Vec<&SymbolRecord>)> = Vec::new();
+    if lang == "go" {
+        for method in symbols.iter().filter(|s| s.kind == "method") {
+            let Some(root) = go_receiver(masked, method).and_then(owner_root) else {
+                continue;
+            };
+            match owners.iter_mut().find(|(r, _)| *r == root) {
+                Some((_, methods)) => methods.push(method),
+                None => owners.push((root, vec![method])),
+            }
+        }
+    } else {
+        for class in symbols.iter().filter(|s| s.kind == "class") {
+            let Some(root) = owner_root(&class.name) else {
+                continue;
+            };
+            let methods = symbols
+                .iter()
+                .filter(|m| {
+                    is_callable(m)
+                        && m.byte_start > class.byte_start
+                        && m.byte_end <= class.byte_end
+                })
+                .collect();
+            owners.push((root, methods));
+        }
+    }
     let mut out = Vec::new();
-    for class in symbols.iter().filter(|s| s.kind == "class") {
-        let owner = class.name.strip_suffix("Type").unwrap_or(&class.name);
-        let Some(root) = ROOTS.iter().find(|r| **r == owner) else {
-            continue;
-        };
-        for method in symbols.iter().filter(|m| {
-            is_callable(m)
-                && m.byte_start > class.byte_start
-                && m.byte_end <= class.byte_end
-                && !m.name.starts_with('_')
-                && masked.get(m.byte_start..m.byte_end).is_some()
-        }) {
-            if unique_name(symbols, &method.name).is_none() {
+    for (root, methods) in owners {
+        for method in methods {
+            if method.name.starts_with('_')
+                || masked.get(method.byte_start..method.byte_end).is_none()
+                || unique_name(symbols, &method.name).is_none()
+            {
                 continue;
             }
             let base = method.name.strip_prefix("resolve_").unwrap_or(&method.name);
@@ -856,5 +899,72 @@ mod tests {
                 ]
             )]
         );
+    }
+
+    fn convention(name: &str, root: &str, fields: &[&str]) -> (String, Vec<String>) {
+        let mut parts = vec![
+            FAMILY_GRAPHQL_RESOLVER.to_string(),
+            GRAPHQL_MODE_CONVENTION.into(),
+            root.into(),
+        ];
+        parts.extend(fields.iter().map(|f| f.to_string()));
+        (name.into(), parts)
+    }
+
+    #[test]
+    fn go_gqlgen_resolver_structs_named_after_a_root_type_bind_their_methods() {
+        let go = "package graph\nimport \"github.com/99designs/gqlgen/graphql\"\n\
+                  type queryResolver struct{ *Resolver }\ntype mutationResolver struct{ *Resolver }\n\
+                  type todoResolver struct{ *Resolver }\ntype Resolver struct{}\n\
+                  func (r *queryResolver) Todos(ctx context.Context) ([]*Todo, error) { return nil, nil }\n\
+                  func (r *mutationResolver) CreateTodo(ctx context.Context) (*Todo, error) { return nil, nil }\n\
+                  func (r *todoResolver) User(ctx context.Context) (*User, error) { return nil, nil }\n\
+                  func (r *Resolver) Query() QueryResolver { return &queryResolver{r} }\n";
+        let mut found = hints("go", "schema.resolvers.go", go);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                convention("CreateTodo", "Mutation", &["CreateTodo"]),
+                convention("Todos", "Query", &["Todos"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn go_resolver_look_alikes_and_duplicate_method_names_bind_nothing() {
+        for owner in [
+            "queryResolverX",
+            "Resolver",
+            "notquery",
+            "queryresolvers",
+            "Querys",
+        ] {
+            let go = format!(
+                "package graph\nimport \"gqlgen\"\ntype {owner} struct{{}}\nfunc (r *{owner}) Todos() error {{ return nil }}\n"
+            );
+            assert!(hints("go", "a.go", &go).is_empty(), "{owner}");
+        }
+        let twice = "package graph\nimport \"gqlgen\"\ntype queryResolver struct{}\ntype mutationResolver struct{}\n\
+                     func (r *queryResolver) Todo() error { return nil }\nfunc (r *mutationResolver) Todo() error { return nil }\n";
+        assert!(hints("go", "a.go", twice).is_empty());
+        let ungated = "package graph\ntype queryResolver struct{}\nfunc (r *queryResolver) Todos() error { return nil }\n";
+        assert!(hints("go", "a.go", ungated).is_empty());
+    }
+
+    #[test]
+    fn a_namespaced_or_suffixed_owner_name_is_read_like_auryns_owner_types() {
+        let rb = "# graphql\nclass Types::QueryType < Types::Base\n  def user\n  end\nend\n";
+        assert_eq!(
+            hints("ruby", "a.rb", rb),
+            [convention("user", "Query", &["user"])]
+        );
+        let py = "# graphql\nclass MutationResolver:\n    def go(self):\n        pass\n";
+        assert_eq!(
+            hints("python", "a.py", py),
+            [convention("go", "Mutation", &["go"])]
+        );
+        let other = "# graphql\nclass Types::UserType < Types::Base\n  def name\n  end\nend\n";
+        assert!(hints("ruby", "a.rb", other).is_empty());
     }
 }

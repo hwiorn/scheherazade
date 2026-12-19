@@ -86,6 +86,19 @@ pub(crate) fn innermost_callable(symbols: &[SymbolRecord], byte: usize) -> Optio
         .min_by_key(|s| s.byte_end - s.byte_start)
 }
 
+static GO_RECEIVER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^func\s*\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)")
+        .expect("static regex")
+});
+
+/// The receiver type of a Go method symbol, read from its (masked) text.
+pub(crate) fn go_receiver<'a>(masked: &'a str, method: &SymbolRecord) -> Option<&'a str> {
+    GO_RECEIVER
+        .captures(masked.get(method.byte_start..method.byte_end)?)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
 pub(crate) fn is_callable(s: &SymbolRecord) -> bool {
     matches!(s.kind.as_str(), "function" | "method")
 }
@@ -135,7 +148,7 @@ mod robustness {
     /// One representative source per language the extractors read. A multi-byte character
     /// inserted at every char boundary puts every cut and window of the byte-index code on every
     /// possible alignment; none may panic, because a panic in one file stops the whole sync.
-    const SOURCES: [(&str, &str, &str); 7] = [
+    const SOURCES: [(&str, &str, &str); 9] = [
         (
             "typescript",
             "a.ts",
@@ -155,6 +168,16 @@ mod robustness {
             "go",
             "g.go",
             "package main\nimport (\n\t\"google.golang.org/grpc\"\n\tpb \"x/greeter\"\n)\ntype server struct {\n\tpb.UnimplementedGreeterServer\n\tname string `json:\"x\"`\n}\nfunc (s *server) SayHello(ctx int) error { return nil }\nfunc greet(conn *grpc.ClientConn) {\n\tc := pb.NewGreeterClient(conn)\n\tc.SayHello(ctx, \"가\") // note\n}\n",
+        ),
+        (
+            "go",
+            "h.go",
+            "package graph\nimport \"github.com/99designs/gqlgen/graphql\"\ntype queryResolver struct{ *Resolver }\nfunc (r *queryResolver) Todos(ctx int) (string, error) { return \"é\", nil }\n",
+        ),
+        (
+            "ruby",
+            "i.rb",
+            "# graphql\nrequire 'grpc'\nclass Types::QueryType < Types::Base\n  def user_list\n  end\nend\nstub = Demo::Greeter::Stub.new('x')\n",
         ),
         (
             "proto",

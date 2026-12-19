@@ -492,6 +492,10 @@ fn link_graphql(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
     if fields.is_empty() {
         return Vec::new();
     }
+    let mut folded: HashMap<String, Vec<&str>> = HashMap::new();
+    for name in fields.keys() {
+        folded.entry(name.to_lowercase()).or_default().push(name);
+    }
     let mut out = Vec::new();
     // coordinate -> resolver symbol ids with their confidence
     let mut resolvers: HashMap<String, Vec<(i64, f64, EdgeProvenance)>> = HashMap::new();
@@ -500,10 +504,20 @@ fn link_graphql(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
             continue;
         };
         let convention = mode == GRAPHQL_MODE_CONVENTION;
-        let Some(field) = candidates
-            .iter()
-            .find(|c| fields.contains_key(format!("{root}.{c}").as_str()))
-        else {
+        // A convention also finds a field that differs in case (`get_convention`, stitch.py
+        // L311-312: Go's `Todos` for `todos`), as long as exactly one does.
+        let Some(field) = candidates.iter().find_map(|c| {
+            let exact = format!("{root}.{c}");
+            if fields.contains_key(exact.as_str()) {
+                return Some(c.clone());
+            }
+            match folded.get(exact.to_lowercase().as_str()).map(Vec::as_slice) {
+                Some([only]) if convention => {
+                    only.strip_prefix(&format!("{root}.")).map(String::from)
+                }
+                _ => None,
+            }
+        }) else {
             if !convention {
                 let wanted = candidates.first().map_or("", String::as_str);
                 out.push(outcome(
@@ -1003,6 +1017,29 @@ mod tests {
             .collect();
         assert_eq!(amb.len(), 1);
         assert!(amb[0].reason.as_ref().unwrap().contains("2 resolvers"));
+    }
+
+    #[test]
+    fn a_convention_resolver_matches_a_field_ignoring_case_but_an_explicit_one_does_not() {
+        let syms = [field_sym(1, "Query.user")];
+        let facts = [
+            resolver(20, "convention", "Query", &["User"]),
+            resolver(21, "explicit", "Query", &["User"]),
+        ];
+        let out = link_graphql(&syms, &facts);
+        assert_eq!(dsts(&out), vec![(1, 20)]);
+        let kinds: Vec<LinkStatus> = out.iter().map(|o| o.status).collect();
+        assert!(kinds.contains(&LinkStatus::Unresolved), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_case_insensitive_match_of_two_fields_is_not_guessed_but_an_exact_one_wins() {
+        let syms = [field_sym(1, "Query.user"), field_sym(2, "Query.User")];
+        let facts = [
+            resolver(20, "convention", "Query", &["USER"]),
+            resolver(21, "convention", "Query", &["user"]),
+        ];
+        assert_eq!(dsts(&link_graphql(&syms, &facts)), vec![(1, 21)]);
     }
 
     #[test]
