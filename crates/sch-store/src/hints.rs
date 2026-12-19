@@ -15,6 +15,16 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sch_core::EdgeKind;
 use std::collections::HashMap;
 
+/// The hints of one kind (`?1`) written by a symbol of a code file (`?2`), with the id of the
+/// symbol that wrote each. Contract facts and HTTP call sites both read their hints this way.
+pub(crate) const OWNED_HINTS_OF_KIND_SQL: &str = "SELECT s.id, f.path, h.src_name, h.dst_name
+     FROM edge_hints h
+     JOIN files f ON f.id = h.file_id
+     JOIN symbols s ON s.id = (
+         SELECT MAX(id) FROM symbols WHERE file_id = h.file_id AND name = h.src_name)
+     WHERE h.kind = ?1 AND f.kind = ?2
+     ORDER BY f.path, h.src_name, h.dst_name";
+
 const VIEW_SQL: &str = "CREATE VIEW IF NOT EXISTS edge_hints AS
     SELECT r.file_id AS file_id, s.name AS src_name, d.name AS dst_name, k.name AS kind
     FROM edge_hint_rows r
@@ -57,6 +67,12 @@ const SCHEMA_SQL: &str = "
         kind_id INTEGER NOT NULL,
         PRIMARY KEY (file_id, seq)
     ) WITHOUT ROWID;";
+
+/// Readers that want the hints of one kind (contract facts, HTTP call sites) would otherwise walk
+/// every row of every file. Indexes that were converted before it existed get it from
+/// `migrate_edge_hints_compact`, which skips `SCHEMA_SQL` once the view is there.
+const KIND_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_hint_rows_kind ON edge_hint_rows(kind_id);";
 
 /// Distinct hint strings, looked up once per name per write batch.
 #[derive(Default)]
@@ -117,10 +133,11 @@ impl Store {
             )
             .optional()?;
         if shape.as_deref() == Some("view") {
-            return Ok(());
+            return retry_busy(|| self.conn.execute_batch(KIND_INDEX_SQL));
         }
         let converted = retry_busy(|| {
             self.conn.execute_batch(SCHEMA_SQL)?;
+            self.conn.execute_batch(KIND_INDEX_SQL)?;
             let tx =
                 rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             let is_table: bool = tx.query_row(
@@ -536,5 +553,45 @@ mod tests {
         assert_eq!(store.prune_hint_names().unwrap(), 1);
         assert_eq!(store.hint_name_count().unwrap(), 3);
         assert_eq!(hints_of(&store).len(), 1);
+    }
+
+    fn plan_details(store: &Store, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(params, |r| r.get::<_, String>("detail"))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Without an index on the kind, every read of the contract facts or HTTP call sites walked
+    /// all hint rows of every file (about 120 ms on an index of 62 MB) to find a few hundred.
+    #[test]
+    fn the_hints_of_one_kind_are_found_through_the_kind_index() {
+        let store = Store::open_in_memory().unwrap();
+        let plan = plan_details(&store, OWNED_HINTS_OF_KIND_SQL, &[&"xlink_fact", &"code"]);
+        assert!(
+            plan.iter().any(|d| d.contains("idx_hint_rows_kind")),
+            "plan: {plan:#?}"
+        );
+    }
+
+    #[test]
+    fn an_existing_index_gets_the_hint_kind_index_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        drop(Store::open(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_hint_rows_kind;")
+            .unwrap();
+        let reopened = Store::open(&db).unwrap();
+        let plan = plan_details(&reopened, OWNED_HINTS_OF_KIND_SQL, &[&"http_call", &"code"]);
+        assert!(
+            plan.iter().any(|d| d.contains("idx_hint_rows_kind")),
+            "an index opened by this version keeps the query off a full scan; plan: {plan:#?}"
+        );
     }
 }

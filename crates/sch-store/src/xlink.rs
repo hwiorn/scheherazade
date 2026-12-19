@@ -3,6 +3,7 @@
 //! `sch_graph::xlink` derives the links from them together with the contract symbols.
 
 use super::Store;
+use crate::hints::OWNED_HINTS_OF_KIND_SQL;
 use anyhow::Result;
 use rusqlite::params;
 use sch_core::xlink::decode_fact;
@@ -23,15 +24,7 @@ impl Store {
     /// Every stored fact whose owning symbol exists, in a stable order. A hint that does not
     /// decode can only come from a foreign writer and is skipped.
     pub fn xlink_facts(&self) -> Result<Vec<XlinkFact>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.id, f.path, h.src_name, h.dst_name
-             FROM edge_hints h
-             JOIN files f ON f.id = h.file_id
-             JOIN symbols s ON s.id = (
-                 SELECT MAX(id) FROM symbols WHERE file_id = h.file_id AND name = h.src_name)
-             WHERE h.kind = ?1 AND f.kind = ?2
-             ORDER BY f.path, h.src_name, h.dst_name",
-        )?;
+        let mut stmt = self.conn.prepare(OWNED_HINTS_OF_KIND_SQL)?;
         let rows = stmt.query_map(
             params![EdgeKind::XlinkFact.as_str(), FileKind::Code.as_str()],
             |r| {
