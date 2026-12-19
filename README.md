@@ -175,7 +175,7 @@ Each project keeps its own index. To see calls that cross repositories (an HTTP 
 
 #### Plain symbol references across repositories
 
-Besides contracts, a call that names a module of a sibling links to the definition that module holds: `cross-repo -> sibling:path:line name [symbol_ref, 0.90] (billing.core#charge)`, and the same pair read from the other end (`cross-repo <- caller`) for the symbol being called. Nothing is stored, and the sibling is asked only for the one name, so a query stays cheap however large the sibling is.
+Besides contracts, a call that names a module of a sibling links to the definition that module holds: `cross-repo -> sibling:path:line name [symbol_ref, 0.90] (billing.core#charge)`, and the same pair read from the other end (`cross-repo <- caller`) for the symbol being called. Nothing is stored, and the sibling is asked only for the one name, so a query stays cheap however large the sibling is, with one exception: a sibling whose index was written by 0.4.0 has no index of the hints by target, and is opened read-only so none is added. Looking up its callers would read every hint row for every symbol, so that sibling is skipped for plain references with the note `workspace: sibling <name> has no plain-reference index (re-index it with this version); plain references to it are not shown`. Its contract links keep working, and indexing it again with this version adds the index.
 
 Ported from Auryn's linkage key resolution (ADR 0004 decisions 2, 3 and 6; `reconcile_linkages` in `linkage.py`, MIT). What follows from it:
 
@@ -196,7 +196,7 @@ Which tools show cross-repository lines: `explore` (each shown symbol), `analyze
 A sibling is opened only when its directory is allowed by a file in **your** configuration, not by the project:
 
 - Path: `$SCHEHERAZADE_WORKSPACE_ALLOW_FILE` if set, else `${XDG_CONFIG_HOME:-$HOME/.config}/scheherazade/allowed-roots.json`.
-- Form: `{"allowed_roots": ["/home/me/work", "/home/me/oss/auryn"]}`. Entries must be absolute and existing; others are ignored and named in the output.
+- Form: `{"allowed_roots": ["/home/me/work", "/home/me/oss/auryn"]}`. Entries must be absolute and existing; others are ignored and named in the output. An entry that `allow` would refuse (below) is ignored the same way when the file is read, so a hand-edited file cannot grant more than the command.
 - Rule: the sibling's real path (symlinks and `..` resolved) must be one of the listed directories or inside one. Otherwise the sibling is `REJECTED`, its index is never opened, and the note says `allow it with: scheherazade workspace allow <dir>`. With no file, nothing is allowed. A file that cannot be read or parsed rejects every sibling, and says so.
 - A project without a `workspace.json` is unaffected and does not read the allowlist.
 
@@ -208,9 +208,11 @@ scheherazade workspace revoke <dir>   # remove it again
 scheherazade workspace list           # the allowlist path and entries, and for this project each listed sibling: allowed, REJECTED or MISSING
 ```
 
-`allow` refuses `/`, your home directory and any directory above it, and anything that is not a directory: allow the folder that holds the projects you trust, not everything you own. `list --json` prints the same as JSON.
+`allow` refuses `/`, your home directory and any directory above it, any directory every local user can write to (such as `/tmp`, since another user could plant a sibling project in it), and anything that is not a directory: allow the folder that holds the projects you trust, not everything you own. `list --json` prints the same as JSON.
 
 **Changed since 0.4.0 (breaking).** In 0.4.0 every sibling in `workspace.json` was opened. A `workspace.json` committed in a cloned repository could therefore list another project of yours by absolute path or `..` and make `explore` and `analyze_impact` read its index (read-only) and print its symbol names into the agent's output. The project's own file can no longer grant itself that access. If you used a workspace with 0.4.0, run `scheherazade workspace allow <dir>` once for each directory that holds your sibling projects (for example `scheherazade workspace allow ~/work`); until then those siblings show as `REJECTED` with that exact command.
+
+**Changed since 0.4.0.** `edge_types` now also filters the cross-repository lines: `edge_types=calls` hides the contract lines (`http_call`, `grpc_link` and the other kinds) that 0.4.0 showed whatever the filter was, and `edge_types=symbol_ref` alone leaves the local walk empty.
 
 ## Architecture
 
