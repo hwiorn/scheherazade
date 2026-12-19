@@ -365,12 +365,20 @@ fn is_valid_ident(s: &str) -> bool {
 }
 
 /// The hint target of a call: the qualified form for the languages whose imports are
-/// resolved, otherwise (or when the callee has an unread shape) the plain callee name.
-fn call_callee(lang: &str, node: Node<'_>, src: &[u8], imports: &calls::ImportMap) -> Option<String> {
-    if calls::handles(lang)
-        && let Some(target) = calls::call_target(lang, node, src, imports)
-    {
-        return Some(target);
+/// resolved (none for a call that cannot be resolved by design), otherwise, or when the callee
+/// has an unread shape, the plain callee name.
+fn call_callee(
+    lang: &str,
+    node: Node<'_>,
+    src: &[u8],
+    imports: &calls::ImportMap,
+) -> Option<String> {
+    if calls::handles(lang) {
+        match calls::call_target(lang, node, src, imports) {
+            calls::Target::Hint(target) => return Some(target),
+            calls::Target::Unresolvable => return None,
+            calls::Target::Unread => {}
+        }
     }
     extract_callee_name(node, src)
 }

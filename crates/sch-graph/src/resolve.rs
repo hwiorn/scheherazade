@@ -19,8 +19,8 @@
 //!
 //! Confidence (stored in `EdgeRecord::confidence`; `classify_edge` turns it and the rivals of
 //! a source into the `~` / `?` markers): 0.98 same-file; 0.96 pinned by path, import or the
-//! enclosing owner and unique; 0.8 method call on a receiver of unknown type whose name only
-//! one method defines (inferred, never several); 0.6 several candidates left after path
+//! enclosing owner and unique; 0.92 a bare name only one free function of the package has
+//! (inferred), 0.7 several (every candidate listed, shown `?`); 0.6 several candidates left after path
 //! matching (ambiguous, every candidate listed, none preferred); 0.9 a path whose module did
 //! not match but whose crate holds exactly one such definition (`#[path]` test modules,
 //! re-exports).
@@ -29,10 +29,10 @@ use sch_core::calls::{CallTarget, parse_call_target};
 use sch_core::{EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::StoredEdgeHint;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const SAME_FILE: f64 = 0.98;
 const PINNED: f64 = 0.96;
-const UNKNOWN_RECEIVER_UNIQUE: f64 = 0.8;
 const AMBIGUOUS: f64 = 0.6;
 /// A qualified path whose module did not match, bounded to the crate it names.
 const IN_CRATE_UNIQUE: f64 = 0.9;
@@ -74,6 +74,8 @@ pub struct ResolutionIndex {
     by_module_and_name: HashMap<(String, String), Vec<i64>>,
     by_owner_and_name: HashMap<(String, String), Vec<i64>>,
     info: HashMap<i64, SymInfo>,
+    /// Module position of every Rust file, computed once.
+    rust_locs: HashMap<String, Arc<RustLoc>>,
 }
 
 /// `Foo<T>` and `a::Foo` both name the type `Foo`.
@@ -369,20 +371,6 @@ fn script_import_tier(spec: &str, cand_file: &str, caller_file: &str) -> Option<
     Some(u8::from(key.len() != tail.len()))
 }
 
-/// Test-only code: a `tests/` directory, a `*_test(s)` file or a `test_*` file.
-fn is_test_path(path: &str) -> bool {
-    let comps = components(path);
-    let Some(file) = comps.last() else {
-        return false;
-    };
-    let stem = stem(file);
-    comps[..comps.len() - 1].contains(&"tests")
-        || stem.ends_with("_tests")
-        || stem.ends_with("_test")
-        || stem.starts_with("test_")
-        || stem == "tests"
-}
-
 fn common_dir_depth(a: &str, b: &str) -> usize {
     dir_components(a)
         .iter()
@@ -411,8 +399,14 @@ impl ResolutionIndex {
             by_module_and_name: HashMap::new(),
             by_owner_and_name: HashMap::new(),
             info: HashMap::with_capacity(ordered.len()),
+            rust_locs: HashMap::new(),
         };
         for s in ordered {
+            if Lang::of(&s.file_path) == Lang::Rust && !index.rust_locs.contains_key(&s.file_path) {
+                index
+                    .rust_locs
+                    .insert(s.file_path.clone(), Arc::new(RustLoc::of(&s.file_path)));
+            }
             index.by_name.entry(s.name.clone()).or_default().push(s.id);
             index
                 .by_file_and_name
@@ -447,6 +441,13 @@ impl ResolutionIndex {
         self.by_file_and_name
             .get(&(file_path.to_string(), src_name.to_string()))
             .copied()
+    }
+
+    fn loc(&self, file: &str) -> Arc<RustLoc> {
+        self.rust_locs
+            .get(file)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(RustLoc::of(file)))
     }
 
     fn file_of(&self, id: i64) -> &str {
@@ -488,7 +489,6 @@ impl ResolutionIndex {
         }
         match parse_call_target(&h.dst_name) {
             CallTarget::Bare(name) => self.resolve_bare(h, src_id, name, &mut emit),
-            CallTarget::Member(name) => self.resolve_member(h, src_id, name, &mut emit),
             CallTarget::SelfMember(name) => self.resolve_self_member(h, src_id, name, &mut emit),
             CallTarget::OwnerMember { owner, name } => {
                 self.resolve_owner_member(h, owner, name, &mut emit)
@@ -520,42 +520,14 @@ impl ResolutionIndex {
         // A bare name of another file reaches the caller through a glob import or the
         // prelude, so for Rust it names something of the caller's own crate.
         let free = if Lang::of(&h.file_path) == Lang::Rust {
-            let caller = RustLoc::of(&h.file_path);
+            let caller = self.loc(&h.file_path);
             free.into_iter()
-                .filter(|id| RustLoc::of(self.file_of(*id)).package_root == caller.package_root)
+                .filter(|id| self.loc(self.file_of(*id)).package_root == caller.package_root)
                 .collect()
         } else {
             free
         };
         emit.candidates(free, src_id, 0.92, 0.7);
-    }
-
-    fn resolve_member(&self, h: &StoredEdgeHint, src_id: i64, name: &str, emit: &mut Emitter<'_>) {
-        let caller_loc = (Lang::of(&h.file_path) == Lang::Rust).then(|| RustLoc::of(&h.file_path));
-        let caller_is_test = is_test_path(&h.file_path);
-        let methods: Vec<i64> = self
-            .by_name
-            .get(name)
-            .map(|ids| {
-                ids.iter()
-                    .copied()
-                    .filter(|id| self.owner_of(*id).is_some())
-                    // A method of another crate is not reachable without a path or an import
-                    // naming that crate, and a test helper is not called by production code.
-                    .filter(|id| {
-                        caller_loc.as_ref().is_none_or(|c| {
-                            RustLoc::of(self.file_of(*id)).package_root == c.package_root
-                        })
-                    })
-                    .filter(|id| caller_is_test || !is_test_path(self.file_of(*id)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Without the receiver's type the name is all there is: a name that several types
-        // define says nothing, so only a single definition becomes an (inferred) edge.
-        if methods.len() == 1 {
-            emit.candidates(methods, src_id, UNKNOWN_RECEIVER_UNIQUE, AMBIGUOUS);
-        }
     }
 
     /// Members of `owner` named `name`: those in the caller's file when it has any, else in
@@ -575,10 +547,10 @@ impl ResolutionIndex {
             return local;
         }
         if Lang::of(&h.file_path) == Lang::Rust {
-            let caller = RustLoc::of(&h.file_path);
+            let caller = self.loc(&h.file_path);
             return all
                 .into_iter()
-                .filter(|id| RustLoc::of(self.file_of(*id)).package_root == caller.package_root)
+                .filter(|id| self.loc(self.file_of(*id)).package_root == caller.package_root)
                 .collect();
         }
         all
@@ -628,7 +600,7 @@ impl ResolutionIndex {
         if qual.is_empty() {
             return self.resolve_bare(h, src_id, leaf, emit);
         }
-        let caller = RustLoc::of(&h.file_path);
+        let caller = self.loc(&h.file_path);
         let owner_seg = qual
             .last()
             .filter(|s| s.chars().next().is_some_and(char::is_uppercase));
@@ -657,7 +629,7 @@ impl ResolutionIndex {
         let mut scored: Vec<(u8, i64)> = pool
             .into_iter()
             .filter_map(|id| {
-                let cand = RustLoc::of(self.file_of(id));
+                let cand = self.loc(self.file_of(id));
                 if module_qual.is_empty() {
                     return (cand.package_root == caller.package_root).then_some((0, id));
                 }
@@ -706,7 +678,7 @@ impl ResolutionIndex {
             .into_iter()
             .filter(|id| *id != src_id)
             .filter(|id| {
-                let cand = RustLoc::of(self.file_of(*id));
+                let cand = self.loc(self.file_of(*id));
                 if crate_local {
                     cand.package_root == caller.package_root
                 } else {

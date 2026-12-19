@@ -19,7 +19,6 @@ pub const IMPORT_SEP: char = '#';
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallTarget<'a> {
     Bare(&'a str),
-    Member(&'a str),
     SelfMember(&'a str),
     OwnerMember {
         owner: &'a str,
@@ -54,9 +53,6 @@ pub fn parse_call_target(dst: &str) -> CallTarget<'_> {
             },
         };
     }
-    if let Some(name) = dst.strip_prefix('.') {
-        return CallTarget::Member(name);
-    }
     if dst.contains("::") {
         return CallTarget::Path(dst.split("::").collect());
     }
@@ -88,7 +84,6 @@ mod tests {
     #[test]
     fn every_form_parses_to_its_variant() {
         assert_eq!(parse_call_target("f"), CallTarget::Bare("f"));
-        assert_eq!(parse_call_target(".f"), CallTarget::Member("f"));
         assert_eq!(parse_call_target("self.f"), CallTarget::SelfMember("f"));
         assert_eq!(parse_call_target("this.f"), CallTarget::SelfMember("f"));
         assert_eq!(parse_call_target("cls.f"), CallTarget::SelfMember("f"));
@@ -125,7 +120,6 @@ mod tests {
     fn leaf_name_is_the_symbol_in_every_form() {
         for (dst, leaf) in [
             ("f", "f"),
-            (".f", "f"),
             ("self.f", "f"),
             ("Foo.create", "create"),
             ("crate::a::b::f", "f"),
@@ -139,7 +133,7 @@ mod tests {
     #[test]
     fn only_a_bare_name_is_unqualified() {
         assert!(!is_qualified("f"));
-        for dst in [".f", "self.f", "a::f", "./x#f"] {
+        for dst in ["self.f", "a::f", "./x#f"] {
             assert!(is_qualified(dst), "{dst}");
         }
     }

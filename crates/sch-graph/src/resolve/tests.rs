@@ -282,57 +282,15 @@ fn a_bare_call_binds_a_free_function_and_never_a_method() {
 }
 
 #[test]
-fn a_method_on_an_unknown_receiver_is_inferred_and_only_among_methods() {
-    let syms = vec![
-        func(1, "a.py", "run", 1, 3),
-        sym(2, "b.py", "K", "class", 1, 10),
-        func(3, "b.py", "go", 2, 4),
-        func(4, "c.py", "go", 1, 3),
-    ];
-    let got = resolve(&syms, hint("a.py", "run", ".go"));
-    assert_eq!(dsts(&got), vec![3]);
-    assert!(!is_pinned(got[0].1), "never extracted-grade: {got:?}");
-}
-
-#[test]
-fn a_method_name_several_types_define_is_not_guessed_on_an_unknown_receiver() {
-    let syms = vec![
-        func(1, "a.py", "run", 1, 3),
-        sym(2, "b.py", "K", "class", 1, 10),
-        func(3, "b.py", "go", 2, 4),
-        sym(4, "c.py", "L", "class", 1, 10),
-        func(5, "c.py", "go", 2, 4),
-    ];
-    assert!(resolve(&syms, hint("a.py", "run", ".go")).is_empty());
-}
-
-#[test]
-fn an_unknown_receiver_method_stays_in_its_crate_and_out_of_test_helpers() {
-    let syms = vec![
-        func(1, "k/src/lib.rs", "run", 1, 3),
-        sym(2, "j/src/other.rs", "Far", "impl", 1, 10),
-        func(3, "j/src/other.rs", "output", 2, 4),
-        sym(4, "k/src/ext_tests.rs", "Ext", "impl", 1, 10),
-        func(5, "k/src/ext_tests.rs", "unwrap", 2, 4),
-        sym(6, "k/src/near.rs", "Near", "impl", 1, 10),
-        func(7, "k/src/near.rs", "step", 2, 4),
-    ];
-    let h = |dst: &str| hint("k/src/lib.rs", "run", dst);
-    assert!(resolve(&syms, h(".output")).is_empty(), "another crate");
-    assert!(resolve(&syms, h(".unwrap")).is_empty(), "a test helper");
-    assert_eq!(dsts(&resolve(&syms, h(".step"))), vec![7]);
-}
-
-#[test]
-fn a_same_file_method_does_not_win_over_other_methods_of_the_name() {
+fn a_bare_name_with_several_definitions_lists_each_as_ambiguous() {
     let syms = vec![
         func(1, "k/src/a.rs", "run", 1, 3),
-        sym(2, "k/src/a.rs", "Fake", "impl", 10, 20),
-        func(3, "k/src/a.rs", "translate", 11, 13),
-        sym(4, "k/src/real.rs", "Router", "impl", 1, 10),
-        func(5, "k/src/real.rs", "translate", 2, 4),
+        func(2, "k/src/b.rs", "send", 1, 3),
+        func(3, "k/src/c.rs", "send", 1, 3),
     ];
-    assert!(resolve(&syms, hint("k/src/a.rs", "run", ".translate")).is_empty());
+    let got = resolve(&syms, hint("k/src/a.rs", "run", "send"));
+    assert_eq!(dsts(&got), vec![2, 3]);
+    assert!(got.iter().all(|p| !is_pinned(p.1)), "{got:?}");
 }
 
 // ---- Python -------------------------------------------------------------------------

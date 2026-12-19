@@ -5,7 +5,9 @@
 //! Ported from: Graphify `parse_python_import_aliases` (symbol_resolution.py:148) for the
 //! per-file alias map; codegraph `resolution/name-matcher.ts` use-tree flattening (:11776) for
 //! Rust `use` bindings; Auryn `ingestors/typescript/file_parser.py:818` for `import {a as b}`.
-//! A name two imports bind differently is dropped (never guessed).
+//! A name two imports bind differently is dropped (never guessed). A method call on a
+//! receiver whose type is not lexically known (`x.f()`) yields no hint: the name alone does
+//! not say which type's `f` it is (Graphify ARCHITECTURE.md:418-440).
 
 use sch_core::calls::{IMPORT_SEP, is_self_receiver};
 use std::collections::HashMap;
@@ -65,7 +67,9 @@ fn text<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
 }
 
 fn is_ident(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 fn is_capitalized(s: &str) -> bool {
@@ -126,10 +130,7 @@ fn rust_use_tree(node: Node<'_>, prefix: &mut Vec<String>, src: &[u8], map: &mut
         "identifier" | "type_identifier" => {
             if let Some(name) = text(node, src) {
                 let full = prefix.iter().map(String::as_str).chain([name]);
-                map.bind(
-                    name,
-                    Binding::RustPath(full.collect::<Vec<_>>().join("::")),
-                );
+                map.bind(name, Binding::RustPath(full.collect::<Vec<_>>().join("::")));
             }
         }
         "self" => {
@@ -142,11 +143,7 @@ fn rust_use_tree(node: Node<'_>, prefix: &mut Vec<String>, src: &[u8], map: &mut
             if let Some(segs) = rust_path_segments(node, src)
                 && let Some(alias) = segs.last().cloned()
             {
-                let full: Vec<&str> = prefix
-                    .iter()
-                    .chain(&segs)
-                    .map(String::as_str)
-                    .collect();
+                let full: Vec<&str> = prefix.iter().chain(&segs).map(String::as_str).collect();
                 map.bind(&alias, Binding::RustPath(full.join("::")));
             }
         }
@@ -158,11 +155,7 @@ fn rust_use_tree(node: Node<'_>, prefix: &mut Vec<String>, src: &[u8], map: &mut
                 return;
             };
             if let Some(segs) = rust_path_segments(path, src) {
-                let full: Vec<&str> = prefix
-                    .iter()
-                    .chain(&segs)
-                    .map(String::as_str)
-                    .collect();
+                let full: Vec<&str> = prefix.iter().chain(&segs).map(String::as_str).collect();
                 map.bind(alias, Binding::RustPath(full.join("::")));
             }
         }
@@ -191,12 +184,22 @@ fn rust_use_tree(node: Node<'_>, prefix: &mut Vec<String>, src: &[u8], map: &mut
     }
 }
 
+/// What a call node becomes.
+pub(crate) enum Target {
+    /// The hint's `dst_name`.
+    Hint(String),
+    /// A call that cannot be resolved by design (receiver of unknown type): no hint.
+    Unresolvable,
+    /// A callee shape this module does not read: the caller falls back to the plain name.
+    Unread,
+}
+
 /// A Rust callee as written: a path (`a::b::f`), a method on `self`, or a method on an
 /// expression whose type is not lexically known.
 enum RustCallee {
     Path(Vec<String>),
     SelfMethod(String),
-    Method(String),
+    Method,
 }
 
 fn rust_callee(func: Node<'_>, src: &[u8]) -> Option<RustCallee> {
@@ -210,30 +213,31 @@ fn rust_callee(func: Node<'_>, src: &[u8]) -> Option<RustCallee> {
             Some(if value.kind() == "self" {
                 RustCallee::SelfMethod(field)
             } else {
-                RustCallee::Method(field)
+                RustCallee::Method
             })
         }
         _ => None,
     }
 }
 
-fn rust_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Option<String> {
-    Some(match rust_callee(func, src)? {
+fn rust_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Target {
+    let Some(callee) = rust_callee(func, src) else {
+        return Target::Unread;
+    };
+    Target::Hint(match callee {
         RustCallee::SelfMethod(name) => format!("self.{name}"),
-        RustCallee::Method(name) => format!(".{name}"),
-        RustCallee::Path(segs) => {
-            match imports.get(&segs[0]) {
-                Some(Binding::RustPath(full)) => {
-                    let mut out = full.clone();
-                    for seg in &segs[1..] {
-                        out.push_str("::");
-                        out.push_str(seg);
-                    }
-                    out
+        RustCallee::Method => return Target::Unresolvable,
+        RustCallee::Path(segs) => match imports.get(&segs[0]) {
+            Some(Binding::RustPath(full)) => {
+                let mut out = full.clone();
+                for seg in &segs[1..] {
+                    out.push_str("::");
+                    out.push_str(seg);
                 }
-                _ => segs.join("::"),
+                out
             }
-        }
+            _ => segs.join("::"),
+        },
     })
 }
 
@@ -325,10 +329,15 @@ fn join_module(base: &str, parts: &[String]) -> String {
 enum ChainCallee {
     Chain(Vec<String>),
     /// A member of an expression that is not a name chain (`f().g()`, `x[0].g()`).
-    Method(String),
+    Method,
 }
 
-fn chain_callee(func: Node<'_>, src: &[u8], member_kind: &str, prop_field: &str) -> Option<ChainCallee> {
+fn chain_callee(
+    func: Node<'_>,
+    src: &[u8],
+    member_kind: &str,
+    prop_field: &str,
+) -> Option<ChainCallee> {
     fn chain(
         node: Node<'_>,
         src: &[u8],
@@ -363,26 +372,27 @@ fn chain_callee(func: Node<'_>, src: &[u8], member_kind: &str, prop_field: &str)
     if func.kind() == member_kind {
         let prop = text(func.child_by_field_name(prop_field)?, src)?;
         if is_ident(prop) {
-            return Some(ChainCallee::Method(prop.to_string()));
+            return Some(ChainCallee::Method);
         }
     }
     None
 }
 
-fn python_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Option<String> {
-    let segs = match chain_callee(func, src, "attribute", "attribute")? {
-        ChainCallee::Method(name) => return Some(format!(".{name}")),
-        ChainCallee::Chain(segs) => segs,
+fn python_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Target {
+    let segs = match chain_callee(func, src, "attribute", "attribute") {
+        None => return Target::Unread,
+        Some(ChainCallee::Method) => return Target::Unresolvable,
+        Some(ChainCallee::Chain(segs)) => segs,
     };
-    let (head, name) = (&segs[0], segs.last()?);
+    let (head, name) = (&segs[0], &segs[segs.len() - 1]);
     if segs.len() == 1 {
-        return Some(match imports.get(head) {
+        return Target::Hint(match imports.get(head) {
             Some(Binding::Symbol { module, name }) => format!("{module}{IMPORT_SEP}{name}"),
             _ => name.clone(),
         });
     }
     let mids = &segs[1..segs.len() - 1];
-    Some(match imports.get(head) {
+    Target::Hint(match imports.get(head) {
         Some(Binding::Module(base)) => format!("{}{IMPORT_SEP}{name}", join_module(base, mids)),
         Some(Binding::Symbol { module, name: sym }) if mids.is_empty() => {
             if is_capitalized(sym) {
@@ -394,10 +404,10 @@ fn python_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Option<Stri
                 )
             }
         }
-        Some(_) => format!(".{name}"),
+        Some(_) => return Target::Unresolvable,
         None if segs.len() == 2 && is_self_receiver(head) => format!("self.{name}"),
         None if segs.len() == 2 && is_capitalized(head) => format!("{head}.{name}"),
-        None => format!(".{name}"),
+        None => return Target::Unresolvable,
     })
 }
 
@@ -428,9 +438,8 @@ fn script_import(node: Node<'_>, src: &[u8], map: &mut ImportMap) {
                         if item.kind() != "import_specifier" {
                             continue;
                         }
-                        let Some(name) = item
-                            .child_by_field_name("name")
-                            .and_then(|n| text(n, src))
+                        let Some(name) =
+                            item.child_by_field_name("name").and_then(|n| text(n, src))
                         else {
                             continue;
                         };
@@ -463,47 +472,44 @@ fn script_import(node: Node<'_>, src: &[u8], map: &mut ImportMap) {
     }
 }
 
-fn script_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Option<String> {
-    let segs = match chain_callee(func, src, "member_expression", "property")? {
-        ChainCallee::Method(name) => return Some(format!(".{name}")),
-        ChainCallee::Chain(segs) => segs,
+fn script_target(func: Node<'_>, src: &[u8], imports: &ImportMap) -> Target {
+    let segs = match chain_callee(func, src, "member_expression", "property") {
+        None => return Target::Unread,
+        Some(ChainCallee::Method) => return Target::Unresolvable,
+        Some(ChainCallee::Chain(segs)) => segs,
     };
-    let (head, name) = (&segs[0], segs.last()?);
+    let (head, name) = (&segs[0], &segs[segs.len() - 1]);
     if segs.len() == 1 {
-        return Some(match imports.get(head) {
+        return Target::Hint(match imports.get(head) {
             Some(Binding::Symbol { module, name }) => format!("{module}{IMPORT_SEP}{name}"),
             _ => name.clone(),
         });
     }
     if segs.len() > 2 {
-        return Some(format!(".{name}"));
+        return Target::Unresolvable;
     }
-    Some(match imports.get(head) {
+    Target::Hint(match imports.get(head) {
         Some(Binding::Module(spec)) => format!("{spec}{IMPORT_SEP}{name}"),
         Some(Binding::Symbol { module, name: sym }) => {
             format!("{module}{IMPORT_SEP}{sym}.{name}")
         }
-        Some(_) => format!(".{name}"),
+        Some(_) => return Target::Unresolvable,
         None if is_self_receiver(head) => format!("self.{name}"),
         None if is_capitalized(head) => format!("{head}.{name}"),
-        None => format!(".{name}"),
+        None => return Target::Unresolvable,
     })
 }
 
-/// The hint target of a call node, or `None` when its callee has a shape this module does not
-/// read (the caller then falls back to the plain callee name).
-pub(crate) fn call_target(
-    lang: &str,
-    call: Node<'_>,
-    src: &[u8],
-    imports: &ImportMap,
-) -> Option<String> {
-    let func = call.child_by_field_name("function")?;
+/// The hint target of a call node.
+pub(crate) fn call_target(lang: &str, call: Node<'_>, src: &[u8], imports: &ImportMap) -> Target {
+    let Some(func) = call.child_by_field_name("function") else {
+        return Target::Unread;
+    };
     match lang {
         "rust" => rust_target(func, src, imports),
         "python" => python_target(func, src, imports),
         "typescript" | "tsx" | "javascript" | "jsx" => script_target(func, src, imports),
-        _ => None,
+        _ => Target::Unread,
     }
 }
 
@@ -579,9 +585,13 @@ mod tests {
             "src/a.rs",
             "impl Foo { fn run(&self) { self.step(); self.inner.step2(); other.go(); make().go2(); } }",
         );
-        for dst in ["self.step", ".step2", ".go", ".go2"] {
-            assert!(has(&h, "run", dst), "{dst} in {h:?}");
-        }
+        assert!(has(&h, "run", "self.step"), "{h:?}");
+        // `make()` inside `make().go2()` is a bare call of its own; no `go`, `go2`, `step2`.
+        assert_eq!(
+            h.iter().map(|(_, d)| d.as_str()).collect::<Vec<_>>(),
+            vec!["make", "self.step"],
+            "calls on a receiver of unknown type leave no hint"
+        );
     }
 
     #[test]
@@ -610,9 +620,11 @@ mod tests {
             "a.py",
             "class K:\n    def run(self):\n        self.step()\n        K.make()\n        obj.go()\n        build().go2()\n",
         );
-        for dst in ["self.step", "K.make", ".go", ".go2"] {
+        for dst in ["self.step", "K.make"] {
             assert!(has(&h, "run", dst), "{dst} in {h:?}");
         }
+        // `build()` inside `build().go2()` is a bare call of its own.
+        assert_eq!(h.len(), 3, "unknown receivers leave no hint: {h:?}");
     }
 
     #[test]
@@ -628,11 +640,14 @@ mod tests {
             "../lib/util#fn",
             "./svc#Svc.make",
             "self.step",
-            ".go",
-            ".go3",
         ] {
             assert!(has(&h, "run", dst), "{dst} in {h:?}");
         }
+        assert_eq!(
+            h.len(),
+            5,
+            "other.go() and ns.deep.go3() leave no hint: {h:?}"
+        );
     }
 
     #[test]
