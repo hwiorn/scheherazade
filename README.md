@@ -153,11 +153,15 @@ Besides HTTP client-to-route links, the indexer connects the using side of a con
 | Kind | Using side | Definition |
 |---|---|---|
 | `orm_map` | SQLAlchemy model with `__tablename__` | `CREATE TABLE` in a `.sql` file |
-| `grpc_link` | `<Svc>Stub` / `<Svc>Client` call; server class or `impl` of the service | `rpc` in a `.proto` file |
-| `graphql_link` | `gql` template or `gql()` call; resolver map, decorator or root-type class | root field in a `.graphql` schema |
+| `grpc_link` | `<Svc>Stub` / `<Svc>Client` call (Python, Rust, TypeScript/JavaScript, Ruby, Go `pb.New<Svc>Client`); server class, `impl` or Go struct embedding `Unimplemented<Svc>Server`; a type that defines every rpc of a service (method set); Node `server.addService(pkg.<Svc>.service, {rpc: handler})` | `rpc` in a `.proto` file |
+| `graphql_link` | `gql` template or `gql()` call; resolver map, decorator or root-type class (`QueryType`, `Types::QueryType`, `<Type>Resolver`, Go gqlgen `queryResolver` receivers) | root field in a `.graphql` schema |
 | `event_link` | subscriber of a literal topic string | publisher of the same topic (different file, at most 16 on a side) |
 
-Not built, because Auryn has no matching seam or the inputs are not visible to the indexer: Rails, Diesel and sqlx models, Go clients and servers, Java and Kotlin event forms. Two costs to know: link facts are re-extracted once after an upgrade (the extraction policy changed; an interrupted conversion resumes), and a project that has any `.sql`, `.proto` or `.graphql` file or any recorded fact rebuilds the whole graph on every incremental sync instead of only the changed files' part, because a contract can be edited far from its users.
+Event forms read: `.send/.produce/.publish`, `.subscribe`, Go `.Publish/.Subscribe` and the other NATS, amqp091, go-redis, franz-go, sarama and kafka-go calls (each argument is read in the slot the client gives it, so `Publish(subject, "payload")` names no topic), Kafka `Topic`/`GroupTopics` literals, Spring `convertAndSend` and `@KafkaListener`/`@RabbitListener`.
+
+Java and Kotlin facts need a method symbol, and no Java or Kotlin grammar is compiled in: they are produced only where a grammar library is installed (see `treesit`). Without one those files yield no event facts; this was tested with hand-built symbols, not through the indexer.
+
+Not built, because Auryn has no matching seam: Rails/ActiveRecord, Diesel and sqlx models (Auryn's ORM seam reads SQLAlchemy only), Go `pb.Register<Svc>Server(s, &impl{})` registrations, Go GraphQL operation documents (Auryn reads `.js`, `.ts`, `.py` and `.rb` hosts only), transitive Go struct embedding, and a registered Node handler defined in another file than its `addService` call (Auryn resolves it project-wide, a fact here hangs on a symbol of its own file). The method-set rule is Auryn's and can link a wrapper that merely mirrors the rpc names of a service (seen once on real code: a client wrapper with `Attach` and `Detach`). Two costs to know: link facts are re-extracted once after an upgrade (the extraction policy changed; an interrupted conversion resumes), and a project that has any `.sql`, `.proto` or `.graphql` file or any recorded fact rebuilds the whole graph on every incremental sync instead of only the changed files' part, because a contract can be edited far from its users. Every file that mentions `grpc`, `_pb` or `tonic` stores one `grpc.member` fact per method of each concrete type with two or more methods, which is the price of the method-set rule.
 
 ### Workspaces (links across repositories)
 
