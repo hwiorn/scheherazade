@@ -69,8 +69,6 @@ static PY_BASES: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*class\s+\w+\s*\(([^
 static RUBY_BASE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*class\s+[\w:]+\s*<\s*([\w:]+)"));
 static RUST_IMPL: LazyLock<Regex> =
     LazyLock::new(|| re(r"^\s*impl(?:<[^>]*>)?\s+([\w:]+)(?:<[^>]*>)?\s+for\s+"));
-static GO_RECEIVER: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^func\s*\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)"));
 static GO_STRUCT: LazyLock<Regex> = LazyLock::new(|| re(r"^\w+(?:\s*\[[^\]]*\])?\s*struct\s*\{"));
 static GO_EMBEDDED: LazyLock<Regex> =
     LazyLock::new(|| re(r"^\*?\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\[[^\]]*\])?$"));
