@@ -11,6 +11,7 @@
 //! The file is per project and links are read from the listing project's side, so two projects
 //! that should see each other list each other.
 
+use self::allow::Allowlist;
 use anyhow::{Context, Result};
 use sch_core::Config;
 use sch_graph::crossrepo::{CrossEnd, CrossLink, CrossReport, RepoData, cross_links};
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod allow;
 mod sibling_cache;
 
 pub const WORKSPACE_FILE: &str = "workspace.json";
@@ -52,9 +54,22 @@ pub enum SiblingState {
     Missing(String),
     /// The index could not be read: locked, not a database, or written by an older format.
     Unreadable(String),
-    /// The listing is not acceptable (the index leaves the listed directory, the entry names
-    /// this project itself).
+    /// The listing is not acceptable (the directory is outside the user's allowlist, the index
+    /// leaves the listed directory, the entry names this project itself).
     Rejected(String),
+}
+
+impl SiblingState {
+    /// The word that names the state in output, and its reason (empty when `Ready`).
+    pub fn label(&self) -> (&'static str, &str) {
+        match self {
+            SiblingState::Ready => ("READY", ""),
+            SiblingState::Stale(why) => ("STALE", why),
+            SiblingState::Missing(why) => ("MISSING", why),
+            SiblingState::Unreadable(why) => ("UNREADABLE", why),
+            SiblingState::Rejected(why) => ("REJECTED", why),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -82,61 +97,53 @@ fn valid_name(name: &str) -> bool {
 impl Workspace {
     /// `None` when the project has no workspace file: nothing about it changes.
     pub fn load(config: &Config) -> Option<Workspace> {
-        let file = config
-            .project_root
-            .join(".scheherazade")
-            .join(WORKSPACE_FILE);
-        let text = match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(e) => return Some(Workspace::broken(&file, &e.to_string())),
-        };
-        let parsed: WorkspaceFile = match serde_json::from_str(&text) {
+        let parsed = match read_workspace_file(config)? {
             Ok(parsed) => parsed,
-            Err(e) => return Some(Workspace::broken(&file, &e.to_string())),
+            Err(why) => return Some(Workspace::broken(why)),
         };
-        let own_name = project_name(&config.project_root);
+        let allowlist = Allowlist::load(config.workspace_allow_file.as_deref());
+        let (entries, problems) = list_entries(config, parsed);
         let own_root = config.project_root.canonicalize().ok();
         let mut workspace = Workspace {
             siblings: Vec::new(),
-            problems: Vec::new(),
+            problems: allowlist.notes.clone(),
         };
-        for entry in parsed.siblings {
-            let name = entry.name.clone().unwrap_or_else(|| {
-                entry
-                    .root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            if !valid_name(&name) {
-                workspace.problems.push(format!(
-                    "sibling name {name:?} is empty or has a space, colon or slash"
-                ));
-                continue;
-            }
-            if name == own_name || workspace.siblings.iter().any(|s| s.name == name) {
-                workspace.problems.push(format!(
-                    "sibling name {name} is used twice in the workspace"
-                ));
-                continue;
-            }
-            let root = if entry.root.is_absolute() {
-                entry.root.clone()
-            } else {
-                config.project_root.join(&entry.root)
-            };
+        workspace.problems.extend(problems);
+        for (name, root) in entries {
             workspace
                 .siblings
-                .push(open_sibling(name, root, own_root.as_deref()));
+                .push(open_sibling(name, root, own_root.as_deref(), &allowlist));
         }
         Some(workspace)
     }
 
-    fn broken(file: &Path, why: &str) -> Workspace {
+    /// What the workspace file lists and what may be linked, without opening any sibling index.
+    pub fn inspect(config: &Config) -> Option<Inspection> {
+        let parsed = match read_workspace_file(config)? {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                return Some(Inspection {
+                    notes: vec![why],
+                    siblings: Vec::new(),
+                });
+            }
+        };
+        let allowlist = Allowlist::load(config.workspace_allow_file.as_deref());
+        let (entries, problems) = list_entries(config, parsed);
+        let own_root = config.project_root.canonicalize().ok();
+        let siblings = entries
+            .into_iter()
+            .map(|(name, root)| admit(name, root, own_root.as_deref(), &allowlist))
+            .collect();
+        let mut notes = allowlist.notes.clone();
+        notes.extend(problems);
+        Some(Inspection { notes, siblings })
+    }
+
+    fn broken(why: String) -> Workspace {
         Workspace {
             siblings: Vec::new(),
-            problems: vec![format!("cannot use {}: {why}", file.display())],
+            problems: vec![why],
         }
     }
 
@@ -148,15 +155,12 @@ impl Workspace {
             .map(|p| format!("workspace: {p}"))
             .collect();
         for s in &self.siblings {
-            let (word, why, effect) = match &s.state {
+            let effect = match &s.state {
                 SiblingState::Ready => continue,
-                SiblingState::Stale(why) => {
-                    ("STALE", why, "its cross-repo links may be out of date")
-                }
-                SiblingState::Missing(why) => ("MISSING", why, "links to it are not shown"),
-                SiblingState::Unreadable(why) => ("UNREADABLE", why, "links to it are not shown"),
-                SiblingState::Rejected(why) => ("REJECTED", why, "links to it are not shown"),
+                SiblingState::Stale(_) => "its cross-repo links may be out of date",
+                _ => "links to it are not shown",
             };
+            let (word, why) = s.state.label();
             notes.push(format!(
                 "workspace: sibling {} ({}) {word}: {why}; {effect}",
                 s.name,
@@ -179,6 +183,73 @@ impl Workspace {
     }
 }
 
+/// What `Workspace::inspect` found: notes, and per listed sibling the canonical root that would
+/// be opened (`Ok`) or the sibling as it is refused (`Err`).
+pub struct Inspection {
+    pub notes: Vec<String>,
+    pub siblings: Vec<std::result::Result<Admitted, Sibling>>,
+}
+
+/// A listed sibling that passed every check made before its index is opened.
+pub struct Admitted {
+    pub name: String,
+    pub root: PathBuf,
+}
+
+/// `None` without a workspace file; `Err` is the note for one that cannot be used.
+fn read_workspace_file(config: &Config) -> Option<std::result::Result<WorkspaceFile, String>> {
+    let file = config
+        .project_root
+        .join(".scheherazade")
+        .join(WORKSPACE_FILE);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(unusable(&file, &e.to_string()))),
+    };
+    Some(serde_json::from_str(&text).map_err(|e| unusable(&file, &e.to_string())))
+}
+
+fn unusable(file: &Path, why: &str) -> String {
+    format!("cannot use {}: {why}", file.display())
+}
+
+/// The listed siblings with their names and absolute (not yet canonical) roots, and a note for
+/// every entry that is dropped.
+fn list_entries(config: &Config, parsed: WorkspaceFile) -> (Vec<(String, PathBuf)>, Vec<String>) {
+    let own_name = project_name(&config.project_root);
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut problems = Vec::new();
+    for entry in parsed.siblings {
+        let name = entry.name.clone().unwrap_or_else(|| {
+            entry
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        if !valid_name(&name) {
+            problems.push(format!(
+                "sibling name {name:?} is empty or has a space, colon or slash"
+            ));
+            continue;
+        }
+        if name == own_name || entries.iter().any(|(n, _)| *n == name) {
+            problems.push(format!(
+                "sibling name {name} is used twice in the workspace"
+            ));
+            continue;
+        }
+        let root = if entry.root.is_absolute() {
+            entry.root.clone()
+        } else {
+            config.project_root.join(&entry.root)
+        };
+        entries.push((name, root));
+    }
+    (entries, problems)
+}
+
 fn project_name(root: &Path) -> String {
     root.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -194,23 +265,53 @@ fn sibling(name: String, root: PathBuf, state: SiblingState) -> Sibling {
     }
 }
 
-/// Opens one listed sibling read-only and reads what linking needs, or says why not.
-fn open_sibling(name: String, root: PathBuf, own_root: Option<&Path>) -> Sibling {
+/// The checks made before a sibling's index is touched: its directory exists, it is not this
+/// project, and its canonical root (symlinks and `..` resolved) is inside an allowed root.
+fn admit(
+    name: String,
+    root: PathBuf,
+    own_root: Option<&Path>,
+    allowlist: &Allowlist,
+) -> std::result::Result<Admitted, Sibling> {
     let canonical = match root.canonicalize() {
         Ok(c) if c.is_dir() => c,
         Ok(c) => {
             let why = format!("{} is not a directory", c.display());
-            return sibling(name, root, SiblingState::Missing(why));
+            return Err(sibling(name, root, SiblingState::Missing(why)));
         }
         Err(e) => {
             let why = format!("cannot open the directory: {e}");
-            return sibling(name, root, SiblingState::Missing(why));
+            return Err(sibling(name, root, SiblingState::Missing(why)));
         }
     };
     if own_root == Some(canonical.as_path()) {
         let why = "the entry is this project itself".to_string();
-        return sibling(name, canonical, SiblingState::Rejected(why));
+        return Err(sibling(name, canonical, SiblingState::Rejected(why)));
     }
+    if !allowlist.permits(&canonical) {
+        let why = allowlist.refusal(&canonical);
+        return Err(sibling(name, canonical, SiblingState::Rejected(why)));
+    }
+    Ok(Admitted {
+        name,
+        root: canonical,
+    })
+}
+
+/// Opens one listed sibling read-only and reads what linking needs, or says why not.
+fn open_sibling(
+    name: String,
+    root: PathBuf,
+    own_root: Option<&Path>,
+    allowlist: &Allowlist,
+) -> Sibling {
+    let Admitted {
+        name,
+        root: canonical,
+    } = match admit(name, root, own_root, allowlist) {
+        Ok(admitted) => admitted,
+        Err(refused) => return refused,
+    };
     let db = canonical.join(".scheherazade").join("index.db");
     let db = match db.canonicalize() {
         Ok(db) => db,
@@ -265,9 +366,19 @@ fn read_sibling(
     })
 }
 
+/// Every sibling index this process opened: lets a test prove a rejected sibling never is.
+#[cfg(test)]
+pub(crate) static OPENED_INDEXES: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The only way this module opens another project's index: no writes, no migration, and a
 /// short wait on its locks.
 fn open_read_only(db: &Path) -> std::result::Result<Store, String> {
+    #[cfg(test)]
+    OPENED_INDEXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(db.to_path_buf());
     let store = Store::open_readonly(db).map_err(|e| format!("{e:#}"))?;
     store
         .connection()
@@ -305,7 +416,7 @@ pub struct CrossContext {
 }
 
 /// `text` with every control character (line breaks included) replaced by a space.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

@@ -8,7 +8,7 @@ use sch_core::Config;
 use sch_store::Store;
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn write(root: &Path, rel: &str, body: &str) {
     let path = root.join(rel);
@@ -36,7 +36,37 @@ fn indexed(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
+/// The allowlist a test hands to the project at `dir`; it lives next to the project only so the
+/// test helpers can find it, the code under test is given the path explicitly.
+fn allow_file(dir: &Path) -> PathBuf {
+    dir.join(".scheherazade").join("test-allowed-roots.json")
+}
+
+fn write_allow(dir: &Path, roots: &[&Path]) {
+    write_allow_raw(
+        dir,
+        &json!({ "allowed_roots": roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>() })
+            .to_string(),
+    );
+}
+
+fn write_allow_raw(dir: &Path, text: &str) {
+    write(dir, ".scheherazade/test-allowed-roots.json", text);
+}
+
+/// Lists the siblings and allows exactly their directories (a directory that does not exist
+/// cannot be allowed, and is reported as missing before the allowlist is asked).
 fn list_siblings(dir: &Path, siblings: &[(&str, &Path)]) {
+    let roots: Vec<&Path> = siblings
+        .iter()
+        .map(|(_, root)| *root)
+        .filter(|root| root.exists())
+        .collect();
+    write_allow(dir, &roots);
+    write_workspace_file(dir, siblings);
+}
+
+fn write_workspace_file(dir: &Path, siblings: &[(&str, &Path)]) {
     let entries: Vec<Value> = siblings
         .iter()
         .map(|(name, root)| json!({ "name": name, "root": root }))
@@ -51,6 +81,7 @@ fn list_siblings(dir: &Path, siblings: &[(&str, &Path)]) {
 async fn server(dir: &Path) -> std::sync::Arc<McpServer> {
     let mut cfg = Config::for_project(dir);
     cfg.mason_root = dir.join(".mason");
+    cfg.workspace_allow_file = Some(allow_file(dir));
     McpServer::one_shot(cfg).await.unwrap()
 }
 
@@ -73,6 +104,18 @@ async fn impact(dir: &Path, symbol: &str) -> Value {
     srv.dispatch_tool("analyze_impact", json!({ "symbol_id": id }))
         .await
         .unwrap()
+}
+
+fn was_opened(sibling_root: &Path) -> bool {
+    let db = sibling_root
+        .canonicalize()
+        .unwrap()
+        .join(".scheherazade")
+        .join("index.db");
+    crate::workspace::OPENED_INDEXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&db)
 }
 
 fn cross_lines(text: &str) -> Vec<&str> {
@@ -571,4 +614,196 @@ async fn a_graphql_operation_an_event_subscriber_and_an_orm_model_link_across_re
         gql.contains("graphql_link") || cross_lines(&gql).is_empty(),
         "{gql}"
     );
+}
+
+const HINT: &str = "allow it with: scheherazade workspace allow";
+
+fn assert_rejected_with_hint(text: &str, sibling_root: &Path) {
+    let canonical = sibling_root.canonicalize().unwrap();
+    assert!(text.contains("REJECTED"), "{text}");
+    assert!(text.contains(HINT), "{text}");
+    assert!(text.contains(&canonical.display().to_string()), "{text}");
+    assert!(
+        cross_lines(text)
+            .iter()
+            .all(|l| !l.starts_with("cross-repo ->")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_sibling_outside_the_allowlist_is_rejected_and_its_index_is_never_opened() {
+    let server_dir = indexed(&[SERVER_JS]);
+    let client = indexed(&[CLIENT_TS]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_workspace_file(client.path(), &[("server", server_dir.path())]);
+    write_allow(client.path(), &[elsewhere.path()]);
+
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, server_dir.path());
+    let payload = impact(client.path(), "loadUsers").await;
+    assert!(payload.to_string().contains("REJECTED"), "{payload}");
+    assert!(
+        !was_opened(server_dir.path()),
+        "a rejected sibling's index was opened"
+    );
+
+    write_allow(client.path(), &[elsewhere.path(), server_dir.path()]);
+    let text = explore(client.path(), "loadUsers").await;
+    assert!(!text.contains("REJECTED"), "{text}");
+    assert!(
+        cross_lines(&text)
+            .iter()
+            .any(|l| l.starts_with("cross-repo ->")),
+        "{text}"
+    );
+    assert!(was_opened(server_dir.path()), "the seam saw no open at all");
+}
+
+#[tokio::test]
+async fn a_sibling_inside_an_allowed_parent_directory_is_linked() {
+    let parent = tempfile::tempdir().unwrap();
+    let server_root = parent.path().join("repos").join("server");
+    write(&server_root, SERVER_JS.0, SERVER_JS.1);
+    index(&server_root);
+    let client = indexed(&[CLIENT_TS]);
+    write_workspace_file(client.path(), &[("server", &server_root)]);
+    write_allow(client.path(), &[parent.path()]);
+
+    let text = explore(client.path(), "loadUsers").await;
+    assert!(!text.contains("REJECTED"), "{text}");
+    assert!(
+        cross_lines(&text)
+            .iter()
+            .any(|l| l.starts_with("cross-repo ->")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_look_alike_prefix_of_an_allowed_root_is_not_inside_it() {
+    let parent = tempfile::tempdir().unwrap();
+    let allowed = parent.path().join("repos");
+    let lookalike = parent.path().join("repos-evil").join("server");
+    fs::create_dir_all(&allowed).unwrap();
+    write(&lookalike, SERVER_JS.0, SERVER_JS.1);
+    index(&lookalike);
+    let client = indexed(&[CLIENT_TS]);
+    write_workspace_file(client.path(), &[("server", &lookalike)]);
+    write_allow(client.path(), &[&allowed]);
+
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, &lookalike);
+    assert!(!was_opened(&lookalike));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_that_leaves_the_allowed_root_is_rejected() {
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = indexed(&[SERVER_JS]);
+    let link = allowed.path().join("server");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let client = indexed(&[CLIENT_TS]);
+    write_workspace_file(client.path(), &[("server", &link)]);
+    write_allow(client.path(), &[allowed.path()]);
+
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, outside.path());
+    assert!(!was_opened(outside.path()));
+}
+
+#[tokio::test]
+async fn a_root_that_climbs_out_with_dot_dot_is_rejected_absolute_or_relative() {
+    let parent = tempfile::tempdir().unwrap();
+    let allowed = parent.path().join("allowed");
+    let secret = parent.path().join("secret");
+    fs::create_dir_all(&allowed).unwrap();
+    write(&secret, SERVER_JS.0, SERVER_JS.1);
+    index(&secret);
+    let client = indexed(&[CLIENT_TS]);
+
+    let absolute = allowed.join("..").join("secret");
+    write_workspace_file(client.path(), &[("server", &absolute)]);
+    write_allow(client.path(), &[&allowed]);
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, &secret);
+
+    let relative = pathdiff_to(client.path(), &secret);
+    write_workspace_file(client.path(), &[("server", &relative)]);
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, &secret);
+    assert!(!was_opened(&secret));
+}
+
+/// `target` as a `..`-path relative to `base`; both are siblings under one temp parent or
+/// share `/tmp`, so climbing to the common ancestor is enough.
+fn pathdiff_to(base: &Path, target: &Path) -> PathBuf {
+    let base = base.canonicalize().unwrap();
+    let target = target.canonicalize().unwrap();
+    let common: PathBuf = base
+        .components()
+        .zip(target.components())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    let mut out = PathBuf::new();
+    for _ in base.strip_prefix(&common).unwrap().components() {
+        out.push("..");
+    }
+    out.join(target.strip_prefix(&common).unwrap())
+}
+
+#[tokio::test]
+async fn without_an_allowlist_file_every_sibling_is_rejected_with_the_hint() {
+    let server_dir = indexed(&[SERVER_JS]);
+    let client = indexed(&[CLIENT_TS]);
+    write_workspace_file(client.path(), &[("server", server_dir.path())]);
+    assert!(!allow_file(client.path()).exists());
+
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, server_dir.path());
+    assert!(text.contains("no allowlist at"), "{text}");
+    assert!(!was_opened(server_dir.path()));
+}
+
+#[tokio::test]
+async fn a_malformed_allowlist_fails_closed_with_a_note() {
+    let server_dir = indexed(&[SERVER_JS]);
+    let client = indexed(&[CLIENT_TS]);
+    write_workspace_file(client.path(), &[("server", server_dir.path())]);
+    for bad in [
+        "{ not json",
+        "{\"allowed_roots\": \"/x\"}",
+        "{\"allowed_root\": []}",
+        "",
+    ] {
+        write_allow_raw(client.path(), bad);
+        let text = explore(client.path(), "loadUsers").await;
+        assert_rejected_with_hint(&text, server_dir.path());
+        assert!(
+            text.contains("workspace: cannot use") && text.contains("every sibling is rejected"),
+            "{bad}: {text}"
+        );
+    }
+    assert!(!was_opened(server_dir.path()));
+}
+
+#[tokio::test]
+async fn an_allowlist_entry_that_is_relative_or_missing_is_ignored_and_named() {
+    let server_dir = indexed(&[SERVER_JS]);
+    let client = indexed(&[CLIENT_TS]);
+    let gone = server_dir.path().join("no-such-dir");
+    write_workspace_file(client.path(), &[("server", server_dir.path())]);
+    write_allow_raw(
+        client.path(),
+        &json!({ "allowed_roots": ["relative/dir", "..", gone] }).to_string(),
+    );
+
+    let text = explore(client.path(), "loadUsers").await;
+    assert_rejected_with_hint(&text, server_dir.path());
+    assert!(text.contains("\"relative/dir\""), "{text}");
+    assert!(text.contains("\"..\""), "{text}");
+    assert!(text.contains("no-such-dir"), "{text}");
+    assert!(text.contains("ignored allowlist entry"), "{text}");
 }

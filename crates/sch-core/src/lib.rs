@@ -280,6 +280,9 @@ pub struct Config {
     pub deprioritize_patterns: Vec<String>,
     /// Serve the index as it is: no tree walk and no sync before a read (`explore --no-index`).
     pub frozen_index: bool,
+    /// Where the user-level list of roots a workspace may link to is read. `None`: the
+    /// environment variable `SCHEHERAZADE_WORKSPACE_ALLOW_FILE`, then the XDG config directory.
+    pub workspace_allow_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -306,6 +309,7 @@ impl Config {
                 "fixtures/".to_string(),
             ],
             frozen_index: false,
+            workspace_allow_file: None,
         }
     }
 

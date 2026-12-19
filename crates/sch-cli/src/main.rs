@@ -12,6 +12,7 @@ mod tools;
 mod treesit;
 mod watcher;
 mod workspace;
+mod workspace_cmd;
 #[cfg(test)]
 mod workspace_e2e;
 #[cfg(test)]
@@ -130,6 +131,11 @@ enum Commands {
         #[command(subcommand)]
         action: coverage_cmd::CoverageAction,
     },
+    /// Choose which directories a project's workspace.json may link to (user-level allowlist)
+    Workspace {
+        #[command(subcommand)]
+        action: workspace_cmd::WorkspaceAction,
+    },
     /// Manage Emacs Tree-sitter grammar shared libraries (`libtree-sitter-*.{dylib,so,dll}`)
     Treesit {
         #[command(subcommand)]
@@ -247,6 +253,12 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Coverage { action } => {
             let code = coverage_cmd::run(&config, action, cli.json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::Workspace { action } => {
+            let code = workspace_cmd::run(&config, action, cli.json)?;
             if code != 0 {
                 std::process::exit(code);
             }
