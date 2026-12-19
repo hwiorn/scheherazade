@@ -7,9 +7,9 @@
 use crate::xlang::LinkStatus;
 use anyhow::Result;
 use sch_core::xlink::{
-    FAMILY_GRAPHQL_OP, FAMILY_GRAPHQL_RESOLVER, FAMILY_GRPC_CLIENT, FAMILY_GRPC_SERVER,
-    FAMILY_ORM_MODEL, GRAPHQL_FIELD_KIND, GRAPHQL_MODE_CONVENTION, RPC_KIND, TABLE_KIND,
-    normalize_rpc_method, service_candidates,
+    FAMILY_EVENT_PUBLISH, FAMILY_EVENT_SUBSCRIBE, FAMILY_GRAPHQL_OP, FAMILY_GRAPHQL_RESOLVER,
+    FAMILY_GRPC_CLIENT, FAMILY_GRPC_SERVER, FAMILY_ORM_MODEL, GRAPHQL_FIELD_KIND,
+    GRAPHQL_MODE_CONVENTION, RPC_KIND, TABLE_KIND, normalize_rpc_method, service_candidates,
 };
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::{Store, XlinkFact};
@@ -26,6 +26,11 @@ pub const GRPC_EXACT_CONFIDENCE: f64 = 0.9;
 pub const GRAPHQL_EXACT_CONFIDENCE: f64 = 0.9;
 /// A resolver found by class and method naming convention.
 pub const GRAPHQL_CONVENTION_CONFIDENCE: f64 = 0.8;
+/// A subscriber whose topic literal equals a publisher's.
+pub const EVENT_CONFIDENCE: f64 = 0.85;
+/// A topic published or subscribed from more call sites than this names nothing in particular
+/// (`"data"`, `"message"`): the match is reported ambiguous instead of linking everything.
+pub const EVENT_MAX_FANOUT: usize = 16;
 /// A gRPC link where only the spelling convention differs (`say_hello` for `SayHello`).
 pub const GRPC_NORMALIZED_CONFIDENCE: f64 = 0.8;
 
@@ -122,6 +127,7 @@ pub fn link_facts(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
     }
     out.extend(link_grpc(syms, facts));
     out.extend(link_graphql(syms, facts));
+    out.extend(link_events(facts));
     out
 }
 
@@ -510,6 +516,77 @@ fn link_graphql(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
     out
 }
 
+/// Port of Auryn's events seam (`packages/events/.../stitch.py` L313-340): publisher and
+/// subscriber meet on the literal topic name, one subscriber to every publisher of it. The edge
+/// runs subscriber -> publisher, like a call from the dependent to what it depends on, so an
+/// impact query on a publisher reaches its subscribers. Auryn has no limit on the fan-out; a
+/// topic past [`EVENT_MAX_FANOUT`] on either side stays unlinked here.
+fn link_events(facts: &[XlinkFact]) -> Vec<Outcome> {
+    let mut by_topic: BTreeMap<&str, (Vec<&XlinkFact>, Vec<&XlinkFact>)> = BTreeMap::new();
+    for f in facts {
+        let Some(topic) = f.parts.first() else {
+            continue;
+        };
+        match f.family.as_str() {
+            FAMILY_EVENT_PUBLISH => by_topic.entry(topic).or_default().0.push(f),
+            FAMILY_EVENT_SUBSCRIBE => by_topic.entry(topic).or_default().1.push(f),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (topic, (pubs, subs)) in by_topic {
+        if pubs.is_empty() || subs.is_empty() {
+            continue;
+        }
+        let too_wide = pubs.len() > EVENT_MAX_FANOUT || subs.len() > EVENT_MAX_FANOUT;
+        for sub in &subs {
+            let subject = format!("subscriber {} of topic {topic}", sub.src_name);
+            if too_wide {
+                out.push(outcome(
+                    sub,
+                    EdgeKind::EventLink,
+                    subject,
+                    LinkStatus::Ambiguous,
+                    Some(format!(
+                        "topic {topic} has {} publishers and {} subscribers",
+                        pubs.len(),
+                        subs.len()
+                    )),
+                    0.0,
+                    Vec::new(),
+                ));
+                continue;
+            }
+            let edges: Vec<EdgeRecord> = pubs
+                .iter()
+                .filter(|p| p.src_symbol_id != sub.src_symbol_id)
+                .map(|p| {
+                    edge(
+                        sub.src_symbol_id,
+                        p.src_symbol_id,
+                        EdgeKind::EventLink,
+                        EdgeProvenance::Extracted,
+                        EVENT_CONFIDENCE,
+                    )
+                })
+                .collect();
+            if edges.is_empty() {
+                continue;
+            }
+            out.push(outcome(
+                sub,
+                EdgeKind::EventLink,
+                subject,
+                LinkStatus::Resolved,
+                None,
+                EVENT_CONFIDENCE,
+                edges,
+            ));
+        }
+    }
+    out
+}
+
 /// Every fact's outcome for the stored index, in a stable order.
 pub fn xlink_outcomes(store: &Store, syms: &[SymbolRecord]) -> Result<Vec<Outcome>> {
     Ok(link_facts(syms, &store.xlink_facts()?))
@@ -749,5 +826,39 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|o| o.status == LinkStatus::Unresolved));
         assert!(link_graphql(&[], &facts).is_empty());
+    }
+
+    fn evt(id: i64, name: &str, family: &str, topic: &str) -> XlinkFact {
+        fact(id, name, family, &[topic])
+    }
+
+    #[test]
+    fn events_link_each_subscriber_to_every_publisher_of_the_topic_but_not_itself() {
+        let facts = [
+            evt(1, "pub_a", FAMILY_EVENT_PUBLISH, "t"),
+            evt(2, "pub_b", FAMILY_EVENT_PUBLISH, "t"),
+            evt(3, "sub", FAMILY_EVENT_SUBSCRIBE, "t"),
+            evt(1, "pub_a", FAMILY_EVENT_SUBSCRIBE, "t"),
+            evt(4, "lonely", FAMILY_EVENT_SUBSCRIBE, "other"),
+            evt(5, "lonely_pub", FAMILY_EVENT_PUBLISH, "t2"),
+        ];
+        let out = link_events(&facts);
+        assert_eq!(dsts(&out), vec![(1, 2), (3, 1), (3, 2)]);
+        assert!(
+            out.iter()
+                .all(|o| o.edges.iter().all(|e| e.kind == EdgeKind::EventLink))
+        );
+    }
+
+    #[test]
+    fn events_topic_past_the_fan_out_limit_is_ambiguous() {
+        let mut facts: Vec<XlinkFact> = (0..=EVENT_MAX_FANOUT as i64)
+            .map(|i| evt(100 + i, "p", FAMILY_EVENT_PUBLISH, "busy"))
+            .collect();
+        facts.push(evt(1, "s", FAMILY_EVENT_SUBSCRIBE, "busy"));
+        let out = link_events(&facts);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, LinkStatus::Ambiguous);
+        assert!(out[0].edges.is_empty());
     }
 }

@@ -5,6 +5,7 @@
 //! they match on. Contract definitions become symbols (`table`, `rpc`, `graphql_field`), the
 //! using side becomes `xlink_fact` edge hints attributed to the enclosing symbol.
 
+mod events;
 mod graphql;
 mod grpc;
 mod mask;
@@ -55,6 +56,7 @@ pub fn extract(
     }
     hints.extend(grpc::facts(lang, source, symbols));
     hints.extend(graphql::facts(lang, source, symbols));
+    hints.extend(events::facts(lang, source, symbols));
     (new_symbols, hints)
 }
 

@@ -431,3 +431,85 @@ fn graphql_field_with_two_resolvers_links_the_operation_to_the_field_only() {
         "two resolvers make the operation-to-resolver link ambiguous: {links:?}"
     );
 }
+
+// ---- event publisher / subscriber -----------------------------------------------------------
+
+const EVENT_FILES: &[(&str, &str)] = &[
+    (
+        "events/publisher.py",
+        "def publish_order(producer):\n    producer.send(\"orders.created\", payload)\n\n\
+         def publish_dynamic(producer, tenant):\n    producer.send(\"orders.\" + tenant, payload)\n\n\
+         def publish_url(client):\n    client.publish(\"https://example.com/orders\", 1)\n\n\
+         def publish_commented(producer):\n    # producer.send(\"orders.created\", payload)\n    pass\n\n\
+         def publish_versioned(producer):\n    producer.send(\"orders.created.v2\", payload)\n",
+    ),
+    (
+        "events/subscriber.ts",
+        "function onOrders(consumer) { consumer.subscribe(['orders.created', 'orders.refunded']); }\n\
+         function onOther(consumer) { consumer.subscribe('orders.other'); }\n\
+         function dynamicSub(c, t) { c.subscribe(t); }\n",
+    ),
+    (
+        "events/bus.rs",
+        "fn emit_refund(bus: &Bus) {\n    bus.publish(\"orders.refunded\", 1);\n}\n",
+    ),
+    (
+        "events/worker.go",
+        "package events\n\nfunc consumeNats(nc *Conn) {\n\tnc.Subscribe(\"orders.created\", handler)\n}\n",
+    ),
+];
+
+#[test]
+fn events_link_subscribers_to_publishers_of_the_same_literal_topic() {
+    let (_dir, store) = indexed(EVENT_FILES);
+    let links = pairs(&store, "event_link");
+    assert_eq!(
+        links,
+        vec![
+            pair("consumeNats", "publish_order"),
+            pair("onOrders", "emit_refund"),
+            pair("onOrders", "publish_order"),
+        ]
+    );
+}
+
+#[test]
+fn events_with_computed_commented_or_url_topics_do_not_link() {
+    let (_dir, store) = indexed(EVENT_FILES);
+    let links = pairs(&store, "event_link");
+    for name in [
+        "publish_dynamic",
+        "publish_url",
+        "publish_commented",
+        "publish_versioned",
+        "onOther",
+        "dynamicSub",
+    ] {
+        assert!(
+            links.iter().all(|(a, b)| a != name && b != name),
+            "{name} must not link: {links:?}"
+        );
+    }
+}
+
+#[test]
+fn events_topic_with_too_many_publishers_is_ambiguous_and_stays_unlinked() {
+    let mut files: Vec<(String, String)> = (0..17)
+        .map(|i| {
+            (
+                format!("pub/p{i}.py"),
+                format!("def pub{i}(p):\n    p.send(\"busy\", 1)\n"),
+            )
+        })
+        .collect();
+    files.push((
+        "sub/s.ts".into(),
+        "function listen(c) { c.subscribe('busy'); }\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, store) = indexed(&refs);
+    assert_eq!(pairs(&store, "event_link"), Vec::<(String, String)>::new());
+}
