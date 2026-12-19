@@ -28,9 +28,9 @@ fn current_extraction_policy_version() -> &'static str {
         return policy;
     }
     if is_doc_full_mode() {
-        "9:full"
+        "10:full"
     } else {
-        "9:compact"
+        "10:compact"
     }
 }
 
@@ -178,6 +178,7 @@ fn rebuild_graph(store: &mut Store) -> Result<()> {
     store.for_each_edge_hint(|h| index.resolve(h, &mut resolved))?;
     sch_graph::routes::apply_routes(store, &syms, &mut resolved)?;
     sch_graph::xlang::apply_http_links(store, &mut resolved)?;
+    sch_graph::xlink::apply_xlinks(store, &syms, &mut resolved)?;
     // The lookup tables are done; free them before the engine and the communities need room.
     drop(index);
     let t_resolved = std::time::Instant::now();
@@ -216,8 +217,10 @@ fn resolve_scoped(
         return Ok(false);
     }
     // Route edges are bound against the whole project (mount prefixes, handler lookup), so a
-    // project that has routes, or a change that adds one, takes the full rebuild.
+    // project that has routes, or a change that adds one, takes the full rebuild. So does one
+    // with contract-link inputs: those edges pair a fact in one file with a definition in another.
     let touches_routes = store.route_counts()?.total > 0
+        || store.has_xlink_inputs()?
         || store
             .symbols_for_files(changed_code_files)?
             .iter()

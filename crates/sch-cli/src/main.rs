@@ -11,6 +11,8 @@ mod treesit;
 mod watcher;
 #[cfg(test)]
 mod xlang_e2e;
+#[cfg(test)]
+mod xlink_e2e;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

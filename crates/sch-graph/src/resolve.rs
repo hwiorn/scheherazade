@@ -491,6 +491,10 @@ impl ResolutionIndex {
 
     /// Resolve one hint, appending its edges.
     pub fn resolve(&self, h: &StoredEdgeHint, resolved: &mut Vec<EdgeRecord>) {
+        // A contract fact names no symbol; `xlink::apply_xlinks` pairs it with its other side.
+        if h.kind == sch_core::EdgeKind::XlinkFact {
+            return;
+        }
         let Some(src_id) = self.src_id(&h.file_path, &h.src_name) else {
             return;
         };

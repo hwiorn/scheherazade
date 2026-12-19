@@ -4,6 +4,7 @@ pub mod routes;
 mod store_search;
 pub use store_search::{SymbolSearch, search_symbols_in_store, suggest_symbol_in_store};
 pub mod xlang;
+pub mod xlink;
 
 use anyhow::Result;
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};

@@ -1,6 +1,7 @@
 pub mod calls;
 pub mod routes;
 pub mod xlang;
+pub mod xlink;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,17 @@ pub enum EdgeKind {
     Ipc,
     DocRef,
     HttpCall,
+    /// ORM model class -> the SQL table it maps to.
+    OrmMap,
+    /// gRPC client, `.proto` rpc and server handler, linked by service and method name.
+    GrpcLink,
+    /// GraphQL operation, schema root field and resolver, linked by schema coordinate.
+    GraphqlLink,
+    /// Message-bus subscriber -> publisher of the same literal topic.
+    EventLink,
+    /// A per-file fact about one side of a contract above (stored as an edge hint, never as an
+    /// edge); the graph rebuild pairs the facts up.
+    XlinkFact,
 }
 
 impl EdgeKind {
@@ -81,6 +93,11 @@ impl EdgeKind {
             Self::Ipc => "ipc",
             Self::DocRef => "doc_ref",
             Self::HttpCall => "http_call",
+            Self::OrmMap => "orm_map",
+            Self::GrpcLink => "grpc_link",
+            Self::GraphqlLink => "graphql_link",
+            Self::EventLink => "event_link",
+            Self::XlinkFact => "xlink_fact",
         }
     }
 
@@ -93,6 +110,11 @@ impl EdgeKind {
             "ipc" => Self::Ipc,
             "doc_ref" => Self::DocRef,
             "http_call" => Self::HttpCall,
+            "orm_map" => Self::OrmMap,
+            "grpc_link" => Self::GrpcLink,
+            "graphql_link" => Self::GraphqlLink,
+            "event_link" => Self::EventLink,
+            "xlink_fact" => Self::XlinkFact,
             _ => Self::Calls,
         }
     }
