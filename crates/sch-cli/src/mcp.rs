@@ -1636,6 +1636,10 @@ mod tests {
             "1-based",
             "0-based",
             "SCHEHERAZADE_TOOL_PROFILE",
+            "Prefer",
+            "Grep",
+            "search_documents",
+            "find_code",
         ] {
             assert!(
                 text.contains(needed),
@@ -1643,7 +1647,7 @@ mod tests {
             );
         }
         assert!(
-            text.len() <= 720,
+            text.len() <= 780,
             "instructions are sent once but still cost tokens: {}",
             text.len()
         );

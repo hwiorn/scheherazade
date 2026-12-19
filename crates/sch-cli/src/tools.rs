@@ -6,14 +6,18 @@ use sch_core::ToolProfile;
 use serde_json::{Value, json};
 
 /// Sent once in the `initialize` result instead of being repeated in every tool description.
-pub const SERVER_INSTRUCTIONS: &str = "Code navigation over a symbol index. \
-Use explore first: one call returns matching symbols' source, callers, callees and blast radius. \
-Use find_symbol for a bare list of ids and locations, get_symbols_overview for one file, \
-find_referencing_symbols for LSP references, read_ranges for exact lines. \
-explore options: terse rows, to=<symbol> path, fields=a,b over #ids, direction/edge_types/depth. \
-~ inferred and ? ambiguous marks; unlinked = textual calls the graph lacks; (covered) tests ran in a coverage run. \
-line is 1-based, character is a 0-based column. A wrong argument name fails and lists the expected ones. \
-Tools outside SCHEHERAZADE_TOOL_PROFILE (core|edit|full) are refused with the profile to set.";
+pub const SERVER_INSTRUCTIONS: &str = "Code and docs navigation over a symbol index. \
+Prefer these tools over Grep/Read for definitions, callers, impact and repository docs; \
+use Grep only when they find nothing. \
+Start with explore: \
+one call returns matching symbols' source, callers, callees and blast radius. \
+find_symbol lists ids/locations, get_symbols_overview one file, find_referencing_symbols LSP references, search_documents docs (section= reads one), find_code AST patterns, read_ranges exact lines. \
+explore options: \
+terse, to=<symbol>, fields over #ids, direction/edge_types/depth. \
+~ inferred, ? ambiguous, unlinked = textual callers the graph lacks. \
+line is 1-based, character 0-based. \
+Wrong arguments fail and list the expected ones. \
+SCHEHERAZADE_TOOL_PROFILE=core|edit|full gates tools.";
 
 /// A tool, the smallest profile that exposes it, and the `op` values it accepts (empty when the
 /// tool has no `op` argument). Each op lists its own required arguments.
