@@ -146,6 +146,19 @@ A one-line `pending:` banner leads an answer when the index lags the working tre
 
 Upgrading from the 21-tool surface: `mason_*` became `mason`, `emacs_*` became `emacs`, `replace_symbol_body` / `insert_*_symbol` / `rename_symbol` became `edit_symbol` (shared `text` argument), `limit` became `max_results`, and the default profile is now `core`.
 
+### Cross-language links
+
+Besides HTTP client-to-route links, the indexer connects the using side of a contract with its definition, so `explore` and `analyze_impact` show them (edge kinds `orm_map`, `grpc_link`, `graphql_link`, `event_link`; filter with `edge_types`). Each was ported from the matching seam of Auryn (MIT) and stays unlinked, with a reason, when a name fits more than one definition.
+
+| Kind | Using side | Definition |
+|---|---|---|
+| `orm_map` | SQLAlchemy model with `__tablename__` | `CREATE TABLE` in a `.sql` file |
+| `grpc_link` | `<Svc>Stub` / `<Svc>Client` call; server class or `impl` of the service | `rpc` in a `.proto` file |
+| `graphql_link` | `gql` template or `gql()` call; resolver map, decorator or root-type class | root field in a `.graphql` schema |
+| `event_link` | subscriber of a literal topic string | publisher of the same topic (different file, at most 16 on a side) |
+
+Not built, because Auryn has no matching seam or the inputs are not visible to the indexer: Rails, Diesel and sqlx models, Go clients and servers, Java and Kotlin event forms. Two costs to know: link facts are re-extracted once after an upgrade (the extraction policy changed; an interrupted conversion resumes), and a project that has any `.sql`, `.proto` or `.graphql` file or any recorded fact rebuilds the whole graph on every incremental sync instead of only the changed files' part, because a contract can be edited far from its users.
+
 ### Workspaces (links across repositories)
 
 Each project keeps its own index. To see calls that cross repositories (an HTTP request, a gRPC client, a GraphQL operation, a published topic, an ORM model in one repo and the route, `.proto`, schema, subscriber or `CREATE TABLE` in another), list the siblings in `<project>/.scheherazade/workspace.json`:
@@ -154,7 +167,7 @@ Each project keeps its own index. To see calls that cross repositories (an HTTP 
 {"siblings": [{"name": "orders-service", "root": "../orders-service"}]}
 ```
 
-`explore` and `analyze_impact` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only for the query, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions.
+`explore` and `analyze_impact` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only for the query, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions. Treat `workspace.json` like code you run: its roots may be absolute or use `..`, so a committed file in a cloned repository can make `explore` read another indexed project on your machine (read-only) and print its symbol names; only keep a sibling whose project you trust. Every `explore` or `analyze_impact` call re-reads the siblings' contracts, facts and routes; the cost grows with their size and is not cached.
 
 ## Architecture
 

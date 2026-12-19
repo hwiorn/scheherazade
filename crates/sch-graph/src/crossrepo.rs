@@ -53,6 +53,11 @@ impl RepoData {
         }
         ids.sort_unstable();
         ids.dedup();
+        if let Some(bad) = ids.iter().find(|id| !(0..ID_STRIDE).contains(id)) {
+            anyhow::bail!(
+                "symbol id {bad} is outside 0..{ID_STRIDE}; it would collide with another repository's ids"
+            );
+        }
         let symbols = store
             .symbols_by_ids(&ids)?
             .into_iter()

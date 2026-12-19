@@ -97,6 +97,28 @@ fn server_with_users_route() -> RepoData {
     server
 }
 
+/// A sibling index is untrusted input: an id at or past `ID_STRIDE` would land inside the id
+/// range of another repository and attribute its links to the wrong project.
+#[test]
+fn a_sibling_symbol_id_outside_the_stride_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    drop(Store::open(&db).unwrap());
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute_batch(&format!(
+        "INSERT INTO files (id, path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at)
+             VALUES (1, 'db/schema.sql', 'code', 'sql', 1, 1, 1, 1, 'h', 'r', 1);
+         INSERT INTO symbols (id, file_id, name, fqname, kind, signature, start_line, end_line, byte_start, byte_end, is_test, deprioritize_weight)
+             VALUES ({}, 1, 'users', 'users', 'table', '', 1, 1, 0, 1, 0, 1.0);",
+        ID_STRIDE + 7
+    ))
+    .unwrap();
+    drop(raw);
+    let store = Store::open_readonly(&db).unwrap();
+    let err = RepoData::load("evil", &store).unwrap_err();
+    assert!(format!("{err:#}").contains("outside"), "{err:#}");
+}
+
 #[test]
 fn an_http_call_links_to_the_route_and_handler_of_a_sibling() {
     let mut client = repo("client");
