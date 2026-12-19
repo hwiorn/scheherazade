@@ -1,4 +1,6 @@
 mod coverage_cmd;
+#[cfg(test)]
+mod edge_types_e2e;
 mod explore_cmd;
 mod indexer;
 mod mcp;
