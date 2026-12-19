@@ -54,7 +54,7 @@ pub fn extract(
     if let ("python", Some(root)) = (lang, root) {
         hints.extend(orm::sqlalchemy_facts(root, source, symbols));
     }
-    hints.extend(grpc::facts(lang, rel_path, source, symbols));
+    hints.extend(grpc::facts(lang, rel_path, source, root, symbols));
     hints.extend(graphql::facts(lang, source, symbols));
     hints.extend(events::facts(lang, source, symbols));
     (new_symbols, hints)
@@ -148,7 +148,7 @@ mod robustness {
     /// One representative source per language the extractors read. A multi-byte character
     /// inserted at every char boundary puts every cut and window of the byte-index code on every
     /// possible alignment; none may panic, because a panic in one file stops the whole sync.
-    const SOURCES: [(&str, &str, &str); 10] = [
+    const SOURCES: [(&str, &str, &str); 11] = [
         (
             "typescript",
             "a.ts",
@@ -183,6 +183,11 @@ mod robustness {
             "go",
             "j.go",
             "package events\nfunc pub(ch *Channel, nc *Conn) {\n\tch.Publish(\"ex\", \"rk\", false, false, msg) // 가\n\tnc.Publish(ctx, `t.é`, d)\n\tm := kafka.ReaderConfig{GroupTopics: []string{\"g😀\"}, Topic: \"t\"}\n\t/* nc.Subscribe(\"x\", cb) */\n}\n",
+        ),
+        (
+            "typescript",
+            "k.ts",
+            "import * as grpc from '@grpc/grpc-js';\nfunction sayHello(call: any, cb: any) {}\nfunction chat(call: any) {}\nserver.addService((pkg.Greeter.service as any), { sayHello, 가: chat, 'é': sayHello.bind(this), ...rest, z: <any>chat });\n",
         ),
         (
             "proto",

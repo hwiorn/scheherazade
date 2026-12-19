@@ -24,6 +24,15 @@
 //!   L168-177, the `stub_owned` files L198-217, interfaces L212) are left out here too. Rust
 //!   `impl` blocks are not members: a trait impl already names its service.
 //!
+//! * Node/JS registrations (`_stitch_registrations` L328-355, `_service_in_descriptor`
+//!   L358-376, and the TS ingestor's `_handler_args` `file_parser.py` L419-486 that records
+//!   them): a call with an object-literal argument whose values are named callables
+//!   (`server.addService(pkg.Greeter.service, { sayHello: sayHello, chat })`) binds each handler
+//!   to its key under the descriptor (the first argument that is neither the object nor an
+//!   inline function). Auryn resolves a handler name across the whole project when it is
+//!   unique there; here the handler must be the only function or method of that name in the
+//!   same file, since a fact hangs on a symbol of its own file.
+//!
 //! Go registrations `pb.RegisterGreeterServer(s, &impl{})` have no reference: Auryn reads only
 //! the embedding and the method set. A file is scanned only when it mentions `grpc`, `_pb` or
 //! `tonic`.
@@ -33,9 +42,12 @@ use super::{fact, go_receiver, innermost_callable, is_callable, unique_name};
 use crate::ExtractedEdgeHint;
 use regex::Regex;
 use sch_core::SymbolRecord;
-use sch_core::xlink::{FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_SERVER};
+use sch_core::xlink::{
+    FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_REGISTRATION, FAMILY_GRPC_SERVER,
+};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
+use tree_sitter::Node;
 
 fn re(p: &str) -> Regex {
     Regex::new(p).expect("static regex")
@@ -71,6 +83,7 @@ pub(super) fn facts(
     lang: &str,
     rel_path: &str,
     source: &str,
+    root: Option<Node<'_>>,
     symbols: &[SymbolRecord],
 ) -> Vec<ExtractedEdgeHint> {
     if !GATE.is_match(source) {
@@ -87,6 +100,9 @@ pub(super) fn facts(
     out.extend(server_facts(lang, &masked, symbols));
     if !is_generated_file(rel_path) {
         out.extend(member_facts(lang, &masked, symbols));
+    }
+    if let (Some(root), "typescript" | "tsx" | "javascript" | "jsx") = (root, lang) {
+        out.extend(registration_facts(root, source, symbols));
     }
     out
 }
@@ -302,6 +318,177 @@ fn server_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
     out
 }
 
+/// `_TRANSPARENT_CALLEES` (`file_parser.py` L62-63): wrappers that do not change what a value is.
+const TRANSPARENT: [&str; 5] = [
+    "parenthesized_expression",
+    "non_null_expression",
+    "as_expression",
+    "satisfies_expression",
+    "type_assertion",
+];
+
+fn named_children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect()
+}
+
+/// `_unwrap_arg` L405-418: peel TypeScript wrappers off an argument (`<T>x` keeps its last
+/// child, the others their first).
+fn unwrap_arg(mut node: Node<'_>) -> Option<Node<'_>> {
+    while TRANSPARENT.contains(&node.kind()) {
+        let kids = named_children(node);
+        node = if node.kind() == "type_assertion" {
+            *kids.last()?
+        } else {
+            *kids.first()?
+        };
+    }
+    Some(node)
+}
+
+/// `_callable_ref_name` L385-403: the simple name of a callable reference: `fn`, `a.b.Handler`,
+/// `Handler.bind(this)`, through TypeScript wrappers; an anonymous function or a call result
+/// (`.call(..)` invokes it) has none.
+fn callable_ref_name<'s>(value: Node<'_>, source: &'s str) -> Option<&'s str> {
+    let mut node = value;
+    while TRANSPARENT.contains(&node.kind()) {
+        node = named_children(node).into_iter().find(|c| {
+            matches!(
+                c.kind(),
+                "identifier" | "member_expression" | "call_expression" | "subscript_expression"
+            ) || TRANSPARENT.contains(&c.kind())
+        })?;
+    }
+    if node.kind() == "call_expression" {
+        let callee = node.child_by_field_name("function")?;
+        let is_bind = callee.kind() == "member_expression"
+            && callee
+                .child_by_field_name("property")
+                .and_then(|p| p.utf8_text(source.as_bytes()).ok())
+                == Some("bind");
+        if !is_bind {
+            return None;
+        }
+        node = callee.child_by_field_name("object")?;
+    }
+    match node.kind() {
+        "identifier" => node.utf8_text(source.as_bytes()).ok(),
+        "member_expression" => node
+            .child_by_field_name("property")?
+            .utf8_text(source.as_bytes())
+            .ok(),
+        _ => None,
+    }
+}
+
+/// `_handler_args` L419-486 of one call: `([(binding, handler name)], descriptor text)`. A key
+/// keeps its last value within an object, a spread forgets the keys before it, and a later
+/// object re-declaring a key with a value that has no name removes the binding.
+fn handler_args<'s>(call: Node<'_>, source: &'s str) -> (Vec<(String, &'s str)>, Option<&'s str>) {
+    let Some(args) = call
+        .child_by_field_name("arguments")
+        .filter(|a| a.kind() == "arguments")
+    else {
+        return (Vec::new(), None);
+    };
+    let positional: Vec<Node<'_>> = named_children(args)
+        .into_iter()
+        .filter_map(unwrap_arg)
+        .collect();
+    if !positional.iter().any(|a| a.kind() == "object") {
+        return (Vec::new(), None);
+    }
+    let text = |n: Node<'_>| n.utf8_text(source.as_bytes()).ok();
+    let mut bindings: Vec<(String, &'s str)> = Vec::new();
+    let mut target = None;
+    for arg in positional {
+        if arg.kind() != "object" {
+            if target.is_none() && !matches!(arg.kind(), "arrow_function" | "function_expression") {
+                target = text(arg);
+            }
+            continue;
+        }
+        let mut last: Vec<(String, Option<&'s str>)> = Vec::new();
+        let mut cursor = arg.walk();
+        for prop in arg.children(&mut cursor) {
+            let (key, value) = match prop.kind() {
+                "spread_element" => {
+                    last.clear();
+                    continue;
+                }
+                "pair" => {
+                    let key = prop
+                        .child_by_field_name("key")
+                        .and_then(text)
+                        .map(|k| k.trim_matches(['"', '\'', '`']).to_string());
+                    let value = prop
+                        .child_by_field_name("value")
+                        .and_then(|v| callable_ref_name(v, source));
+                    (key, value)
+                }
+                "shorthand_property_identifier" | "shorthand_property_identifier_pattern" => {
+                    (text(prop).map(String::from), text(prop))
+                }
+                _ => continue,
+            };
+            let Some(key) = key.filter(|k| !k.is_empty()) else {
+                continue;
+            };
+            match last.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = value,
+                None => last.push((key, value)),
+            }
+        }
+        for (key, value) in last {
+            match value {
+                Some(handler) => match bindings.iter_mut().find(|(k, _)| *k == key) {
+                    Some(entry) => entry.1 = handler,
+                    None => bindings.push((key, handler)),
+                },
+                None => bindings.retain(|(k, _)| *k != key),
+            }
+        }
+    }
+    (bindings, target)
+}
+
+/// A `grpc.reg` fact per handler a registration call binds, on the handler's own symbol.
+fn registration_facts(
+    root: Node<'_>,
+    source: &str,
+    symbols: &[SymbolRecord],
+) -> Vec<ExtractedEdgeHint> {
+    let mut seen: BTreeSet<(&str, String, &str)> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+        if node.kind() != "call_expression" {
+            continue;
+        }
+        let (bindings, target) = handler_args(node, source);
+        let Some(target) = target else {
+            continue;
+        };
+        for (binding, handler) in bindings {
+            let Some(owner) = unique_name(symbols, handler).filter(|s| is_callable(s)) else {
+                continue;
+            };
+            if seen.insert((handler, binding.clone(), target)) {
+                out.push(fact(
+                    &owner.name,
+                    FAMILY_GRPC_REGISTRATION,
+                    &[target, &binding],
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// `_STUB_SUFFIXES` L43, tried in that order (`_service_from_stub` L379-383).
 const STUB_SUFFIXES: [&str; 4] = ["BlockingStub", "FutureStub", "Stub", "Client"];
 
@@ -358,7 +545,7 @@ mod tests {
     use super::*;
     use crate::extract_file;
     use sch_core::EdgeKind;
-    use sch_core::xlink::{FAMILY_GRPC_MEMBER, decode_fact};
+    use sch_core::xlink::{FAMILY_GRPC_MEMBER, FAMILY_GRPC_REGISTRATION, decode_fact};
 
     fn facts_of(lang: &str, path: &str, src: &str) -> Vec<(String, String, Vec<String>)> {
         extract_file(1, path, lang, src, 1.0)
@@ -623,5 +810,105 @@ mod tests {
     fn a_method_name_defined_twice_in_a_file_carries_no_fact() {
         let py = "import grpc\nclass A(pb.GreeterServicer):\n    def SayHello(self):\n        pass\nclass B(pb.OtherServicer):\n    def SayHello(self):\n        pass\n";
         assert!(facts_of("python", "s.py", py).is_empty());
+    }
+
+    fn regs(lang: &str, path: &str, src: &str) -> Vec<(String, Vec<String>)> {
+        of_family(facts_of(lang, path, src), FAMILY_GRPC_REGISTRATION)
+    }
+
+    fn reg(handler: &str, target: &str, binding: &str) -> (String, Vec<String>) {
+        (handler.to_string(), strs(&[target, binding]))
+    }
+
+    const NODE_SERVER: &str = "const grpc = require('@grpc/grpc-js');\n\
+        function sayHello(call, cb) {}\nfunction chat(call) {}\nfunction handleBye(call, cb) {}\n\
+        server.addService(pkg.Greeter.service, { sayHello: sayHello, chat, bye: handleBye });\n";
+
+    #[test]
+    fn node_add_service_binds_each_named_handler_to_its_method_key_and_the_descriptor() {
+        let target = "pkg.Greeter.service";
+        assert_eq!(
+            regs("javascript", "s.js", NODE_SERVER),
+            [
+                reg("chat", target, "chat"),
+                reg("handleBye", target, "bye"),
+                reg("sayHello", target, "sayHello"),
+            ]
+        );
+        let ts = NODE_SERVER.replace("pkg.Greeter.service,", "(pkg.Greeter.service as any),");
+        assert_eq!(regs("typescript", "s.ts", &ts).len(), 3);
+        assert_eq!(
+            regs("typescript", "s.ts", &ts)[0].1[0],
+            "pkg.Greeter.service"
+        );
+    }
+
+    #[test]
+    fn node_registration_reads_member_bind_and_wrapped_handler_references() {
+        let src = "import 'grpc';\nfunction say() {}\nfunction chatImpl() {}\nfunction wrapped() {}\n\
+            s.addService(d.service, { a: handlers.say, b: chatImpl.bind(this), c: wrapped as any, 'quoted': (wrapped) });\n";
+        let found = regs("typescript", "s.ts", src);
+        let bindings: Vec<(&str, &str)> = found
+            .iter()
+            .map(|f| (f.0.as_str(), f.1[1].as_str()))
+            .collect();
+        assert_eq!(
+            bindings,
+            [
+                ("chatImpl", "b"),
+                ("say", "a"),
+                ("wrapped", "c"),
+                ("wrapped", "quoted")
+            ]
+        );
+    }
+
+    #[test]
+    fn node_registration_look_alikes_are_not_handlers() {
+        let defs = "import 'grpc';\nfunction f() {}\nfunction g() {}\nclass Svc {}\n";
+        for call in [
+            "s.addService(d.service, { a: () => 1 })",
+            "s.addService(d.service, { a: function () {} })",
+            "s.addService(d.service, { a: f(), b: f.call(this) })",
+            "s.addService(d.service, { a: f, ...rest, b: g })",
+            "s.addService(d.service, { a: f, a: () => 1 })",
+            "s.addService(d.service, impl)",
+            "new Server(d.service, { a: f })",
+            "s.addService(d.service, { a: missing })",
+            "s.addService(d.service, { a: Svc })",
+            "s.addService(d.service, { a: f }, { a: () => 1 })",
+        ] {
+            let found = regs("javascript", "s.js", &format!("{defs}{call};\n"));
+            let handlers: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
+            let expected: &[&str] = if call.contains("...rest") {
+                &["g"]
+            } else {
+                &[]
+            };
+            assert_eq!(handlers, expected, "{call}");
+        }
+        let twice = "import 'grpc';\nfunction f() {}\nclass K { f() {} }\ns.addService(d.service, { a: f });\n";
+        assert!(regs("javascript", "s.js", twice).is_empty());
+        let ungated = "function f() {}\ns.addService(d.service, { a: f });\n";
+        assert!(regs("javascript", "s.js", ungated).is_empty());
+        let python = "import grpc\ndef f():\n    pass\ns.addService(d.service, {'a': f})\n";
+        assert!(regs("python", "s.py", python).is_empty());
+    }
+
+    #[test]
+    fn the_descriptor_is_the_first_argument_that_is_neither_the_object_nor_an_inline_function() {
+        let src = "import 'grpc';\nfunction f() {}\nreg(() => 1, 'name', { a: f });\ns.add({ a: f }, d.service, d.other);\n";
+        let targets: Vec<String> = regs("javascript", "s.js", src)
+            .into_iter()
+            .map(|f| f.1[0].clone())
+            .collect();
+        assert_eq!(targets, ["'name'", "d.service"]);
+    }
+
+    #[test]
+    fn an_angle_bracket_assertion_keeps_its_expression_as_the_descriptor() {
+        let src = "import 'grpc';\nfunction f() {}\ns.addService(<any>d.service, { a: f });\n";
+        let found = regs("typescript", "s.ts", src);
+        assert_eq!(found, [reg("f", "d.service", "a")]);
     }
 }

@@ -20,6 +20,9 @@ pub const FAMILY_GRPC_CLIENT: &str = "grpc.client";
 pub const FAMILY_GRPC_SERVER: &str = "grpc.server";
 /// A method of a type that may implement a service by its method set alone: the part is the type.
 pub const FAMILY_GRPC_MEMBER: &str = "grpc.member";
+/// A handler wired by a registration call (`server.addService(pkg.Foo.service, {bar: handler})`):
+/// the parts are the descriptor text and the method key it binds the handler to.
+pub const FAMILY_GRPC_REGISTRATION: &str = "grpc.reg";
 pub const FAMILY_GRAPHQL_OP: &str = "gql.op";
 pub const FAMILY_GRAPHQL_RESOLVER: &str = "gql.resolver";
 /// A resolver bound by an explicit name (Ariadne decorator, resolver map): the field must exist.
@@ -92,6 +95,30 @@ pub fn service_candidates(base: &str) -> Vec<String> {
     out
 }
 
+/// The service a gRPC registration descriptor names, lower-cased: the segment right before the
+/// first `.service` / `.getServiceDescriptor()` marker whose predecessor is one of `known`
+/// (lower-cased service names); a marker after an unknown name is skipped, since a namespace can
+/// itself be called `service`. No marker, or none after a known service, is `None`, never a
+/// fallback to another segment. Port of Auryn's `_service_in_descriptor`
+/// (`packages/grpc/.../stitch.py` L358-376).
+pub fn service_in_descriptor(target: &str, known: &dyn Fn(&str) -> bool) -> Option<String> {
+    let flat = target.replace("::", ".");
+    let segments: Vec<&str> = flat.split('.').collect();
+    for (i, seg) in segments.iter().enumerate().skip(1) {
+        let marker = seg.to_lowercase();
+        if matches!(
+            marker.trim_end_matches(['(', ')']),
+            "service" | "getservicedescriptor"
+        ) {
+            let candidate = segments[i - 1].to_lowercase();
+            if known(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +156,34 @@ mod tests {
         assert_eq!(service_candidates("Greeter"), ["Greeter"]);
         assert_eq!(service_candidates("Servicer"), ["Servicer"]);
         assert!(service_candidates("").is_empty());
+    }
+
+    #[test]
+    fn a_descriptor_names_its_service_only_through_a_marker_after_a_known_service() {
+        let known = |s: &str| s == "paymentservice";
+        let of = |t: &str| service_in_descriptor(t, &known);
+        assert_eq!(
+            of("pkg.PaymentService.service").as_deref(),
+            Some("paymentservice")
+        );
+        assert_eq!(
+            of("pkg.PaymentService.getServiceDescriptor()").as_deref(),
+            Some("paymentservice")
+        );
+        assert_eq!(
+            of("a::PaymentService::service").as_deref(),
+            Some("paymentservice")
+        );
+        assert_eq!(
+            of("pkg.service.PaymentService.service").as_deref(),
+            Some("paymentservice")
+        );
+        assert_eq!(of("PaymentService"), None);
+        assert_eq!(of("'PaymentService'"), None);
+        assert_eq!(of("pkg.PaymentService.client"), None);
+        assert_eq!(of("PaymentService.service"), Some("paymentservice".into()));
+        assert_eq!(of("pkg.OtherService.service"), None);
+        assert_eq!(of("service"), None);
+        assert_eq!(of("pkg.PaymentService.proto.service"), None);
     }
 }

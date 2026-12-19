@@ -8,9 +8,9 @@ use crate::xlang::LinkStatus;
 use anyhow::Result;
 use sch_core::xlink::{
     FAMILY_EVENT_PUBLISH, FAMILY_EVENT_SUBSCRIBE, FAMILY_GRAPHQL_OP, FAMILY_GRAPHQL_RESOLVER,
-    FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_SERVER, FAMILY_ORM_MODEL,
-    GRAPHQL_FIELD_KIND, GRAPHQL_MODE_CONVENTION, RPC_KIND, TABLE_KIND, normalize_rpc_method,
-    service_candidates,
+    FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_REGISTRATION, FAMILY_GRPC_SERVER,
+    FAMILY_ORM_MODEL, GRAPHQL_FIELD_KIND, GRAPHQL_MODE_CONVENTION, RPC_KIND, TABLE_KIND,
+    normalize_rpc_method, service_candidates, service_in_descriptor,
 };
 use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::{Store, XlinkFact};
@@ -237,6 +237,7 @@ fn link_grpc(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
         ));
     }
     out.extend(link_method_sets(&rpcs, facts, &mut handlers));
+    out.extend(link_registrations(&rpcs, facts, &mut handlers));
     // One outcome per (client function, called name): the same name reaching two stubs of
     // different packages cannot be told apart.
     let mut calls: BTreeMap<(i64, &str), Called<'_>> = BTreeMap::new();
@@ -403,6 +404,83 @@ fn link_method_sets(
                 ));
             }
         }
+    }
+    out
+}
+
+/// Port of Auryn's `_stitch_registrations` (`stitch.py` L328-355): a handler wired by
+/// `server.addService(pkg.Foo.service, {bar: handler})` implements the rpc `Foo.bar`. The
+/// service is read out of the descriptor (`service_in_descriptor`), the method key compared in
+/// the normalised spelling. A service defined in two packages is ambiguous, as for a base.
+fn link_registrations(
+    rpcs: &[Rpc<'_>],
+    facts: &[XlinkFact],
+    handlers: &mut HashMap<i64, Vec<(i64, f64)>>,
+) -> Vec<Outcome> {
+    let known = |name: &str| rpcs.iter().any(|r| r.short.to_lowercase() == name);
+    let mut out = Vec::new();
+    for fact in facts
+        .iter()
+        .filter(|f| f.family == FAMILY_GRPC_REGISTRATION)
+    {
+        let [target, binding] = fact.parts.as_slice() else {
+            continue;
+        };
+        let Some(service) = service_in_descriptor(target, &known) else {
+            continue;
+        };
+        let wanted = normalize_rpc_method(binding);
+        let hits: Vec<&Rpc<'_>> = rpcs
+            .iter()
+            .filter(|r| {
+                r.short.to_lowercase() == service && normalize_rpc_method(r.method) == wanted
+            })
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        let subject = format!(
+            "handler {} registered as {binding} of {target}",
+            fact.src_name
+        );
+        let services: BTreeSet<&str> = hits.iter().map(|r| r.service).collect();
+        if services.len() > 1 {
+            out.push(outcome(
+                fact,
+                EdgeKind::GrpcLink,
+                subject,
+                LinkStatus::Ambiguous,
+                Some(format!(
+                    "service is defined as {}",
+                    services.into_iter().collect::<Vec<_>>().join(", ")
+                )),
+                0.0,
+                Vec::new(),
+            ));
+            continue;
+        }
+        let rpc = hits[0];
+        let bound = handlers.entry(rpc.sym.id).or_default();
+        if bound.iter().any(|(h, _)| *h == fact.src_symbol_id) {
+            continue;
+        }
+        let (confidence, provenance) = grpc_confidence(binding, rpc.method);
+        bound.push((fact.src_symbol_id, confidence));
+        out.push(outcome(
+            fact,
+            EdgeKind::GrpcLink,
+            subject,
+            LinkStatus::Resolved,
+            None,
+            confidence,
+            vec![edge(
+                rpc.sym.id,
+                fact.src_symbol_id,
+                EdgeKind::GrpcLink,
+                provenance,
+                confidence,
+            )],
+        ));
     }
     out
 }
@@ -973,6 +1051,60 @@ mod tests {
             dsts(&link_grpc(&syms, &facts)),
             vec![(1, 20), (2, 21), (10, 1), (10, 20)]
         );
+    }
+
+    fn registration(id: i64, handler: &str, target: &str, binding: &str) -> XlinkFact {
+        fact(id, handler, FAMILY_GRPC_REGISTRATION, &[target, binding])
+    }
+
+    #[test]
+    fn a_registered_handler_implements_the_rpc_its_descriptor_and_key_name() {
+        let syms = [
+            rpc_sym(1, "p.Greeter/SayHello"),
+            rpc_sym(2, "p.Greeter/Chat"),
+            rpc_sym(3, "p.Other/SayHello"),
+        ];
+        let facts = [
+            registration(20, "handleHi", "pkg.Greeter.service", "sayHello"),
+            registration(21, "Chat", "pkg.greeter.getServiceDescriptor()", "Chat"),
+            client(10, "Greeter", &["Chat"]),
+        ];
+        let out = link_grpc(&syms, &facts);
+        assert_eq!(dsts(&out), vec![(1, 20), (2, 21), (10, 2), (10, 21)]);
+        let hi = out.iter().find(|o| o.subject.contains("handleHi")).unwrap();
+        assert_eq!(hi.confidence, GRPC_NORMALIZED_CONFIDENCE);
+        let chat = out
+            .iter()
+            .find(|o| o.subject.contains("registered as Chat"))
+            .unwrap();
+        assert_eq!(chat.confidence, GRPC_EXACT_CONFIDENCE);
+    }
+
+    #[test]
+    fn a_registration_without_a_marker_for_a_known_service_or_naming_no_rpc_links_nothing() {
+        let syms = [rpc_sym(1, "p.Greeter/SayHello")];
+        let facts = [
+            registration(20, "h", "'Greeter'", "sayHello"),
+            registration(21, "h", "pkg.Unknown.service", "sayHello"),
+            registration(22, "h", "pkg.Greeter.service", "other"),
+            registration(23, "h", "pkg.Greeter.client", "sayHello"),
+        ];
+        assert!(link_grpc(&syms, &facts).is_empty());
+    }
+
+    #[test]
+    fn a_registration_of_a_service_in_two_packages_is_ambiguous_and_a_bound_handler_is_not_doubled()
+    {
+        let syms = [rpc_sym(1, "a.G/Go"), rpc_sym(2, "b.G/Go")];
+        let out = link_grpc(&syms, &[registration(20, "h", "x.G.service", "go")]);
+        assert!(dsts(&out).is_empty());
+        assert_eq!(out[0].status, LinkStatus::Ambiguous);
+        let one = [rpc_sym(1, "a.G/Go")];
+        let facts = [
+            server(20, "Go", "GServicer"),
+            registration(20, "Go", "x.G.service", "Go"),
+        ];
+        assert_eq!(dsts(&link_grpc(&one, &facts)), vec![(1, 20)]);
     }
 
     fn field_sym(id: i64, name: &str) -> SymbolRecord {

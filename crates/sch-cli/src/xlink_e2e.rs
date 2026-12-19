@@ -347,6 +347,35 @@ fn grpc_go_clients_embedded_servers_and_method_sets_link_to_the_rpcs() {
 }
 
 #[test]
+fn grpc_node_add_service_registrations_link_handlers_to_the_rpcs_their_descriptor_names() {
+    let (_dir, store) = project_with(
+        &[PROTO, GRPC_CLIENTS[2]],
+        &[(
+            "servers/registered.js",
+            "const grpc = require('@grpc/grpc-js');\n\
+             function handleHi(call, cb) {}\nfunction chat(call) {}\nfunction stray(call) {}\n\
+             server.addService(pb.Greeter.service, { sayHello: handleHi, chat });\n\
+             server.addService(pb.Unknown.service, { sayHello: stray });\n\
+             configure('Greeter', { sayHello: stray });\n",
+        )],
+    );
+    let calls = pairs(&store, "grpc_link");
+    assert!(
+        calls.contains(&pair("demo.v1.Greeter/SayHello", "handleHi")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&pair("demo.v1.Greeter/Chat", "chat")),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&pair("greetTs", "handleHi")), "{calls:?}");
+    assert!(
+        calls.iter().all(|(a, b)| a != "stray" && b != "stray"),
+        "no marker or an unknown service links nothing: {calls:?}"
+    );
+}
+
+#[test]
 fn grpc_service_name_defined_in_two_packages_is_ambiguous_and_stays_unlinked() {
     let (_dir, store) = indexed(&[
         (
