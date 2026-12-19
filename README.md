@@ -146,6 +146,16 @@ A one-line `pending:` banner leads an answer when the index lags the working tre
 
 Upgrading from the 21-tool surface: `mason_*` became `mason`, `emacs_*` became `emacs`, `replace_symbol_body` / `insert_*_symbol` / `rename_symbol` became `edit_symbol` (shared `text` argument), `limit` became `max_results`, and the default profile is now `core`.
 
+### Workspaces (links across repositories)
+
+Each project keeps its own index. To see calls that cross repositories (an HTTP request, a gRPC client, a GraphQL operation, a published topic, an ORM model in one repo and the route, `.proto`, schema, subscriber or `CREATE TABLE` in another), list the siblings in `<project>/.scheherazade/workspace.json`:
+
+```json
+{"siblings": [{"name": "orders-service", "root": "../orders-service"}]}
+```
+
+`explore` and `analyze_impact` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only for the query, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions.
+
 ## Architecture
 
 | Crate | Role |
