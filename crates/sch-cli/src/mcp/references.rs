@@ -2,8 +2,8 @@
 //! each joined with what the graph and a textual scan know about the same symbol.
 
 use super::answers::{
-    self, Evidence, covered_test_rows, parse_direction, parse_edge_kinds, related_rows, test_rows,
-    unlinked_rows,
+    self, EdgeFilter, Evidence, covered_test_rows, parse_direction, parse_edge_filter,
+    related_rows, test_rows, unlinked_rows,
 };
 use super::routes::handler_routes;
 use super::{McpServer, max_results_arg, note_snapshot_stale, with_banners};
@@ -104,6 +104,30 @@ fn graph_section(
     out
 }
 
+/// The workspace notes and the cross-repository lines of one symbol, each line ending in a
+/// line break.
+fn cross_repo_text(cross: &CrossContext, symbol_id: i64) -> String {
+    cross
+        .notes()
+        .iter()
+        .cloned()
+        .chain(cross.lines_for(symbol_id))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// The cross-repository links and unlinked references of `target` that `filter` selects.
+fn cross_repo_json(
+    config: &sch_core::Config,
+    store: &sch_store::Store,
+    target: &SymbolRecord,
+    filter: &EdgeFilter,
+) -> Option<Value> {
+    let mut cross = CrossContext::for_query(config, store, &[target])?;
+    cross.restrict(|kind| filter.selects(kind));
+    cross.json_for(target.id)
+}
+
 impl McpServer {
     pub(super) async fn find_references(&self, args: &Value) -> Result<Value> {
         let rel = args["file_path"]
@@ -162,6 +186,9 @@ impl McpServer {
                 &routes,
                 limit,
             ));
+            if let Some(cross) = CrossContext::for_query(&self.config, &store, &[t]) {
+                out.push_str(&cross_repo_text(&cross, t.id));
+            }
         }
         let banner = text::truncation_banner(
             "references",
@@ -178,17 +205,30 @@ impl McpServer {
         let depth = args["depth"].as_u64().unwrap_or(3) as usize;
         let limit = args["limit"].as_u64().unwrap_or(50) as usize;
         let direction = parse_direction(args["direction"].as_str(), Direction::In)?;
-        let kinds = parse_edge_kinds(args["edge_types"].as_str())?;
+        let filter = parse_edge_filter(args["edge_types"].as_str())?;
 
         let mut store = self.store.lock().await;
         let mut freshness = sync_index(&self.config, &mut store)?;
         let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
         note_snapshot_stale(&mut freshness, snap_stale);
 
-        if direction != Direction::In || !kinds.is_empty() {
-            let related = eng.related(sym_id, direction, &kinds, depth, limit);
+        if direction != Direction::In || !filter.is_empty() {
+            let related = if filter.only_symbol_ref() {
+                None
+            } else {
+                eng.related(sym_id, direction, &filter.kinds, depth, limit)
+            };
             let rows = related.as_ref().map(|r| related_rows(&r.nodes));
-            return Ok(json!({ "freshness": freshness, "related": related, "rows": rows }));
+            let mut payload = json!({ "freshness": freshness, "related": related, "rows": rows });
+            if let Some(target) = eng.symbol(sym_id)
+                && let Some(cross) = cross_repo_json(&self.config, &store, target, &filter)
+            {
+                payload
+                    .as_object_mut()
+                    .expect("payload is an object")
+                    .insert("cross_repo".into(), cross);
+            }
+            return Ok(payload);
         }
 
         let impact = eng.analyze_impact_capped(sym_id, depth, limit);
@@ -221,9 +261,7 @@ impl McpServer {
         if !unlinked.is_empty() {
             obj.insert("unlinked".into(), json!(unlinked));
         }
-        if let Some(cross) =
-            CrossContext::for_query(&self.config, &store).and_then(|c| c.json_for(target.id))
-        {
+        if let Some(cross) = cross_repo_json(&self.config, &store, &target, &filter) {
             obj.insert("cross_repo".into(), cross);
         }
         if ev.callers.is_empty() {

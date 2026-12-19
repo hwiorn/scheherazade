@@ -807,3 +807,348 @@ async fn an_allowlist_entry_that_is_relative_or_missing_is_ignored_and_named() {
     assert!(text.contains("no-such-dir"), "{text}");
     assert!(text.contains("ignored allowlist entry"), "{text}");
 }
+
+/// Plain symbol references: a call the project could not resolve, matched to a definition a
+/// sibling holds by the module the call names.
+mod plain_references {
+    use super::*;
+
+    const BILLING_CORE: (&str, &str) = (
+        "billing/core.py",
+        "def charge(order):\n    return order\n\n\
+         class Ledger:\n    def post(self, entry):\n        return entry\n\n\
+         def _hidden():\n    return 1\n\n\
+         def get():\n    return 2\n\n\
+         def new():\n    return 3\n",
+    );
+    const BILLING_OTHER: (&str, &str) = (
+        "billing/other.py",
+        "def refund(order):\n    return order\n\ndef run():\n    return 1\n",
+    );
+    const BILLING_TEST: (&str, &str) = (
+        "tests/test_core.py",
+        "def helper():\n    return 1\n\ndef test_charge():\n    return 2\n",
+    );
+
+    fn billing() -> tempfile::TempDir {
+        indexed(&[BILLING_CORE, BILLING_OTHER, BILLING_TEST])
+    }
+
+    fn app(body: &str) -> tempfile::TempDir {
+        indexed(&[("app/main.py", body)])
+    }
+
+    async fn explore_with(dir: &Path, query: &str, extra: Value) -> String {
+        let srv = server(dir).await;
+        let mut args = json!({ "query": query });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        match srv.dispatch_tool("explore", args).await.unwrap() {
+            Value::String(text) => text,
+            other => other.to_string(),
+        }
+    }
+
+    async fn impact_with(dir: &Path, symbol: &str, extra: Value) -> Value {
+        let srv = server(dir).await;
+        let store = Store::open_readonly(&Config::for_project(dir).db_path).unwrap();
+        let id = store.get_symbols_by_exact_name(symbol, 5).unwrap()[0].id;
+        let mut args = json!({ "symbol_id": id });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        srv.dispatch_tool("analyze_impact", args).await.unwrap()
+    }
+
+    fn reference_lines(text: &str) -> Vec<&str> {
+        cross_lines(text)
+            .into_iter()
+            .filter(|l| l.contains("symbol_ref"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_call_into_a_module_a_sibling_holds_links_to_its_definition() {
+        let sibling = billing();
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        let text = explore(app.path(), "pay").await;
+        let lines = reference_lines(&text);
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0]
+                .starts_with("cross-repo -> billing:billing/core.py:1 charge [symbol_ref, 0.90]")
+                && lines[0].contains("billing.core#charge"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_class_member_links_only_through_its_class() {
+        let sibling = billing();
+        let app = app("from billing.core import Ledger\n\n\
+             def post_it(entry):\n    return Ledger.post(entry)\n\n\
+             def open_it():\n    return Ledger.open()\n");
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        let posting = explore(app.path(), "post_it").await;
+        assert!(
+            reference_lines(&posting)
+                .iter()
+                .any(|l| l.contains("billing:billing/core.py:5 post")),
+            "{posting}"
+        );
+        let opening = explore(app.path(), "open_it").await;
+        assert!(reference_lines(&opening).is_empty(), "{opening}");
+    }
+
+    #[tokio::test]
+    async fn the_callers_in_a_sibling_are_listed_for_the_symbol_they_reach() {
+        let sibling = billing();
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        list_siblings(sibling.path(), &[("app", app.path())]);
+        let payload = impact(sibling.path(), "charge").await;
+        let links = payload["cross_repo"]["links"].as_array().unwrap();
+        assert_eq!(links.len(), 1, "{payload}");
+        assert_eq!(links[0]["direction"], "inbound");
+        assert_eq!(links[0]["label"], "app:app/main.py:3");
+        assert_eq!(links[0]["name"], "pay");
+        assert_eq!(links[0]["kind"], "symbol_ref");
+        assert_eq!(links[0]["confidence"], 0.9);
+    }
+
+    #[tokio::test]
+    async fn look_alikes_of_a_definition_stay_unlinked() {
+        let sibling = billing();
+        let app = app(
+            "from billing.core import run\nfrom billing.other import charge\n\
+             from billing.core import _hidden, get\n\
+             from billing.core import Ledger\n\
+             from tests.test_core import helper\n\
+             from . import sibling\n\
+             from json import loads\n\n\
+             def lookalike(x):\n\
+             \x20   run(x)\n    charge(x)\n    _hidden()\n    helper()\n    sibling.new()\n    loads(x)\n    new()\n    init()\n    name()\n",
+        );
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        let text = explore(app.path(), "lookalike").await;
+        assert!(text.contains("lookalike"), "{text}");
+        assert!(
+            reference_lines(&text).is_empty(),
+            "same short name in another module, a private name, a test symbol, a relative or \
+             standard-library import and bare common names must not link: {text}"
+        );
+        let impact_new = impact(sibling.path(), "new").await;
+        assert!(impact_new["cross_repo"].is_null(), "{impact_new}");
+    }
+
+    #[tokio::test]
+    async fn a_name_two_siblings_define_stays_unlinked_with_both_named() {
+        let a = billing();
+        let b = indexed(&[BILLING_CORE]);
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        list_siblings(
+            app.path(),
+            &[("billing_a", a.path()), ("billing_b", b.path())],
+        );
+        let text = explore(app.path(), "pay").await;
+        assert!(
+            reference_lines(&text)
+                .iter()
+                .all(|l| !l.starts_with("cross-repo ->")),
+            "{text}"
+        );
+        assert!(
+            cross_lines(&text).iter().any(|l| l.starts_with(
+                "cross-repo unlinked [symbol_ref] billing.core#charge: 2 definitions fit this reference, in billing_a, billing_b"
+            )),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_module_the_project_defines_itself_is_resolved_there_first() {
+        let sibling = billing();
+        let app = indexed(&[
+            (
+                "app/main.py",
+                "from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n",
+            ),
+            ("billing/core.py", "def charge(order):\n    return order\n"),
+        ]);
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        let text = explore(app.path(), "pay").await;
+        assert!(reference_lines(&text).is_empty(), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_rust_path_links_only_to_a_pub_item_of_the_crate_and_module_it_names() {
+        let ledger = indexed(&[
+            (
+                "crates/ledger/src/billing.rs",
+                "pub fn charge(x: u32) -> u32 { x }\npub(crate) fn audit(x: u32) -> u32 { x }\nfn private(x: u32) -> u32 { x }\n",
+            ),
+            (
+                "crates/ledger/src/lib.rs",
+                "pub mod billing;\npub fn top(x: u32) -> u32 { x }\n",
+            ),
+        ]);
+        let app = indexed(&[(
+            "src/main.rs",
+            "fn run() {\n    ledger::billing::charge(1);\n    ledger::billing::audit(1);\n    ledger::billing::private(1);\n    ledger::other::charge(1);\n    ledger::top(1);\n    std::fs::read(\"x\");\n}\n",
+        )]);
+        list_siblings(app.path(), &[("ledger", ledger.path())]);
+        let text = explore(app.path(), "run").await;
+        let lines = reference_lines(&text);
+        let linked: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.starts_with("cross-repo ->"))
+            .collect();
+        assert_eq!(linked.len(), 2, "{text}");
+        assert!(
+            linked.iter().any(|l| l.contains("billing.rs:1 charge")),
+            "{text}"
+        );
+        assert!(linked.iter().any(|l| l.contains("lib.rs:2 top")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn edge_types_selects_the_reference_links_by_name() {
+        let sibling = billing();
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        let shown = |text: &str| !reference_lines(text).is_empty();
+        assert!(shown(&explore_with(app.path(), "pay", json!({})).await));
+        assert!(shown(
+            &explore_with(app.path(), "pay", json!({ "edge_types": "symbol_ref" })).await
+        ));
+        assert!(shown(
+            &explore_with(
+                app.path(),
+                "pay",
+                json!({ "edge_types": "calls,symbol_ref" })
+            )
+            .await
+        ));
+        assert!(!shown(
+            &explore_with(app.path(), "pay", json!({ "edge_types": "calls" })).await
+        ));
+        assert!(!shown(
+            &explore_with(app.path(), "pay", json!({ "edge_types": "http_call" })).await
+        ));
+
+        let filtered = impact_with(app.path(), "pay", json!({ "edge_types": "symbol_ref" })).await;
+        assert!(filtered["related"].is_null(), "{filtered}");
+        assert_eq!(
+            filtered["cross_repo"]["links"][0]["kind"], "symbol_ref",
+            "{filtered}"
+        );
+        let calls_only = impact_with(app.path(), "pay", json!({ "edge_types": "calls" })).await;
+        assert!(calls_only["cross_repo"].is_null(), "{calls_only}");
+    }
+
+    #[tokio::test]
+    async fn the_symbol_references_answer_lists_the_sibling_calls_to_the_symbol() {
+        let sibling = billing();
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        list_siblings(sibling.path(), &[("app", app.path())]);
+        let srv = server(sibling.path()).await;
+        let answer = srv
+            .dispatch_tool(
+                "find_referencing_symbols",
+                json!({ "file_path": "billing/core.py", "line": 1, "character": 5 }),
+            )
+            .await
+            .unwrap();
+        let text = answer.as_str().expect("a text answer");
+        assert!(
+            reference_lines(text)
+                .iter()
+                .any(|l| l.starts_with("cross-repo <- app:app/main.py:3 pay [symbol_ref, 0.90]")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_symbol_references_answer_lists_a_contract_caller_in_a_sibling_too() {
+        let server_dir = indexed(&[SERVER_JS]);
+        let client = indexed(&[CLIENT_TS]);
+        list_siblings(server_dir.path(), &[("client", client.path())]);
+        let srv = server(server_dir.path()).await;
+        let answer = srv
+            .dispatch_tool(
+                "find_referencing_symbols",
+                json!({ "file_path": "app.js", "line": 2, "character": 10 }),
+            )
+            .await
+            .unwrap();
+        let text = answer.as_str().expect("a text answer");
+        assert!(
+            cross_lines(text).iter().any(|l| l
+                .starts_with("cross-repo <- client:web/client.ts:1 loadUsers")
+                && l.contains("http_call")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_types_that_name_only_references_leave_the_local_walk_empty() {
+        let sibling = billing();
+        let app = app(
+            "from billing.core import charge\n\ndef helper():\n    return 1\n\n\
+             def pay(order):\n    helper()\n    return charge(order)\n",
+        );
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        let all = explore_with(app.path(), "pay", json!({ "direction": "out" })).await;
+        assert!(
+            all.contains("app/main.py:3 helper"),
+            "the local callee is walked: {all}"
+        );
+        let only = explore_with(
+            app.path(),
+            "pay",
+            json!({ "direction": "out", "edge_types": "symbol_ref" }),
+        )
+        .await;
+        assert!(!only.contains("app/main.py:3 helper"), "{only}");
+        assert!(!reference_lines(&only).is_empty(), "{only}");
+    }
+
+    #[tokio::test]
+    async fn a_sibling_indexed_again_is_seen_by_the_next_query() {
+        let sibling = billing();
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        list_siblings(app.path(), &[("billing", sibling.path())]);
+        assert!(!reference_lines(&explore(app.path(), "pay").await).is_empty());
+
+        write(
+            sibling.path(),
+            "billing/core.py",
+            "def other():\n    return 1\n",
+        );
+        index(sibling.path());
+        let after = explore(app.path(), "pay").await;
+        assert!(reference_lines(&after).is_empty(), "{after}");
+
+        write(
+            sibling.path(),
+            "billing/core.py",
+            "\n\ndef charge(order):\n    return order\n",
+        );
+        index(sibling.path());
+        let again = explore(app.path(), "pay").await;
+        assert!(
+            reference_lines(&again)
+                .iter()
+                .any(|l| l.contains("billing:billing/core.py:3 charge")),
+            "{again}"
+        );
+    }
+}

@@ -291,7 +291,8 @@ mod settling {
             ],
         );
         assert!(
-            matches!(&found, Settled::Ambiguous { repos } if *repos == [1, 2]),
+            matches!(&found, Settled::Ambiguous { repos, definitions }
+                if *repos == [1, 2] && *definitions == [(1, 1), (2, 1)]),
             "{found:?}"
         );
     }
@@ -324,7 +325,7 @@ mod settling {
             ],
         );
         assert!(
-            matches!(&two, Settled::Ambiguous { repos } if *repos == [1, 2]),
+            matches!(&two, Settled::Ambiguous { repos, .. } if *repos == [1, 2]),
             "{two:?}"
         );
         let one = settle(&k, &[at(1, py("a/billing/core.py", "charge", None))]);
@@ -359,6 +360,40 @@ mod settling {
             Settled::Unmatched
         ));
         assert!(matches!(settle(&k, &[]), Settled::Unmatched));
+    }
+}
+
+mod narrowing {
+    use super::*;
+
+    #[test]
+    fn a_path_is_in_the_module_a_key_names_before_any_owner_is_known() {
+        let k = key("a.py", "billing.core#charge");
+        assert!(module_matches(&k, "billing/core.py"));
+        assert!(module_matches(&k, "x/billing/core.py"));
+        assert!(!module_matches(&k, "billing/other.py"));
+        assert!(!module_matches(&k, "billing/core.rs"));
+    }
+
+    #[test]
+    fn a_method_belongs_to_the_class_whose_lines_contain_it() {
+        let mut class = py("billing/core.py", "Ledger", None).symbol;
+        class.kind = "class".into();
+        class.id = 1;
+        class.start_line = 1;
+        class.end_line = 10;
+        let mut method = py("billing/core.py", "post", None).symbol;
+        method.id = 2;
+        method.start_line = 3;
+        method.end_line = 5;
+        let mut free = py("billing/core.py", "charge", None).symbol;
+        free.id = 3;
+        free.start_line = 12;
+        free.end_line = 14;
+        let found = owners(&[class, method, free]);
+        assert_eq!(found.get(&2).map(String::as_str), Some("Ledger"));
+        assert_eq!(found.get(&3), None);
+        assert_eq!(found.get(&1), None);
     }
 }
 

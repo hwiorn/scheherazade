@@ -5,6 +5,8 @@
 use super::callsites::{self, CallScan, Hit, Span, Target};
 use anyhow::{Result, bail};
 use sch_core::{EdgeKind, FileKind, SymbolRecord};
+use sch_graph::crossrepo::LinkKind;
+use sch_graph::crossrepo::plain::SYMBOL_REF;
 use sch_graph::{Direction, GraphEngine, GraphNodeSummary};
 use sch_store::Store;
 use std::path::Path;
@@ -25,30 +27,67 @@ const EDGE_KIND_NAMES: [(&str, EdgeKind); 12] = [
     ("event_link", EdgeKind::EventLink),
 ];
 
-/// Parse a comma-separated `edge_types` value; blank or absent means every kind (an empty list).
-pub(super) fn parse_edge_kinds(arg: Option<&str>) -> Result<Vec<EdgeKind>> {
-    let mut kinds = Vec::new();
+/// What `edge_types` selects: stored edge kinds, and the cross-repository plain references
+/// (`symbol_ref`), which are no stored kind.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct EdgeFilter {
+    pub kinds: Vec<EdgeKind>,
+    pub symbol_ref: bool,
+}
+
+impl EdgeFilter {
+    /// No `edge_types` was given: every kind is selected.
+    pub(super) fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && !self.symbol_ref
+    }
+
+    /// Only `symbol_ref` was named: the stored edges select nothing, so the local walk is empty.
+    pub(super) fn only_symbol_ref(&self) -> bool {
+        self.kinds.is_empty() && self.symbol_ref
+    }
+
+    /// Does the filter select a cross-repository link of this kind?
+    pub(super) fn selects(&self, kind: LinkKind) -> bool {
+        self.is_empty()
+            || match kind {
+                LinkKind::Contract(kind) => self.kinds.contains(&kind),
+                LinkKind::SymbolRef => self.symbol_ref,
+            }
+    }
+}
+
+/// Parse a comma-separated `edge_types` value; blank or absent selects every kind.
+pub(super) fn parse_edge_filter(arg: Option<&str>) -> Result<EdgeFilter> {
+    let mut filter = EdgeFilter::default();
     for word in arg
         .unwrap_or("")
         .split(',')
         .map(str::trim)
         .filter(|w| !w.is_empty())
     {
+        if word.eq_ignore_ascii_case(SYMBOL_REF) {
+            filter.symbol_ref = true;
+            continue;
+        }
         let Some((_, kind)) = EDGE_KIND_NAMES
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(word))
         else {
-            let known: Vec<&str> = EDGE_KIND_NAMES.iter().map(|(n, _)| *n).collect();
+            let known: Vec<&str> = EDGE_KIND_NAMES
+                .iter()
+                .map(|(n, _)| *n)
+                .chain([SYMBOL_REF])
+                .collect();
             bail!(
                 "unknown edge type '{word}'; expected a comma-separated subset of: {}",
                 known.join(", ")
             );
         };
-        if !kinds.contains(kind) {
-            kinds.push(*kind);
+        if !filter.kinds.contains(kind) {
+            filter.kinds.push(*kind);
         }
     }
-    Ok(kinds)
+    Ok(filter)
 }
 
 pub(super) fn parse_direction(arg: Option<&str>, default: Direction) -> Result<Direction> {
@@ -305,18 +344,22 @@ pub(super) fn related_rows(nodes: &[sch_graph::RelatedNode]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn kinds(arg: &str) -> Vec<EdgeKind> {
+        parse_edge_filter(Some(arg)).unwrap().kinds
+    }
+
     #[test]
     fn edge_types_parse_case_insensitively_and_reject_unknown_names() {
-        assert_eq!(parse_edge_kinds(None).unwrap(), Vec::<EdgeKind>::new());
+        assert_eq!(parse_edge_filter(None).unwrap(), EdgeFilter::default());
         assert_eq!(
-            parse_edge_kinds(Some("Calls, imports,calls")).unwrap(),
+            kinds("Calls, imports,calls"),
             [EdgeKind::Calls, EdgeKind::Imports]
         );
-        let err = parse_edge_kinds(Some("calls,teleports"))
+        let err = parse_edge_filter(Some("calls,teleports"))
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("teleports") && err.contains("doc_ref"),
+            err.contains("teleports") && err.contains("doc_ref") && err.contains("symbol_ref"),
             "{err}"
         );
     }
@@ -324,7 +367,7 @@ mod tests {
     #[test]
     fn cross_language_edge_kinds_are_accepted_by_name() {
         assert_eq!(
-            parse_edge_kinds(Some("http_call,orm_map,grpc_link,graphql_link,event_link")).unwrap(),
+            kinds("http_call,orm_map,grpc_link,graphql_link,event_link"),
             [
                 EdgeKind::HttpCall,
                 EdgeKind::OrmMap,
@@ -333,6 +376,31 @@ mod tests {
                 EdgeKind::EventLink
             ]
         );
+    }
+
+    #[test]
+    fn symbol_ref_is_a_filter_name_but_no_stored_edge_kind() {
+        let only = parse_edge_filter(Some("Symbol_Ref")).unwrap();
+        assert!(only.symbol_ref && only.kinds.is_empty() && only.only_symbol_ref());
+        let both = parse_edge_filter(Some("calls,symbol_ref,symbol_ref")).unwrap();
+        assert_eq!(both.kinds, [EdgeKind::Calls]);
+        assert!(both.symbol_ref && !both.only_symbol_ref());
+    }
+
+    #[test]
+    fn the_filter_selects_cross_repo_links_by_their_kind() {
+        let none = EdgeFilter::default();
+        assert!(none.selects(LinkKind::SymbolRef));
+        assert!(none.selects(LinkKind::Contract(EdgeKind::HttpCall)));
+        let calls = parse_edge_filter(Some("calls")).unwrap();
+        assert!(!calls.selects(LinkKind::SymbolRef));
+        assert!(!calls.selects(LinkKind::Contract(EdgeKind::HttpCall)));
+        let http = parse_edge_filter(Some("http_call")).unwrap();
+        assert!(http.selects(LinkKind::Contract(EdgeKind::HttpCall)));
+        assert!(!http.selects(LinkKind::SymbolRef));
+        let reference = parse_edge_filter(Some("symbol_ref")).unwrap();
+        assert!(reference.selects(LinkKind::SymbolRef));
+        assert!(!reference.selects(LinkKind::Contract(EdgeKind::HttpCall)));
     }
 
     #[test]

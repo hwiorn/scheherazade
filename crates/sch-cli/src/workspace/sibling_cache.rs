@@ -127,6 +127,28 @@ impl SiblingCache {
         Ok((state, data))
     }
 
+    /// A read-only connection to the sibling index `db` for lookups of single names, without
+    /// reading what linking reads. The cached connection is used while its entry is current
+    /// and handed back when the lease ends; a changed or never-read index gets a connection of
+    /// its own that is dropped afterwards, and the stale entry is not put back, so the next
+    /// `read` loads afresh. Answers therefore never come from rows older than the file.
+    pub(super) fn lease(&self, name: &str, db: &Path) -> Result<Lease<'_>, String> {
+        if let Some(entry) = self.take(name, db)
+            && entry.is_current()
+        {
+            return Ok(Lease {
+                cache: self,
+                cached: Some(entry),
+                fresh: None,
+            });
+        }
+        Ok(Lease {
+            cache: self,
+            cached: None,
+            fresh: Some(open_read_only(db)?),
+        })
+    }
+
     /// The entry leaves the cache while it is checked, so no lock is held across a database call.
     fn take(&self, name: &str, db: &Path) -> Option<Entry> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -149,6 +171,31 @@ impl SiblingCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+}
+
+/// A sibling connection on loan from the cache; see `SiblingCache::lease`.
+pub(super) struct Lease<'a> {
+    cache: &'a SiblingCache,
+    cached: Option<Entry>,
+    fresh: Option<Store>,
+}
+
+impl Lease<'_> {
+    pub(super) fn store(&self) -> &Store {
+        match (&self.cached, &self.fresh) {
+            (Some(entry), _) => &entry.store,
+            (None, Some(store)) => store,
+            (None, None) => unreachable!("a lease holds a connection from its creation"),
+        }
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.cached.take() {
+            self.cache.put(entry);
+        }
     }
 }
 
@@ -339,5 +386,66 @@ mod tests {
         let (_, two) = read(&cache, "two", &db, &loads).unwrap();
         assert_eq!((one.name.as_str(), two.name.as_str()), ("one", "two"));
         assert_eq!(cache.len(), 2);
+    }
+
+    fn route_count(store: &Store) -> usize {
+        store.list_routes(usize::MAX).unwrap().len()
+    }
+
+    #[test]
+    fn a_lease_returns_the_cached_connection_and_the_next_read_is_still_a_hit() {
+        let (_dir, db) = indexed(&[ROUTE_A]);
+        let (cache, loads) = (SiblingCache::new(4), Cell::new(0));
+        read(&cache, "s", &db, &loads).unwrap();
+        {
+            let lease = cache.lease("s", &db).unwrap();
+            assert_eq!(route_count(lease.store()), 1);
+            assert_eq!(cache.len(), 0, "the entry is on loan");
+        }
+        assert_eq!(cache.len(), 1);
+        read(&cache, "s", &db, &loads).unwrap();
+        assert_eq!(loads.get(), 1);
+    }
+
+    #[test]
+    fn a_lease_after_the_sibling_was_indexed_again_sees_the_new_rows_and_voids_the_entry() {
+        let (dir, db) = indexed(&[ROUTE_A]);
+        let (cache, loads) = (SiblingCache::new(4), Cell::new(0));
+        read(&cache, "s", &db, &loads).unwrap();
+        write(dir.path(), &[ROUTE_B]);
+        index(dir.path());
+        {
+            let lease = cache.lease("s", &db).unwrap();
+            assert_eq!(route_count(lease.store()), 2);
+        }
+        assert_eq!(cache.len(), 0, "a stale entry is not put back");
+        let (_, after) = read(&cache, "s", &db, &loads).unwrap();
+        assert_eq!(
+            (loads.get(), route_paths(&after)),
+            (2, ["/a".to_string(), "/b".to_string()].to_vec())
+        );
+    }
+
+    #[test]
+    fn a_lease_on_a_sibling_never_read_opens_it_without_caching_it() {
+        let (_dir, db) = indexed(&[ROUTE_A]);
+        let cache = SiblingCache::new(4);
+        {
+            let lease = cache.lease("s", &db).unwrap();
+            assert_eq!(route_count(lease.store()), 1);
+        }
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn a_lease_on_a_missing_index_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SiblingCache::new(4);
+        assert!(
+            cache
+                .lease("s", &dir.path().join("index.db"))
+                .err()
+                .is_some()
+        );
     }
 }

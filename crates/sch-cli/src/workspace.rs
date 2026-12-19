@@ -13,8 +13,8 @@
 
 use self::allow::Allowlist;
 use anyhow::{Context, Result};
-use sch_core::Config;
-use sch_graph::crossrepo::{CrossEnd, CrossLink, CrossReport, RepoData, cross_links};
+use sch_core::{Config, SymbolRecord};
+use sch_graph::crossrepo::{CrossEnd, CrossLink, CrossReport, LinkKind, RepoData, cross_links};
 use sch_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod allow;
+mod plain;
 mod sibling_cache;
 
 pub const WORKSPACE_FILE: &str = "workspace.json";
@@ -78,6 +79,8 @@ pub struct Sibling {
     pub root: PathBuf,
     pub state: SiblingState,
     data: Option<Arc<RepoData>>,
+    /// The index file the data was read from, canonical and inside `root`.
+    db: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -183,6 +186,37 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The links the references of `symbols` (symbols of the project queried) have into the
+    /// siblings that were read, and the references of the siblings to them.
+    fn plain_links(
+        &self,
+        local: &Store,
+        local_name: &str,
+        symbols: &[&SymbolRecord],
+    ) -> Result<plain::PlainLinks> {
+        let mut notes = Vec::new();
+        let mut held = Vec::new();
+        for s in &self.siblings {
+            let (Some(_), Some(db)) = (&s.data, &s.db) else {
+                continue;
+            };
+            match sibling_cache::CACHE.lease(&s.name, db) {
+                Ok(lease) => held.push((s.name.as_str(), lease)),
+                Err(why) => notes.push(format!(
+                    "workspace: sibling {} could not be opened for symbol references: {why}; references into it are not shown",
+                    s.name
+                )),
+            }
+        }
+        let leases = plain::Leases::new(held);
+        let repos = leases.repos(local, local_name);
+        let mut found = plain::plain_links(&repos, symbols)?;
+        found.notes.extend(notes);
+        Ok(found)
+    }
+}
+
 /// What `Workspace::inspect` found: notes, and per listed sibling the canonical root that would
 /// be opened (`Ok`) or the sibling as it is refused (`Err`).
 pub struct Inspection {
@@ -262,6 +296,7 @@ fn sibling(name: String, root: PathBuf, state: SiblingState) -> Sibling {
         root,
         state,
         data: None,
+        db: None,
     }
 }
 
@@ -340,6 +375,7 @@ fn open_sibling(
             root: canonical,
             state,
             data: Some(data),
+            db: Some(db),
         },
         Err(why) => sibling(name, canonical, SiblingState::Unreadable(why)),
     }
@@ -424,16 +460,36 @@ pub fn one_line(text: &str) -> String {
 
 impl CrossContext {
     /// `None` without a workspace file. A failure to link is a note, never an error of the query.
-    pub fn for_query(config: &Config, local: &Store) -> Option<CrossContext> {
+    /// `symbols` are the symbols of this project the answer shows: their plain references are
+    /// matched to the siblings' definitions too (`plain`).
+    pub fn for_query(
+        config: &Config,
+        local: &Store,
+        symbols: &[&SymbolRecord],
+    ) -> Option<CrossContext> {
         let workspace = Workspace::load(config)?;
+        let local_name = project_name(&config.project_root);
         let mut notes = workspace.notes();
-        let report = match workspace.report(local, &project_name(&config.project_root)) {
+        let mut report = match workspace.report(local, &local_name) {
             Ok(report) => report,
             Err(e) => {
                 notes.push(format!("workspace: cross-repo links unavailable: {e:#}"));
                 CrossReport::default()
             }
         };
+        if !symbols.is_empty() {
+            match workspace.plain_links(local, &local_name, symbols) {
+                Ok(found) => {
+                    report.links.extend(found.links);
+                    report.unlinked.extend(found.unlinked);
+                    report.dropped += found.dropped;
+                    notes.extend(found.notes);
+                }
+                Err(e) => notes.push(format!(
+                    "workspace: symbol references across repositories unavailable: {e:#}"
+                )),
+            }
+        }
         if report.dropped > 0 {
             notes.push(format!(
                 "workspace: {} cross-repo link(s) not shown: an end is gone from its index or names a path outside its repository",
@@ -441,6 +497,13 @@ impl CrossContext {
             ));
         }
         Some(CrossContext::new(notes, report))
+    }
+
+    /// Keep only the links and unlinked references whose kind `keep` accepts: what an
+    /// `edge_types` filter selects.
+    pub fn restrict(&mut self, keep: impl Fn(LinkKind) -> bool) {
+        self.report.links.retain(|l| keep(l.kind));
+        self.report.unlinked.retain(|u| keep(u.kind));
     }
 
     /// Every note reaches the output as one line: its paths and error texts come from files and

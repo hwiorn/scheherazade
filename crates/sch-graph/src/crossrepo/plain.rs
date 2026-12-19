@@ -23,10 +23,10 @@
 //! here: the caller offers the references of the symbols a query shows (and the references to
 //! them) to targeted name lookups in the sibling indexes, and this module judges the match.
 
-use crate::resolve::{Lang, RustLoc, module_is, python_module};
+use crate::resolve::{Lang, RustLoc, module_ends_with, module_is, owners_in_file, python_module};
 use sch_core::SymbolRecord;
 use sch_core::calls::{CallTarget, parse_call_target};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// The name `edge_types` and the output lines give these links.
 pub const SYMBOL_REF: &str = "symbol_ref";
@@ -85,9 +85,11 @@ pub enum Settled {
         definition: Definition,
         tier: Tier,
     },
-    /// Several definitions fit the key: the repositories holding them, ascending.
+    /// Several definitions fit the key: the repositories holding them (ascending) and the
+    /// `(repository, symbol id)` of each.
     Ambiguous {
         repos: Vec<usize>,
+        definitions: Vec<(usize, i64)>,
     },
     Unmatched,
 }
@@ -169,6 +171,17 @@ fn is_exported(symbol: &SymbolRecord, owner: Option<&str>) -> bool {
     }
 }
 
+/// Does a definition in `path` sit in the module `key` names? The cheap half of `accept`, for
+/// narrowing the symbols of a name before their owners are looked up.
+pub fn module_matches(key: &RefKey, path: &str) -> bool {
+    module_tier(key, path).is_some()
+}
+
+/// The type or class that directly contains each symbol of one file, by symbol id.
+pub fn owners(file_symbols: &[SymbolRecord]) -> HashMap<i64, String> {
+    owners_in_file(&file_symbols.iter().collect::<Vec<_>>())
+}
+
 fn module_tier(key: &RefKey, path: &str) -> Option<Tier> {
     match (key.lang, Lang::of(path)) {
         (RefLang::Python, Lang::Python) => {
@@ -177,7 +190,7 @@ fn module_tier(key: &RefKey, path: &str) -> Option<Tier> {
             if module_is(&module, spec.iter().copied()) {
                 Some(Tier::Exact)
             } else {
-                crate::resolve::module_ends_with(&module, &spec).then_some(Tier::Suffix)
+                module_ends_with(&module, &spec).then_some(Tier::Suffix)
             }
         }
         (RefLang::Rust, Lang::Rust) => {
@@ -225,7 +238,9 @@ pub fn settle(key: &RefKey, candidates: &[(usize, Definition)]) -> Settled {
     };
     let mut winners = accepted.into_iter().filter(|(tier, ..)| *tier == best);
     let first = winners.next().expect("a tier was chosen from the matches");
-    let rest: Vec<usize> = winners.map(|(_, repo, _)| repo).collect();
+    let rest: Vec<(usize, i64)> = winners
+        .map(|(_, repo, definition)| (repo, definition.symbol.id))
+        .collect();
     if rest.is_empty() {
         let (tier, repo, definition) = first;
         return Settled::Linked {
@@ -234,9 +249,13 @@ pub fn settle(key: &RefKey, candidates: &[(usize, Definition)]) -> Settled {
             tier,
         };
     }
-    let repos: BTreeSet<usize> = std::iter::once(first.1).chain(rest).collect();
+    let mut definitions = vec![(first.1, first.2.symbol.id)];
+    definitions.extend(rest);
+    definitions.sort_unstable();
+    let repos: BTreeSet<usize> = definitions.iter().map(|(repo, _)| *repo).collect();
     Settled::Ambiguous {
         repos: repos.into_iter().collect(),
+        definitions,
     }
 }
 

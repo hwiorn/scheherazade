@@ -8,8 +8,8 @@
 //! (Auryn `get_entities` hydrate, server.py:628, over the `#id`s other answers carry).
 
 use super::answers::{
-    self, CallerRow, Evidence, covered_test_rows, node_row, parse_direction, parse_edge_kinds,
-    related_rows, suggestion_line, test_rows, unlinked_rows,
+    self, CallerRow, EdgeFilter, Evidence, covered_test_rows, node_row, parse_direction,
+    parse_edge_filter, related_rows, suggestion_line, test_rows, unlinked_rows,
 };
 use super::callsites;
 use super::routes::{handler_ids, handler_routes, route_lines, routes_for_query};
@@ -166,7 +166,7 @@ struct Options {
     budget: usize,
     terse: bool,
     direction: Option<Direction>,
-    kinds: Vec<EdgeKind>,
+    filter: EdgeFilter,
     depth: Option<usize>,
     to: Option<String>,
     fields: Option<Vec<String>>,
@@ -212,7 +212,7 @@ impl Options {
                 .as_str()
                 .map(|d| parse_direction(Some(d), Direction::Both))
                 .transpose()?,
-            kinds: parse_edge_kinds(args["edge_types"].as_str())?,
+            filter: parse_edge_filter(args["edge_types"].as_str())?,
             depth: args["depth"].as_u64().map(|d| d as usize),
             to: args["to"]
                 .as_str()
@@ -225,7 +225,7 @@ impl Options {
 
     /// True when the caller asked for a related-style traversal instead of the default 1-hop view.
     fn related_mode(&self) -> bool {
-        self.direction.is_some() || !self.kinds.is_empty() || self.depth.is_some_and(|d| d > 1)
+        self.direction.is_some() || !self.filter.is_empty() || self.depth.is_some_and(|d| d > 1)
     }
 }
 
@@ -318,7 +318,10 @@ impl McpServer {
         let scan = answers::scan_for(&self.config.project_root, &store, &shown)?;
         let mut total_bytes = 0usize;
         let mut symbols = Vec::new();
-        let cross = CrossContext::for_query(&self.config, &store);
+        let cross = CrossContext::for_query(&self.config, &store, &shown).map(|mut c| {
+            c.restrict(|kind| opts.filter.selects(kind));
+            c
+        });
         for s in &shown {
             let rev = eng.file_rev(s.file_id).unwrap_or_default().to_string();
             let body = self.symbol_body(&store, s, &rev, tool, &mut freshness, &mut total_bytes)?;
@@ -525,17 +528,19 @@ impl McpServer {
         };
         let directed = opts.direction != Some(Direction::Both);
         let depth = opts.depth.unwrap_or(DEFAULT_PATH_DEPTH);
-        let scope = if opts.kinds.is_empty() {
+        let scope = if opts.filter.kinds.is_empty() {
             "any edge".to_string()
         } else {
-            opts.kinds
+            opts.filter
+                .kinds
                 .iter()
                 .map(|k| k.as_str())
                 .collect::<Vec<_>>()
                 .join("|")
         };
         let ends = format!("#{} {} to #{} {}", from.id, from.name, to.id, to.name);
-        let Some(hops) = eng.path_between(from.id, to.id, depth, directed, &opts.kinds) else {
+        let Some(hops) = eng.path_between(from.id, to.id, depth, directed, &opts.filter.kinds)
+        else {
             let way = if directed {
                 "directed"
             } else {
@@ -617,7 +622,10 @@ fn relation_views(
     let depth = opts.depth.unwrap_or(1);
     let direction = opts.direction.unwrap_or(Direction::Both);
     let walk = |dir: Direction| -> Vec<String> {
-        eng.related(s.id, dir, &opts.kinds, depth, RELATED_FETCH_LIMIT)
+        if opts.filter.only_symbol_ref() {
+            return Vec::new();
+        }
+        eng.related(s.id, dir, &opts.filter.kinds, depth, RELATED_FETCH_LIMIT)
             .map(|r| related_rows(&r.nodes))
             .map(cut_rows)
             .unwrap_or_default()
