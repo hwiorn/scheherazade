@@ -426,6 +426,7 @@ impl Store {
                     byte_end INTEGER NOT NULL,
                     PRIMARY KEY (session_id, file_id, rev, byte_start, byte_end)
                 );
+                CREATE INDEX IF NOT EXISTS idx_session_seen_file ON session_seen(file_id);
 
                 CREATE TABLE IF NOT EXISTS ediff_reviews (
                     review_id TEXT PRIMARY KEY,
@@ -1863,6 +1864,83 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A foreign key whose child column has no index makes every cascading delete scan the whole
+    /// child table. `doc_sections.parent_id` once lacked one: re-indexing 57k sections took 45
+    /// minutes instead of seconds.
+    #[test]
+    fn every_foreign_key_column_leads_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("index.db")).unwrap();
+        let tables: Vec<String> = store
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let mut unindexed = Vec::new();
+        for table in tables {
+            let fk_columns: Vec<String> = store
+                .conn
+                .prepare(&format!("PRAGMA foreign_key_list('{table}')"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>("from"))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            // An `INTEGER PRIMARY KEY` column is the rowid itself, so lookups on it are direct.
+            let pk_columns: Vec<(String, String)> = store
+                .conn
+                .prepare(&format!("PRAGMA table_info('{table}')"))
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>("name")?,
+                        r.get::<_, String>("type")?,
+                        r.get::<_, i64>("pk")?,
+                    ))
+                })
+                .unwrap()
+                .filter_map(|row| row.ok())
+                .filter(|(_, _, pk)| *pk > 0)
+                .map(|(name, ty, _)| (name, ty))
+                .collect();
+            let mut leading: Vec<String> = match pk_columns.as_slice() {
+                [(name, ty)] if ty.eq_ignore_ascii_case("INTEGER") => vec![name.clone()],
+                _ => Vec::new(),
+            };
+            let indexes: Vec<String> = store
+                .conn
+                .prepare(&format!("PRAGMA index_list('{table}')"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>("name"))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            for index in indexes {
+                let first: Option<String> = store
+                    .conn
+                    .query_row(&format!("PRAGMA index_info('{index}')"), [], |r| {
+                        r.get("name")
+                    })
+                    .ok();
+                leading.extend(first);
+            }
+            for column in fk_columns {
+                if !leading.contains(&column) {
+                    unindexed.push(format!("{table}.{column}"));
+                }
+            }
+        }
+        assert!(
+            unindexed.is_empty(),
+            "foreign keys without a leading index: {unindexed:?}"
+        );
+    }
 
     #[test]
     fn wal_truncate_empties_the_log_a_write_burst_left_behind() {

@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS doc_sections (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_doc_sections_file ON doc_sections(file_id, line_start);
+CREATE INDEX IF NOT EXISTS idx_doc_sections_parent ON doc_sections(parent_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_doc_sections USING fts5(content, tokenize='unicode61');
 CREATE TRIGGER IF NOT EXISTS doc_sections_ad AFTER DELETE ON doc_sections BEGIN
     DELETE FROM fts_doc_sections WHERE rowid = OLD.id;
