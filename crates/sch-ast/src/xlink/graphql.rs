@@ -462,7 +462,11 @@ fn operation_facts(source: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<
             }
             continue;
         }
-        let before = &masked[doc.start.saturating_sub(300)..doc.start];
+        let mut from = doc.start.saturating_sub(300);
+        while !masked.is_char_boundary(from) {
+            from += 1;
+        }
+        let before = &masked[from..doc.start];
         let Some(name) = ASSIGNED.captures(before).map(|c| c[1].to_string()) else {
             continue;
         };
@@ -730,6 +734,30 @@ mod tests {
                 Some((h.src_name, all))
             })
             .collect()
+    }
+
+    /// The text before a module-level document is read from 300 bytes back; that cut must never
+    /// fall inside a multi-byte character, whatever the padding or the script.
+    #[test]
+    fn multibyte_text_before_a_module_level_document_never_splits_a_character() {
+        for unit in ["가", "é", "😀", "x"] {
+            for pad in 0..5 {
+                let literal = unit.repeat(300 / unit.len() + 20);
+                let ts = format!(
+                    "import {{ gql }} from 'x/graphql';\nconst msg = \"{literal}\";\n{}\nconst Q = gql`query {{ a }}`;\nfunction use() {{ return Q; }}\n",
+                    "y".repeat(pad)
+                );
+                for (lang, path) in [("typescript", "a.ts"), ("javascript", "a.js")] {
+                    let found = hints(lang, path, &ts);
+                    assert!(
+                        found
+                            .iter()
+                            .any(|(_, parts)| parts.contains(&"Query".to_string())),
+                        "{lang} unit {unit:?} pad {pad}: {found:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

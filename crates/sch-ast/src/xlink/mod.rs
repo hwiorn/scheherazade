@@ -127,3 +127,62 @@ pub(crate) fn definition_symbol(
 pub(crate) fn line_at(source: &str, byte: usize) -> u32 {
     crate::xlang::line_at(source, byte)
 }
+
+#[cfg(test)]
+mod robustness {
+    use crate::extract_file;
+
+    /// One representative source per language the extractors read. A multi-byte character
+    /// inserted at every char boundary puts every cut and window of the byte-index code on every
+    /// possible alignment; none may panic, because a panic in one file stops the whole sync.
+    const SOURCES: [(&str, &str, &str); 6] = [
+        (
+            "typescript",
+            "a.ts",
+            "import { gql } from 'x/graphql';\nconst Q = gql`query { user(id: 1) { id } }`;\nfunction load() { return Q; }\nconst c = new GreeterClient(addr);\nfunction greet() { return c.sayHello({}); }\nbus.publish('orders', {});\nbus.subscribe('orders', () => {});\n",
+        ),
+        (
+            "javascript",
+            "b.js",
+            "const resolvers = { Query: { user: (p, a) => find(a), async orders() { return []; } } };\nconst T = gql`mutation { go(i: 1) { id } }`;\nfunction run() { return T; }\n",
+        ),
+        (
+            "python",
+            "c.py",
+            "class Order(Base):\n    __tablename__ = \"orders\"\n\n@query.field(\"user\")\ndef resolve_user(*_):\n    return 1\n\ndef greet():\n    stub = GreeterStub(channel)\n    return stub.SayHello(req)\n\nbus.publish('orders', 1)\nbus.subscribe(\"orders\", on_order)\n",
+        ),
+        (
+            "proto",
+            "d.proto",
+            "syntax = \"proto3\";\npackage demo.v1;\n// service Fake { rpc No(A) returns (B); }\nservice Greeter {\n  rpc SayHello (HelloRequest) returns (HelloReply);\n}\n",
+        ),
+        (
+            "sql",
+            "e.sql",
+            "-- CREATE TABLE no (id int);\nCREATE TABLE users (id int, name text DEFAULT 'it''s');\nINSERT INTO users VALUES (1, 'a;b');\nCREATE TABLE IF NOT EXISTS public.orders (id int);\n",
+        ),
+        (
+            "graphql",
+            "f.graphql",
+            "\"\"\"desc { }\"\"\"\ntype Query implements Node @key(fields: \"id\") {\n  user(id: ID!): User\n  \"field doc\"\n  orders: [Order!]!\n}\nextend type Mutation { go: Boolean }\n",
+        ),
+    ];
+
+    #[test]
+    fn multibyte_text_at_every_char_boundary_never_panics_an_extractor() {
+        for (lang, path, source) in SOURCES {
+            for unit in ["가", "😀", "é"] {
+                for repeat in [1, 100] {
+                    let insert = unit.repeat(repeat);
+                    for at in (0..=source.len()).filter(|i| source.is_char_boundary(*i)) {
+                        let mut text = String::with_capacity(source.len() + insert.len());
+                        text.push_str(&source[..at]);
+                        text.push_str(&insert);
+                        text.push_str(&source[at..]);
+                        let _ = extract_file(1, path, lang, &text, 1.0);
+                    }
+                }
+            }
+        }
+    }
+}
