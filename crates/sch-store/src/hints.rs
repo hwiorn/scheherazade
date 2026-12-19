@@ -121,10 +121,8 @@ impl Store {
         }
         let converted = retry_busy(|| {
             self.conn.execute_batch(SCHEMA_SQL)?;
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.conn,
-                TransactionBehavior::Immediate,
-            )?;
+            let tx =
+                rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             let is_table: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_hints')",
                 [],
@@ -287,10 +285,18 @@ mod tests {
         assert_eq!(hints_of(&store), before);
         let shape: String = store
             .conn
-            .query_row("SELECT type FROM sqlite_master WHERE name = 'edge_hints'", [], |r| r.get(0))
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = 'edge_hints'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(shape, "view");
-        assert_eq!(store.hint_name_count().unwrap(), 5, "main helper util::go calls route");
+        assert_eq!(
+            store.hint_name_count().unwrap(),
+            5,
+            "main helper util::go calls route"
+        );
 
         store.migrate_edge_hints_compact().unwrap();
         assert_eq!(hints_of(&store), before, "a second run changes nothing");
@@ -299,16 +305,32 @@ mod tests {
     #[test]
     fn hints_read_back_in_the_order_they_were_written_before_and_after_conversion() {
         let mut store = Store::open_in_memory().unwrap();
-        let written = [hint("m", "zeta"), hint("m", "alpha"), hint("a", "mid"), hint("m", "alpha")];
+        let written = [
+            hint("m", "zeta"),
+            hint("m", "alpha"),
+            hint("a", "mid"),
+            hint("m", "alpha"),
+        ];
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "m")], &written)
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "m")],
+                &written,
+            )
             .unwrap();
         let in_order = |store: &Store| -> Vec<String> {
             let mut stmt = store
                 .conn
                 .prepare("SELECT dst_name FROM edge_hints")
                 .unwrap();
-            stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
         };
         assert_eq!(in_order(&store), ["zeta", "alpha", "mid", "alpha"]);
 
@@ -345,15 +367,39 @@ mod tests {
     fn replacing_a_files_symbols_replaces_its_hints_and_a_deleted_file_takes_them_along() {
         let mut store = Store::open_in_memory().unwrap();
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &[hint("f", "g"), hint("f", "h")])
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "f")],
+                &[hint("f", "g"), hint("f", "h")],
+            )
             .unwrap();
         store
-            .commit_code_file("b.rs", "rust", &stat(), "h", "r", &[symbol(0, "k")], &[hint("k", "g")])
+            .commit_code_file(
+                "b.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "k")],
+                &[hint("k", "g")],
+            )
             .unwrap();
         assert_eq!(hints_of(&store).len(), 3);
 
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &[hint("f", "z")])
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "f")],
+                &[hint("f", "z")],
+            )
             .unwrap();
         let after = hints_of(&store);
         assert_eq!(
@@ -366,7 +412,11 @@ mod tests {
 
         let live: std::collections::HashSet<String> = ["b.rs".to_string()].into();
         store.prune_missing_files(&live).unwrap();
-        assert_eq!(hints_of(&store).len(), 1, "the removed file's hints are gone");
+        assert_eq!(
+            hints_of(&store).len(),
+            1,
+            "the removed file's hints are gone"
+        );
     }
 
     #[test]
@@ -397,23 +447,48 @@ mod tests {
     #[test]
     fn a_small_amount_of_orphaned_names_is_left_alone_until_it_grows() {
         let mut store = Store::open_in_memory().unwrap();
-        let many: Vec<_> = (0..1500).map(|i| hint("f", &format!("callee{i}"))).collect();
+        let many: Vec<_> = (0..1500)
+            .map(|i| hint("f", &format!("callee{i}")))
+            .collect();
         store
             .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &many)
             .unwrap();
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &[hint("f", "x")])
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "f")],
+                &[hint("f", "x")],
+            )
             .unwrap();
         let before = store.hint_name_count().unwrap();
         assert!(before > 1500);
-        assert_eq!(store.prune_hint_names_when_bloated().unwrap(), before as usize - 3);
+        assert_eq!(
+            store.prune_hint_names_when_bloated().unwrap(),
+            before as usize - 3
+        );
         let live = store.hint_name_count().unwrap();
         assert_eq!(live, 3, "f x calls");
 
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &[hint("f", "y")])
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "f")],
+                &[hint("f", "y")],
+            )
             .unwrap();
-        assert_eq!(store.prune_hint_names_when_bloated().unwrap(), 0, "one orphan is not worth a scan");
+        assert_eq!(
+            store.prune_hint_names_when_bloated().unwrap(),
+            0,
+            "one orphan is not worth a scan"
+        );
         assert_eq!(store.hint_name_count().unwrap(), live + 1);
     }
 
@@ -421,10 +496,26 @@ mod tests {
     fn pruning_drops_only_names_no_hint_uses() {
         let mut store = Store::open_in_memory().unwrap();
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &[hint("f", "g"), hint("f", "h")])
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "f")],
+                &[hint("f", "g"), hint("f", "h")],
+            )
             .unwrap();
         store
-            .commit_code_file("a.rs", "rust", &stat(), "h", "r", &[symbol(0, "f")], &[hint("f", "g")])
+            .commit_code_file(
+                "a.rs",
+                "rust",
+                &stat(),
+                "h",
+                "r",
+                &[symbol(0, "f")],
+                &[hint("f", "g")],
+            )
             .unwrap();
         assert_eq!(store.hint_name_count().unwrap(), 4, "f g h calls");
         assert_eq!(store.prune_hint_names().unwrap(), 1);

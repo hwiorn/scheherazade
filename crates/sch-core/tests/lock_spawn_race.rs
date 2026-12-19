@@ -1,7 +1,7 @@
 use sch_core::try_acquire_named_lock;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn a_released_lock_is_not_kept_alive_by_a_concurrent_spawn() {
@@ -33,5 +33,8 @@ fn a_released_lock_is_not_kept_alive_by_a_concurrent_spawn() {
     for s in spawners {
         s.join().unwrap();
     }
-    assert_eq!(blocked, 0, "lock was reported held {blocked} times with no holder");
+    assert_eq!(
+        blocked, 0,
+        "lock was reported held {blocked} times with no holder"
+    );
 }

@@ -119,8 +119,9 @@ impl<'q> NameProbe<'q> {
         if name_lower.contains(q.as_str()) {
             return Some(SCORE_NAME_SUBSTRING);
         }
-        (signature.to_lowercase().contains(q.as_str()) || fqname.to_lowercase().contains(q.as_str()))
-            .then_some(SCORE_OTHER_SUBSTRING)
+        (signature.to_lowercase().contains(q.as_str())
+            || fqname.to_lowercase().contains(q.as_str()))
+        .then_some(SCORE_OTHER_SUBSTRING)
     }
 }
 
@@ -136,7 +137,8 @@ fn contains_ignore_case(hay: &[u8], needle: &[u8]) -> bool {
         .iter()
         .enumerate()
         .any(|(i, b)| {
-            b.to_ascii_lowercase() == first && hay[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+            b.to_ascii_lowercase() == first
+                && hay[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
         })
 }
 
@@ -256,7 +258,12 @@ mod tests {
     #[test]
     fn probe_agrees_with_the_reference_on_every_name_query_pair() {
         let signatures = ["pub fn f(args: &Args)", "", "fn ÖPEN()", "def open(self)"];
-        let fqnames = ["", "src/a.rs::open", "app.opener", "crate::mod::validate_args"];
+        let fqnames = [
+            "",
+            "src/a.rs::open",
+            "app.opener",
+            "crate::mod::validate_args",
+        ];
         let mut checked = 0usize;
         for query in QUERIES {
             let probe = NameProbe::new(query);
@@ -266,7 +273,10 @@ mod tests {
                         let s = sym(name, fq, sig);
                         let want = reference(query, &s);
                         let got = probe.score(&s.name, &s.fqname, &s.signature);
-                        assert_eq!(got, want, "query={query:?} name={name:?} fq={fq:?} sig={sig:?}");
+                        assert_eq!(
+                            got, want,
+                            "query={query:?} name={name:?} fq={fq:?} sig={sig:?}"
+                        );
                         if name != query {
                             assert_eq!(
                                 probe.score_general(&s.name, &s.fqname, &s.signature),

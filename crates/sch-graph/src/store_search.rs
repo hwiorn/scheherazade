@@ -1,8 +1,8 @@
 //! Name search straight from the store: scores rows as SQLite yields them and builds records
 //! only for the answers, so a lookup costs one scan instead of loading every symbol and edge.
 
-use crate::name_match::NameProbe;
 use crate::Suggester;
+use crate::name_match::NameProbe;
 use anyhow::Result;
 use sch_core::SymbolRecord;
 use sch_store::Store;
@@ -30,11 +30,7 @@ struct Scored {
 fn rank(a: &Scored, b: &Scored) -> Ordering {
     b.score
         .cmp(&a.score)
-        .then_with(|| {
-            b.weight
-                .partial_cmp(&a.weight)
-                .unwrap_or(Ordering::Equal)
-        })
+        .then_with(|| b.weight.partial_cmp(&a.weight).unwrap_or(Ordering::Equal))
         .then_with(|| a.name.cmp(&b.name))
         .then_with(|| a.id.cmp(&b.id))
 }
@@ -119,13 +115,36 @@ mod tests {
             inode: 1,
         };
         let names = [
-            ("src/a.rs", vec!["validate_args", "validateArgs", "open", "opener", "reopen"]),
-            ("src/b.rs", vec!["args", "Args", "HTTPServer", "parse_http_server", "x"]),
-            ("src/c.py", vec!["Σίσυφος", "straße", "名前", "naïve_case", "__init__", "render"]),
+            (
+                "src/a.rs",
+                vec!["validate_args", "validateArgs", "open", "opener", "reopen"],
+            ),
+            (
+                "src/b.rs",
+                vec!["args", "Args", "HTTPServer", "parse_http_server", "x"],
+            ),
+            (
+                "src/c.py",
+                vec![
+                    "Σίσυφος",
+                    "straße",
+                    "名前",
+                    "naïve_case",
+                    "__init__",
+                    "render",
+                ],
+            ),
         ];
         for (path, syms) in names {
             let fid = store
-                .upsert_file(path, FileKind::Code, "rust", &stat, "h", &format!("rev-{path}"))
+                .upsert_file(
+                    path,
+                    FileKind::Code,
+                    "rust",
+                    &stat,
+                    "h",
+                    &format!("rev-{path}"),
+                )
                 .unwrap();
             let records: Vec<SymbolRecord> = syms
                 .iter()
@@ -157,8 +176,22 @@ mod tests {
         let store = corpus();
         let eng = GraphEngine::from_store(&store).unwrap();
         for query in [
-            "open", "args", "ARGS", "validate args", "validateArgs", "src/b.rs::args",
-            "b.rs::x", "http", "σίσυφος", "straße", "名", "a", "_", "zzz", "src", "Args",
+            "open",
+            "args",
+            "ARGS",
+            "validate args",
+            "validateArgs",
+            "src/b.rs::args",
+            "b.rs::x",
+            "http",
+            "σίσυφος",
+            "straße",
+            "名",
+            "a",
+            "_",
+            "zzz",
+            "src",
+            "Args",
         ] {
             for limit in [1, 3, usize::MAX] {
                 let want = eng.search_symbols_in_snapshot(query, usize::MAX);
@@ -170,7 +203,10 @@ mod tests {
                 for (g, w) in got.hits.iter().zip(want.iter()) {
                     assert_eq!(g.file_path, w.file_path);
                     assert_eq!(g.fqname, w.fqname);
-                    assert_eq!(got.file_revs.get(&g.file_id).map(String::as_str), eng.file_rev(w.file_id));
+                    assert_eq!(
+                        got.file_revs.get(&g.file_id).map(String::as_str),
+                        eng.file_rev(w.file_id)
+                    );
                 }
                 assert!(!got.stale);
             }
@@ -181,9 +217,19 @@ mod tests {
     fn store_suggestion_matches_the_engine_guess() {
         let store = corpus();
         let eng = GraphEngine::from_store(&store).unwrap();
-        for query in ["valdiate_args", "validate_arg", "zzzzzzzzz", "ab", "rendre", "opner", "http_server"] {
+        for query in [
+            "valdiate_args",
+            "validate_arg",
+            "zzzzzzzzz",
+            "ab",
+            "rendre",
+            "opner",
+            "http_server",
+        ] {
             assert_eq!(
-                suggest_symbol_in_store(&store, query).unwrap().map(|s| s.id),
+                suggest_symbol_in_store(&store, query)
+                    .unwrap()
+                    .map(|s| s.id),
                 eng.suggest_symbol(query).map(|s| s.id),
                 "suggestion for {query:?}"
             );
