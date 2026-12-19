@@ -62,6 +62,7 @@ tree-sitter-go = "0.23"
 tree-sitter-ruby = "0.23"
 dirs = "6.0"
 mimalloc = "0.1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 tempfile = "3.19"
 
 [profile.release]

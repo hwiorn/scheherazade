@@ -313,11 +313,7 @@ impl McpServer {
                 let mut revs: Vec<(String, String)> = Vec::new();
                 let mut total_bytes = 0usize;
                 for s in &found.hits {
-                    let rev = found
-                        .file_revs
-                        .get(&s.file_id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let rev = found.file_revs.get(&s.file_id).cloned().unwrap_or_default();
                     out.push_str(&text::symbol_line(
                         &s.file_path,
                         s.start_line,

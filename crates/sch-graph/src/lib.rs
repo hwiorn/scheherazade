@@ -124,16 +124,43 @@ pub struct Subgraph {
     pub edges: Vec<EdgeRecord>,
 }
 
+/// Hasher for the engine's symbol-id keys: one multiply instead of SipHash. The keys are
+/// database row ids, not attacker-chosen, and the maps are probed hundreds of thousands of
+/// times when the graph is loaded.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_i64(&mut self, id: i64) {
+        self.0 = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type IdMap<V> = HashMap<i64, V, std::hash::BuildHasherDefault<IdHasher>>;
+
 /// Edges keyed by one endpoint, each key's list allocated once at its final size.
-fn group_edges(edges: &[EdgeRecord], key: fn(&EdgeRecord) -> i64) -> HashMap<i64, Vec<EdgeRecord>> {
-    let mut degree: HashMap<i64, usize> = HashMap::new();
+fn group_edges(edges: &[EdgeRecord], key: fn(&EdgeRecord) -> i64) -> IdMap<Vec<EdgeRecord>> {
+    let mut degree: IdMap<usize> = IdMap::default();
     for e in edges {
         *degree.entry(key(e)).or_default() += 1;
     }
-    let mut grouped: HashMap<i64, Vec<EdgeRecord>> = degree
-        .into_iter()
-        .map(|(id, n)| (id, Vec::with_capacity(n)))
-        .collect();
+    let mut grouped: IdMap<Vec<EdgeRecord>> =
+        IdMap::with_capacity_and_hasher(degree.len(), Default::default());
+    grouped.extend(
+        degree
+            .into_iter()
+            .map(|(id, n)| (id, Vec::with_capacity(n))),
+    );
     for e in edges {
         if let Some(list) = grouped.get_mut(&key(e)) {
             list.push(e.clone());
@@ -143,15 +170,15 @@ fn group_edges(edges: &[EdgeRecord], key: fn(&EdgeRecord) -> i64) -> HashMap<i64
 }
 
 pub struct GraphEngine {
-    symbols: HashMap<i64, SymbolRecord>,
-    outgoing: HashMap<i64, Vec<EdgeRecord>>,
-    incoming: HashMap<i64, Vec<EdgeRecord>>,
+    symbols: IdMap<SymbolRecord>,
+    outgoing: IdMap<Vec<EdgeRecord>>,
+    incoming: IdMap<Vec<EdgeRecord>>,
     file_revs: HashMap<i64, String>,
 }
 
 impl GraphEngine {
     pub fn from_parts(all_syms: Vec<SymbolRecord>, all_edges: Vec<EdgeRecord>) -> Self {
-        let mut symbols = HashMap::with_capacity(all_syms.len());
+        let mut symbols = IdMap::with_capacity_and_hasher(all_syms.len(), Default::default());
         for s in all_syms {
             symbols.insert(s.id, s);
         }
@@ -1498,7 +1525,10 @@ mod tests {
                 }
             }
         }
-        assert!(within > 100 && beyond > 100, "{within} within, {beyond} beyond");
+        assert!(
+            within > 100 && beyond > 100,
+            "{within} within, {beyond} beyond"
+        );
     }
 
     #[test]

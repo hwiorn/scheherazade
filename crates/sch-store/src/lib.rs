@@ -832,6 +832,24 @@ impl Store {
         })
     }
 
+    /// Every edge hint, one at a time: a full rebuild resolves each hint as it is read instead
+    /// of holding 400k of them (three strings each) in memory at once.
+    pub fn for_each_edge_hint<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&StoredEdgeHint),
+    {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, h.src_name, h.dst_name, h.kind
+             FROM edge_hints h
+             JOIN files f ON f.id = h.file_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            visit(&Self::map_edge_hint(r)?);
+        }
+        Ok(())
+    }
+
     pub fn all_edge_hints(&self) -> Result<Vec<StoredEdgeHint>> {
         let mut stmt = self.conn.prepare(
             "SELECT f.path, h.src_name, h.dst_name, h.kind
@@ -1855,7 +1873,10 @@ mod tests {
                 .unwrap();
         }
         let wal = dir.path().join("index.db-wal");
-        assert!(std::fs::metadata(&wal).unwrap().len() > 0, "a write leaves log");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "a write leaves log"
+        );
         assert!(store.wal_truncate().unwrap());
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
         assert_eq!(store.list_files().unwrap().len(), 50);
@@ -1902,7 +1923,10 @@ mod tests {
             .conn
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))
             .unwrap();
-        assert!(free > RECLAIM_FREE_PAGES, "deleting leaves free pages: {free}");
+        assert!(
+            free > RECLAIM_FREE_PAGES,
+            "deleting leaves free pages: {free}"
+        );
 
         assert!(store.wal_truncate().unwrap());
         let free_after: i64 = store

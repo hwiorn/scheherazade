@@ -400,6 +400,15 @@ impl IdleWal {
     }
 }
 
+/// Hand the memory the allocator keeps for freed blocks back to the OS. A sync leaves the heap
+/// at its high-water mark (graph rebuild, parse buffers), and a settled server would otherwise
+/// hold that for as long as it runs.
+fn release_unused_memory() {
+    // SAFETY: `mi_collect` only returns free memory to the OS; it is valid to call at any time
+    // from any thread while mimalloc is the global allocator (see main.rs).
+    unsafe { libmimalloc_sys::mi_collect(true) };
+}
+
 /// Truncate the log if writes have stopped; a held-back checkpoint is retried after the same
 /// quiet time.
 fn truncate_wal_when_idle(shared: &Shared, store: &Store, wal: &mut IdleWal, now: Instant) {
@@ -411,7 +420,10 @@ fn truncate_wal_when_idle(shared: &Shared, store: &Store, wal: &mut IdleWal, now
         return;
     }
     match store.wal_truncate() {
-        Ok(true) => wal.clean(),
+        Ok(true) => {
+            wal.clean();
+            release_unused_memory();
+        }
         Ok(false) => wal.note_write(now),
         Err(e) => {
             tracing::warn!("write-ahead log truncate failed: {e:#}");
@@ -647,7 +659,9 @@ fn drain_on_terminate(stop: Sender<Msg>, finished: Arc<AtomicBool>) {
             signal(SignalKind::terminate()),
             signal(SignalKind::interrupt()),
         ) else {
-            tracing::warn!("cannot listen for termination signals; a signal ends the sync abruptly");
+            tracing::warn!(
+                "cannot listen for termination signals; a signal ends the sync abruptly"
+            );
             return;
         };
         let code = tokio::select! {
@@ -906,7 +920,10 @@ mod tests {
         assert!(wal.is_due(t0 + WAL_IDLE));
 
         wal.note_write(t0 + ms(900));
-        assert!(!wal.is_due(t0 + WAL_IDLE), "the new write restarts the wait");
+        assert!(
+            !wal.is_due(t0 + WAL_IDLE),
+            "the new write restarts the wait"
+        );
         assert!(wal.is_due(t0 + ms(900) + WAL_IDLE));
 
         wal.clean();
