@@ -245,6 +245,15 @@ impl Store {
         })
     }
 
+    /// Fold the write-ahead log into the database file and truncate it, so a settled index
+    /// does not carry megabytes of log. `Ok(false)` when a reader or writer held it back.
+    pub fn wal_truncate(&self) -> Result<bool> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
+    }
+
     /// Prune expired ephemeral session/review/telemetry records and reclaim free pages.
     pub fn prune_and_vacuum(
         &mut self,
@@ -1822,6 +1831,29 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_truncate_empties_the_log_a_write_burst_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let store = Store::open(&db).unwrap();
+        let stat = FileStat {
+            size: 1,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 1,
+        };
+        for i in 0..50 {
+            store
+                .upsert_file(&format!("f{i}.rs"), FileKind::Code, "rust", &stat, "h", "r")
+                .unwrap();
+        }
+        let wal = dir.path().join("index.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0, "a write leaves log");
+        assert!(store.wal_truncate().unwrap());
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_eq!(store.list_files().unwrap().len(), 50);
+    }
 
     #[test]
     fn store_has_no_memory_tables_and_tracks_symbols_seen_and_savings() {
