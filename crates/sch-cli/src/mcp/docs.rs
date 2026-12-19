@@ -224,6 +224,7 @@ mod tests {
                 "docs/guide.md",
                 "# Rendering\nThe `Widget` paints pixels.\nSee `src/widget.rs::Vanished` too.\n## Deep\nunrelated\n",
             )],
+            "",
         )
         .unwrap();
         s.resolve_doc_refs().unwrap();
@@ -255,7 +256,7 @@ mod tests {
             .map(|i| code(&format!("src/m{i}.rs"), &format!("Item{i}"), "struct", 1))
             .collect();
         let list: String = (0..6).map(|i| format!("`Item{i}` ")).collect();
-        s.commit_file_batch(&items, &[doc("d.md", &format!("# H\n{list}pixels\n"))])
+        s.commit_file_batch(&items, &[doc("d.md", &format!("# H\n{list}pixels\n"))], "")
             .unwrap();
         s.resolve_doc_refs().unwrap();
         let a = ask(&s, json!({"query": "pixels"}));
@@ -308,7 +309,7 @@ mod tests {
     #[test]
     fn an_ambiguous_section_lists_candidates_and_a_request_with_neither_query_nor_section_errors() {
         let mut s = fixture();
-        s.commit_file_batch(&[], &[doc("docs/b.md", "# Rendering\nother\n")])
+        s.commit_file_batch(&[], &[doc("docs/b.md", "# Rendering\nother\n")], "")
             .unwrap();
         let a = ask(&s, json!({"section": "Rendering"}));
         assert!(
@@ -325,7 +326,7 @@ mod tests {
     fn results_beyond_the_page_are_announced_as_truncated() {
         let mut s = Store::open_in_memory().unwrap();
         let md: String = (0..5).map(|i| format!("# S{i}\nneedle\n")).collect();
-        s.commit_file_batch(&[], &[doc("d.md", &md)]).unwrap();
+        s.commit_file_batch(&[], &[doc("d.md", &md)], "").unwrap();
         let a = search_documents(&s, &json!({"query": "needle"}), 2).unwrap();
         assert_eq!(a.body.lines().filter(|l| l.starts_with("d.md:")).count(), 2);
         assert!(

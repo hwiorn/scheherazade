@@ -1305,6 +1305,7 @@ mod tests {
                 vec![sym("src/w.rs", "Real", "struct", 1, 3)],
             )],
             &[],
+            "",
         )
         .unwrap();
         put_doc(
@@ -1338,7 +1339,7 @@ mod tests {
         let mut changed = code_item("src/w.rs", 1, vec![sym("src/w.rs", "Real", "struct", 1, 3)]);
         changed.stat = stat(4_000_000_000);
         changed.blake3 = "new".into();
-        s.commit_file_batch(&[changed], &[]).unwrap();
+        s.commit_file_batch(&[changed], &[], "").unwrap();
         let stale = s.doc_stale_reasons(&ids).unwrap();
         assert_eq!(stale.get(&ids[1]), Some(&vec!["w.rs changed".to_string()]));
         assert_eq!(stale.get(&ids[0]).map(Vec::len), Some(2));
@@ -1356,6 +1357,7 @@ mod tests {
                 vec![sym("src/w.rs", "Real", "struct", 1, 3)],
             )],
             &[doc_item("d.md", "# Fine\n`src/w.rs::Real`\n")],
+            "",
         )
         .unwrap();
         let fine: Vec<i64> = {

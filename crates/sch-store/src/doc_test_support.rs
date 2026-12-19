@@ -59,10 +59,12 @@ pub fn doc_item(path: &str, md: &str) -> DocFileBatchItem {
 
 pub fn put_code(store: &mut Store, path: &str, symbols: Vec<SymbolRecord>) {
     store
-        .commit_file_batch(&[code_item(path, 1, symbols)], &[])
+        .commit_file_batch(&[code_item(path, 1, symbols)], &[], "")
         .unwrap();
 }
 
 pub fn put_doc(store: &mut Store, path: &str, md: &str) {
-    store.commit_file_batch(&[], &[doc_item(path, md)]).unwrap();
+    store
+        .commit_file_batch(&[], &[doc_item(path, md)], "")
+        .unwrap();
 }

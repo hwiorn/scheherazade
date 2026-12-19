@@ -341,6 +341,32 @@ impl Store {
         })
     }
 
+    /// Record, per file, the extraction policy its rows were written under, so a conversion that
+    /// stops half-way resumes with the files it has not reached. An index that finished its last
+    /// conversion has every file converted; one that did not leaves them all to be converted.
+    /// Existing indexes skip the base schema, so the column is added here. Safe to run again, and
+    /// safe when two processes open the index at once: the check and the change share one write
+    /// transaction.
+    fn migrate_file_extraction_policy(&self) -> Result<()> {
+        retry_busy(|| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let present: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('files') WHERE name = 'extraction_policy')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !present {
+                tx.execute_batch(
+                    "ALTER TABLE files ADD COLUMN extraction_policy TEXT NOT NULL DEFAULT '';
+                     UPDATE files SET extraction_policy = COALESCE(
+                        (SELECT value FROM sch_meta WHERE key = 'extraction_policy_version'), '');",
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
     fn migrate(&self) -> Result<()> {
         let ver: i64 = self
             .conn
@@ -348,6 +374,7 @@ impl Store {
             .unwrap_or(0);
         if ver >= 4 {
             self.migrate_session_seen_index()?;
+            self.migrate_file_extraction_policy()?;
             self.migrate_test_cover()?;
             self.migrate_edge_hints_compact()?;
             return self.migrate_doc_sections();
@@ -355,6 +382,7 @@ impl Store {
         if ver >= 3 {
             retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
             self.migrate_session_seen_index()?;
+            self.migrate_file_extraction_policy()?;
             self.migrate_test_cover()?;
             self.migrate_edge_hints_compact()?;
             return self.migrate_doc_sections();
@@ -464,6 +492,7 @@ impl Store {
             )
         })?;
         retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
+        self.migrate_file_extraction_policy()?;
         self.migrate_test_cover()?;
         self.migrate_edge_hints_compact()?;
         self.migrate_doc_sections()
@@ -588,11 +617,14 @@ impl Store {
     }
 
     /// Batch-commit multiple code and document files inside ONE single IMMEDIATE transaction
-    /// using cached prepared statements (10-30x faster on large repos).
+    /// using cached prepared statements (10-30x faster on large repos). Each file is stamped
+    /// with `policy` in the same transaction as its rows, so a stamped file never carries rows
+    /// written under another policy.
     pub fn commit_file_batch(
         &mut self,
         code_items: &[CodeFileBatchItem],
         doc_items: &[DocFileBatchItem],
+        policy: &str,
     ) -> Result<()> {
         if code_items.is_empty() && doc_items.is_empty() {
             return Ok(());
@@ -604,13 +636,14 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
                 let mut upsert_file = tx.prepare_cached(
-                    "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at, extraction_policy)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(path) DO UPDATE SET
                         kind=excluded.kind, lang=excluded.lang, size=excluded.size,
                         mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns,
                         inode=excluded.inode, blake3=excluded.blake3,
-                        rev=excluded.rev, indexed_at=excluded.indexed_at",
+                        rev=excluded.rev, indexed_at=excluded.indexed_at,
+                        extraction_policy=excluded.extraction_policy",
                 )?;
                 let mut select_fid = tx.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
                 let mut del_sym = tx.prepare_cached("DELETE FROM symbols WHERE file_id = ?1")?;
@@ -636,7 +669,8 @@ impl Store {
                         item.stat.inode as i64,
                         item.blake3,
                         item.rev,
-                        now
+                        now,
+                        policy
                     ])?;
                     let file_id: i64 =
                         select_fid.query_row(params![item.rel_path], |r| r.get(0))?;
@@ -672,7 +706,8 @@ impl Store {
                         item.stat.inode as i64,
                         item.blake3,
                         item.rev,
-                        now
+                        now,
+                        policy
                     ])?;
                     let file_id: i64 =
                         select_fid.query_row(params![item.rel_path], |r| r.get(0))?;
@@ -1256,7 +1291,8 @@ impl Store {
     pub fn get_file(&self, rel_path: &str) -> Result<Option<FileRecord>> {
         self.conn
             .query_row(
-                "SELECT id, path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at
+                "SELECT id, path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at,
+                        extraction_policy
                  FROM files WHERE path = ?1",
                 params![rel_path],
                 |r| {
@@ -1272,6 +1308,7 @@ impl Store {
                         blake3: r.get(8)?,
                         rev: r.get(9)?,
                         indexed_at: r.get(10)?,
+                        extraction_policy: r.get(11)?,
                     })
                 },
             )
@@ -1281,7 +1318,8 @@ impl Store {
 
     pub fn list_files(&self) -> Result<Vec<FileRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at
+            "SELECT id, path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at,
+                    extraction_policy
              FROM files ORDER BY path",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1297,6 +1335,7 @@ impl Store {
                 blake3: r.get(8)?,
                 rev: r.get(9)?,
                 indexed_at: r.get(10)?,
+                extraction_policy: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -2162,6 +2201,7 @@ mod tests {
                     edge_hints: vec![],
                 }],
                 &[],
+                "",
             )
             .unwrap();
 
@@ -2205,6 +2245,128 @@ mod tests {
         let (snap_syms, snap_edges) = store.load_graph_snapshot().unwrap();
         assert_eq!(snap_syms.len(), 7);
         assert!(snap_edges.is_empty());
+    }
+
+    fn one_code_item(path: &str) -> CodeFileBatchItem {
+        CodeFileBatchItem {
+            rel_path: path.into(),
+            lang: "rust".into(),
+            stat: FileStat {
+                size: 1,
+                mtime_ns: 1,
+                ctime_ns: 1,
+                inode: 1,
+            },
+            blake3: format!("h-{path}"),
+            rev: format!("r-{path}"),
+            symbols: vec![],
+            edge_hints: vec![],
+        }
+    }
+
+    fn policies(store: &Store) -> Vec<(String, String)> {
+        store
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.path, f.extraction_policy))
+            .collect()
+    }
+
+    #[test]
+    fn a_committed_batch_stamps_its_files_with_the_extraction_policy() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .commit_file_batch(&[one_code_item("a.rs"), one_code_item("b.rs")], &[], "p1")
+            .unwrap();
+        store
+            .commit_file_batch(&[one_code_item("b.rs"), one_code_item("c.rs")], &[], "p2")
+            .unwrap();
+        assert_eq!(
+            policies(&store),
+            vec![
+                ("a.rs".to_string(), "p1".to_string()),
+                ("b.rs".to_string(), "p2".to_string()),
+                ("c.rs".to_string(), "p2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_leaves_no_file_stamped() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .commit_file_batch(&[one_code_item("a.rs")], &[], "p1")
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_c BEFORE INSERT ON files WHEN NEW.path = 'c.rs'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .commit_file_batch(&[one_code_item("a.rs"), one_code_item("c.rs")], &[], "p2")
+                .is_err()
+        );
+        assert_eq!(
+            policies(&store),
+            vec![("a.rs".to_string(), "p1".to_string())],
+            "the stamp rides in the batch transaction"
+        );
+    }
+
+    fn reopen_without_policy_column(dir: &Path, meta_policy: &str) -> Store {
+        let db = dir.join("legacy.db");
+        {
+            let mut store = Store::open(&db).unwrap();
+            store
+                .commit_file_batch(
+                    &[one_code_item("a.rs"), one_code_item("b.rs")],
+                    &[],
+                    "stamped",
+                )
+                .unwrap();
+            store
+                .set_meta_batch(&[("extraction_policy_version", meta_policy)])
+                .unwrap();
+            store
+                .conn
+                .execute_batch("ALTER TABLE files DROP COLUMN extraction_policy;")
+                .unwrap();
+        }
+        Store::open(&db).unwrap()
+    }
+
+    #[test]
+    fn an_index_without_the_policy_column_adopts_the_completed_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = reopen_without_policy_column(dir.path(), "p9");
+        assert_eq!(
+            policies(&store),
+            vec![
+                ("a.rs".to_string(), "p9".to_string()),
+                ("b.rs".to_string(), "p9".to_string()),
+            ],
+            "a finished conversion marks every file converted"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_conversion_leaves_old_files_unstamped_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = reopen_without_policy_column(dir.path(), "");
+        assert!(policies(&store).iter().all(|(_, p)| p.is_empty()));
+    }
+
+    #[test]
+    fn the_policy_migration_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = reopen_without_policy_column(dir.path(), "p9");
+        store.migrate().unwrap();
+        store.migrate().unwrap();
+        assert_eq!(policies(&store).len(), 2);
     }
 
     #[test]

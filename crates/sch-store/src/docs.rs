@@ -595,7 +595,7 @@ mod tests {
             ),
             (2, 2)
         );
-        s.commit_file_batch(&[], &[doc_item("a.md", "# New\nbetaword\n")])
+        s.commit_file_batch(&[], &[doc_item("a.md", "# New\nbetaword\n")], "")
             .unwrap();
         assert_eq!(
             (

@@ -23,11 +23,23 @@ pub fn is_doc_full_mode() -> bool {
 }
 
 fn current_extraction_policy_version() -> &'static str {
+    #[cfg(test)]
+    if let Some(policy) = test_hooks::policy() {
+        return policy;
+    }
     if is_doc_full_mode() {
         "9:full"
     } else {
         "9:compact"
     }
+}
+
+fn batch_commit_size() -> usize {
+    #[cfg(test)]
+    if let Some(size) = test_hooks::batch_size() {
+        return size;
+    }
+    BATCH_COMMIT_SIZE
 }
 
 fn sync_ttl_secs() -> i64 {
@@ -352,6 +364,53 @@ fn shrink_guard_reason(
     ))
 }
 
+/// Per-thread overrides that let a test pick the extraction policy, shrink the commit batch
+/// and stop a sync after N committed batches, as a killed process would.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static POLICY: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static BATCH_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
+        static BATCHES_BEFORE_INTERRUPT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn policy() -> Option<&'static str> {
+        POLICY.with(Cell::get)
+    }
+
+    pub(super) fn batch_size() -> Option<usize> {
+        BATCH_SIZE.with(Cell::get)
+    }
+
+    pub(super) fn set_policy(policy: &'static str) {
+        POLICY.with(|c| c.set(Some(policy)));
+    }
+
+    pub(super) fn set_batch_size(size: usize) {
+        BATCH_SIZE.with(|c| c.set(Some(size)));
+    }
+
+    pub(super) fn interrupt_after(batches: Option<usize>) {
+        BATCHES_BEFORE_INTERRUPT.with(|c| c.set(batches));
+    }
+
+    pub(super) fn interrupt_after_batch() -> anyhow::Result<()> {
+        BATCHES_BEFORE_INTERRUPT.with(|c| match c.get() {
+            Some(1) => {
+                c.set(None);
+                anyhow::bail!("sync interrupted by test")
+            }
+            Some(n) => {
+                c.set(Some(n - 1));
+                Ok(())
+            }
+            None => Ok(()),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct SyncOptions {
     /// Skip the TTL fast path and walk now.
@@ -502,11 +561,16 @@ fn run_sync(
     let expected_policy = current_extraction_policy_version();
     let policy_mismatch =
         store.get_meta("extraction_policy_version")?.as_deref() != Some(expected_policy);
-    let force_backfill = store.needs_edge_hints_backfill()? || policy_mismatch;
-    // A backfill rewrites every file, so a scoped request widens to the whole tree.
-    let scope = if force_backfill { None } else { scope };
+    let force_backfill = store.needs_edge_hints_backfill()?;
+    // A backfill rewrites every file and a policy change every file not yet converted, so a
+    // scoped request widens to the whole tree.
+    let scope = if force_backfill || policy_mismatch {
+        None
+    } else {
+        scope
+    };
     let graph_inconsistent =
-        force_backfill || store.get_meta("graph_dirty")?.as_deref() == Some("1");
+        force_backfill || policy_mismatch || store.get_meta("graph_dirty")?.as_deref() == Some("1");
     let mut code_changed = graph_inconsistent;
     let mut docs_changed = false;
     // What the changed files defined before and define now, per name (a name defined twice
@@ -563,6 +627,7 @@ fn run_sync(
         if !force_backfill
             && !pending_retry.contains(&rel_str)
             && let Some(old) = existing.get(&rel_str)
+            && old.extraction_policy == expected_policy
         {
             let stat_same = old.mtime_ns == st.mtime_ns
                 && old.size == st.size
@@ -598,8 +663,9 @@ fn run_sync(
     let mut parsed = 0usize;
     let mut extraction_failures: Vec<String> = Vec::new();
     let mut remaining_retry: HashSet<String> = pending_retry.clone();
-    let mut code_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
-    let mut doc_batch = Vec::with_capacity(BATCH_COMMIT_SIZE);
+    let batch_size = batch_commit_size();
+    let mut code_batch = Vec::with_capacity(batch_size);
+    let mut doc_batch = Vec::with_capacity(batch_size);
 
     let needs_write = !dirty.is_empty() || code_changed;
     if needs_write {
@@ -623,10 +689,10 @@ fn run_sync(
         callers_before.extend(store.edge_sources_into_files(&before)?);
     }
 
-    // Bounded-memory chunked parallel extraction: at most BATCH_COMMIT_SIZE files in RAM at once
+    // Bounded-memory chunked parallel extraction: at most one batch of files in RAM at once
     let mut dirty_iter = dirty.into_iter();
     loop {
-        let chunk: Vec<DirtyCandidate> = dirty_iter.by_ref().take(BATCH_COMMIT_SIZE).collect();
+        let chunk: Vec<DirtyCandidate> = dirty_iter.by_ref().take(batch_size).collect();
         if chunk.is_empty() {
             break;
         }
@@ -734,7 +800,7 @@ fn run_sync(
             }
         }
         if !code_batch.is_empty() || !doc_batch.is_empty() {
-            store.commit_file_batch(&code_batch, &doc_batch)?;
+            store.commit_file_batch(&code_batch, &doc_batch, expected_policy)?;
             for c in &code_batch {
                 remaining_retry.remove(&c.rel_path);
             }
@@ -743,6 +809,8 @@ fn run_sync(
             }
             code_batch.clear();
             doc_batch.clear();
+            #[cfg(test)]
+            test_hooks::interrupt_after_batch()?;
         }
     }
 
@@ -976,6 +1044,126 @@ mod tests {
         assert!(!f.stale, "a completed sync is fresh: {:?}", f.stale_files);
         assert!(f.stale_files.is_empty());
         assert_eq!(f.synced_files, 40);
+    }
+
+    /// Code with cross-file calls plus linked docs, so the graph-wide steps have work to do.
+    fn resume_fixture() -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                let next = (i + 1) % 40;
+                (
+                    format!("src/m{i}.rs"),
+                    format!("pub fn f{i}() {{ f{next}(); shared_{}(); }}\n", i % 5),
+                )
+            })
+            .collect();
+        files.extend((0..5).map(|i| {
+            (
+                format!("src/shared{i}.rs"),
+                format!("pub fn shared_{i}() {{}}\n"),
+            )
+        }));
+        files.extend((0..15).map(|i| {
+            (
+                format!("docs/d{i}.md"),
+                format!("# Doc {i}\nSee [code](../src/m{i}.rs) and `f{i}`.\n## Part\nbody {i}\n"),
+            )
+        }));
+        files
+    }
+
+    /// Edits a third of the code files and one doc, so the converted index differs from the old one.
+    fn churn(dir: &Path) {
+        for i in (0..40).step_by(3) {
+            std::fs::write(
+                dir.join(format!("src/m{i}.rs")),
+                format!("pub fn f{i}() {{ shared_{}(); }}\n", (i + 1) % 5),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("docs/d0.md"),
+            "# Doc 0\nNow see [code](../src/m1.rs) and `f1`.\n",
+        )
+        .unwrap();
+    }
+
+    /// Indexes under `old`, applies `edit`, bumps to `new`, and stops the conversion after
+    /// `batches` batches.
+    fn interrupted_conversion(
+        files: &[(String, String)],
+        batches: usize,
+        edit: fn(&Path),
+    ) -> (tempfile::TempDir, Config, Store) {
+        let (dir, cfg, mut store) = project_of(files);
+        test_hooks::set_batch_size(10);
+        test_hooks::set_policy("old");
+        sync_index_force(&cfg, &mut store).unwrap();
+        edit(dir.path());
+        test_hooks::set_policy("new");
+        test_hooks::interrupt_after(Some(batches));
+        assert!(sync_index_force(&cfg, &mut store).is_err());
+        (dir, cfg, store)
+    }
+
+    #[test]
+    fn interrupted_policy_conversion_resumes_with_only_the_unconverted_files() {
+        let files = resume_fixture();
+        let (_dir, cfg, mut store) = interrupted_conversion(&files, 3, |_| {});
+        assert_eq!(
+            store
+                .get_meta("extraction_policy_version")
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "a half-converted index must read as stale"
+        );
+        let resumed = sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(
+            resumed.synced_files,
+            files.len() - 30,
+            "only the files not yet converted are extracted again"
+        );
+        assert_eq!(
+            store
+                .get_meta("extraction_policy_version")
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert!(!resumed.stale, "{:?}", resumed.stale_files);
+        assert_eq!(sync_index_force(&cfg, &mut store).unwrap().synced_files, 0);
+    }
+
+    #[test]
+    fn resumed_conversion_builds_the_same_graph_as_an_uninterrupted_one() {
+        let files = resume_fixture();
+        let (_dir, cfg, mut resumed) = interrupted_conversion(&files, 3, churn);
+        test_hooks::interrupt_after(None);
+        sync_index_force(&cfg, &mut resumed).unwrap();
+
+        let (clean_dir, clean_cfg, mut clean) = project_of(&files);
+        test_hooks::set_policy("old");
+        sync_index_force(&clean_cfg, &mut clean).unwrap();
+        churn(clean_dir.path());
+        test_hooks::set_policy("new");
+        sync_index_force(&clean_cfg, &mut clean).unwrap();
+
+        let (a, b) = (resumed.get_stats().unwrap(), clean.get_stats().unwrap());
+        assert!(a.edges > 0 && a.communities > 0 && resumed.doc_section_count().unwrap() > 0);
+        assert_eq!(
+            (a.files, a.symbols, a.edges, a.doc_lines, a.communities),
+            (b.files, b.symbols, b.edges, b.doc_lines, b.communities)
+        );
+        assert_eq!(
+            resumed.doc_section_count().unwrap(),
+            clean.doc_section_count().unwrap()
+        );
+        assert_eq!(edge_set(&resumed), edge_set(&clean));
+        assert_eq!(
+            format!("{:?}", resumed.resolve_doc_refs().unwrap()),
+            format!("{:?}", clean.resolve_doc_refs().unwrap())
+        );
     }
 
     #[test]

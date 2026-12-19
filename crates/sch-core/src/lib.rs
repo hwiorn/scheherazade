@@ -145,6 +145,8 @@ pub struct FileRecord {
     pub blake3: String,
     pub rev: String,
     pub indexed_at: i64,
+    /// The extraction policy this file's rows were written under; empty when never stamped.
+    pub extraction_policy: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
