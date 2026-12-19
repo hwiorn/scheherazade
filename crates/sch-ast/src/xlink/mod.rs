@@ -54,7 +54,7 @@ pub fn extract(
     if let ("python", Some(root)) = (lang, root) {
         hints.extend(orm::sqlalchemy_facts(root, source, symbols));
     }
-    hints.extend(grpc::facts(lang, source, symbols));
+    hints.extend(grpc::facts(lang, rel_path, source, symbols));
     hints.extend(graphql::facts(lang, source, symbols));
     hints.extend(events::facts(lang, source, symbols));
     (new_symbols, hints)
@@ -135,7 +135,7 @@ mod robustness {
     /// One representative source per language the extractors read. A multi-byte character
     /// inserted at every char boundary puts every cut and window of the byte-index code on every
     /// possible alignment; none may panic, because a panic in one file stops the whole sync.
-    const SOURCES: [(&str, &str, &str); 6] = [
+    const SOURCES: [(&str, &str, &str); 7] = [
         (
             "typescript",
             "a.ts",
@@ -150,6 +150,11 @@ mod robustness {
             "python",
             "c.py",
             "class Order(Base):\n    __tablename__ = \"orders\"\n\n@query.field(\"user\")\ndef resolve_user(*_):\n    return 1\n\ndef greet():\n    stub = GreeterStub(channel)\n    return stub.SayHello(req)\n\nbus.publish('orders', 1)\nbus.subscribe(\"orders\", on_order)\n",
+        ),
+        (
+            "go",
+            "g.go",
+            "package main\nimport (\n\t\"google.golang.org/grpc\"\n\tpb \"x/greeter\"\n)\ntype server struct {\n\tpb.UnimplementedGreeterServer\n\tname string `json:\"x\"`\n}\nfunc (s *server) SayHello(ctx int) error { return nil }\nfunc greet(conn *grpc.ClientConn) {\n\tc := pb.NewGreeterClient(conn)\n\tc.SayHello(ctx, \"가\") // note\n}\n",
         ),
         (
             "proto",

@@ -32,9 +32,9 @@ pub(crate) fn current_extraction_policy_version() -> &'static str {
         return policy;
     }
     if is_doc_full_mode() {
-        "10:full"
+        "11:full"
     } else {
-        "10:compact"
+        "11:compact"
     }
 }
 

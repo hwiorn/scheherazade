@@ -7,6 +7,9 @@ pub(crate) struct Syntax {
     pub block_comments: bool,
     /// Quote bytes that open a string literal to blank (none: strings are left alone).
     pub quotes: &'static [u8],
+    /// Quote bytes of strings with no escapes at all (Go raw strings): blanked up to the next
+    /// same quote, a backslash is an ordinary byte.
+    pub raw_quotes: &'static [u8],
     /// A backslash escapes the next byte inside a string.
     pub backslash_escapes: bool,
     /// A doubled quote inside a string is an escaped quote, not the end (SQL).
@@ -21,6 +24,7 @@ pub(crate) const SQL: Syntax = Syntax {
     line_comments: &["--"],
     block_comments: true,
     quotes: b"'",
+    raw_quotes: b"",
     // MySQL dumps escape a quote as `\'`; PostgreSQL strings seldom end in a backslash.
     backslash_escapes: true,
     doubled_quote_escape: true,
@@ -32,6 +36,7 @@ pub(crate) const PROTO: Syntax = Syntax {
     line_comments: &["//"],
     block_comments: true,
     quotes: b"\"'",
+    raw_quotes: b"",
     backslash_escapes: true,
     doubled_quote_escape: false,
     dollar_quotes: false,
@@ -43,6 +48,7 @@ pub(crate) const C_LIKE: Syntax = Syntax {
     line_comments: &["//"],
     block_comments: true,
     quotes: b"",
+    raw_quotes: b"",
     backslash_escapes: false,
     doubled_quote_escape: false,
     dollar_quotes: false,
@@ -54,6 +60,7 @@ pub(crate) const GRAPHQL: Syntax = Syntax {
     line_comments: &["#"],
     block_comments: false,
     quotes: b"\"",
+    raw_quotes: b"",
     backslash_escapes: true,
     doubled_quote_escape: false,
     dollar_quotes: false,
@@ -65,7 +72,21 @@ pub(crate) const HASH: Syntax = Syntax {
     line_comments: &["#"],
     block_comments: false,
     quotes: b"",
+    raw_quotes: b"",
     backslash_escapes: false,
+    doubled_quote_escape: false,
+    dollar_quotes: false,
+    triple_quotes: false,
+};
+
+/// Go: `//` and `/* */` comments, interpreted strings and runes (backslash escapes) and raw
+/// strings between backticks (no escapes) are blanked.
+pub(crate) const GO: Syntax = Syntax {
+    line_comments: &["//"],
+    block_comments: true,
+    quotes: b"\"'",
+    raw_quotes: b"`",
+    backslash_escapes: true,
     doubled_quote_escape: false,
     dollar_quotes: false,
     triple_quotes: false,
@@ -100,6 +121,10 @@ pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
             i = end;
         } else if syntax.triple_quotes && bytes[i..].starts_with(b"\"\"\"") {
             let end = find(bytes, i + 3, b"\"\"\"").map_or(bytes.len(), |p| p + 3);
+            blank(&mut out, i, end);
+            i = end;
+        } else if syntax.raw_quotes.contains(&bytes[i]) {
+            let end = find(bytes, i + 1, &bytes[i..=i]).map_or(bytes.len(), |p| p + 1);
             blank(&mut out, i, end);
             i = end;
         } else if syntax.quotes.contains(&bytes[i]) {
@@ -188,6 +213,18 @@ mod tests {
     fn sql_strings_honour_both_doubled_quotes_and_mysql_backslash_escapes() {
         let m = mask("a 'it\\'s' b 'x''y' c", &SQL);
         assert_eq!(m.split_whitespace().collect::<Vec<_>>(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn go_raw_strings_have_no_escapes_and_runes_and_strings_do() {
+        let src = "a := `c:\\` // t\nb := \"x\\\"y\" + '\\'' // u\nc()";
+        let out = mask(src, &GO);
+        assert_eq!(out.len(), src.len());
+        let squeezed: Vec<String> = out
+            .split('\n')
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(squeezed, ["a :=", "b := +", "c()"]);
     }
 
     #[test]

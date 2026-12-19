@@ -12,17 +12,28 @@
 //!   `impl <Trait> for`) names a service through `sch_core::xlink::service_candidates`; each
 //!   method of it is a fact carrying the base text.
 //!
-//! The method-set fallback (L275-281) and Go/Node registrations (L328-355) are not ported: the
-//! first would link any class that happens to define every rpc name, the others need
-//! descriptors the indexer does not read. A file is scanned only when it mentions `grpc`,
-//! `_pb` or `tonic`.
+//! * Go: `pb.NewGreeterClient(conn)` is the constructor of the generated `GreeterClient` stub
+//!   (`_STUB_SUFFIXES` L43), and a struct that embeds `pb.UnimplementedGreeterServer` has the
+//!   base `_service_candidates` L154 reads (`EMBEDS`, `ancestor_base_names` L248-272); its
+//!   methods are found through their receiver. The embedding must be a direct, unnamed field
+//!   of a struct (not of a nested one, not an interface); an embedding of another in-project
+//!   struct is not followed (Auryn follows `EMBEDS` edges transitively).
+//! * method-set fallback (`_stitch_servers` L274-281): every method of a concrete type is a
+//!   `grpc.member` fact naming its type, and the graph rebuild links the type's methods to a
+//!   service whose rpcs it all defines. The types Auryn leaves out (`_is_generated_grpc_type`
+//!   L168-177, the `stub_owned` files L198-217, interfaces L212) are left out here too. Rust
+//!   `impl` blocks are not members: a trait impl already names its service.
+//!
+//! Go registrations `pb.RegisterGreeterServer(s, &impl{})` have no reference: Auryn reads only
+//! the embedding and the method set. A file is scanned only when it mentions `grpc`, `_pb` or
+//! `tonic`.
 
-use super::mask::{C_LIKE, HASH, mask};
+use super::mask::{C_LIKE, GO, HASH, mask};
 use super::{fact, innermost_callable, is_callable, unique_name};
 use crate::ExtractedEdgeHint;
 use regex::Regex;
 use sch_core::SymbolRecord;
-use sch_core::xlink::{FAMILY_GRPC_CLIENT, FAMILY_GRPC_SERVER};
+use sch_core::xlink::{FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_SERVER};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -38,30 +49,45 @@ static RUST_CLIENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static JS_CLIENT: LazyLock<Regex> =
     LazyLock::new(|| re(r"\bnew\s+(?:[\w.]+\.)?([A-Z]\w*)Client\s*\("));
+static GO_CLIENT: LazyLock<Regex> = LazyLock::new(|| re(r"\bNew([A-Z]\w*)Client\s*\("));
 static CALL: LazyLock<Regex> = LazyLock::new(|| re(r"\.\s*([A-Za-z_]\w*)\s*\("));
 
 static PY_BASES: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*class\s+\w+\s*\(([^)]*)\)"));
 static RUBY_BASE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*class\s+[\w:]+\s*<\s*([\w:]+)"));
 static RUST_IMPL: LazyLock<Regex> =
     LazyLock::new(|| re(r"^\s*impl(?:<[^>]*>)?\s+([\w:]+)(?:<[^>]*>)?\s+for\s+"));
+static GO_RECEIVER: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^func\s*\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)"));
+static GO_STRUCT: LazyLock<Regex> = LazyLock::new(|| re(r"^\w+(?:\s*\[[^\]]*\])?\s*struct\s*\{"));
+static GO_EMBEDDED: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^\*?\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\[[^\]]*\])?$"));
 static JS_BASES: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"\bclass\s+\w+(?:<[^>{]*>)?(?:\s+extends\s+([\w.]+))?(?:<[^>{]*>)?(?:\s+implements\s+([\w.,\s]+))?",
     )
 });
 
-pub(super) fn facts(lang: &str, source: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
+pub(super) fn facts(
+    lang: &str,
+    rel_path: &str,
+    source: &str,
+    symbols: &[SymbolRecord],
+) -> Vec<ExtractedEdgeHint> {
     if !GATE.is_match(source) {
         return Vec::new();
     }
     let syntax = match lang {
         "python" | "ruby" => &HASH,
         "rust" | "typescript" | "tsx" | "javascript" | "jsx" => &C_LIKE,
+        "go" => &GO,
         _ => return Vec::new(),
     };
     let masked = mask(source, syntax);
     let mut out = client_facts(lang, &masked, symbols);
     out.extend(server_facts(lang, &masked, symbols));
+    if !is_generated_file(rel_path) {
+        out.extend(member_facts(lang, &masked, symbols));
+    }
     out
 }
 
@@ -71,6 +97,7 @@ fn stub_pattern(lang: &str) -> Option<&'static Regex> {
         "ruby" => Some(&RUBY_STUB),
         "rust" => Some(&RUST_CLIENT),
         "typescript" | "tsx" | "javascript" | "jsx" => Some(&JS_CLIENT),
+        "go" => Some(&GO_CLIENT),
         _ => None,
     }
 }
@@ -163,8 +190,102 @@ fn bases(lang: &str, header: &str) -> Vec<String> {
     }
 }
 
+/// The methods written inside `class`, not those of a function nested in one of them.
+fn methods_of<'a>(
+    symbols: &'a [SymbolRecord],
+    class: &'a SymbolRecord,
+) -> impl Iterator<Item = &'a SymbolRecord> {
+    symbols.iter().filter(move |m| {
+        is_callable(m)
+            && m.byte_start > class.byte_start
+            && m.byte_end <= class.byte_end
+            && !symbols.iter().any(|mid| {
+                is_callable(mid)
+                    && mid.byte_start < m.byte_start
+                    && m.byte_end <= mid.byte_end
+                    && mid.byte_start > class.byte_start
+            })
+    })
+}
+
+/// A Go struct and the types it embeds directly.
+struct GoStruct<'a> {
+    sym: &'a SymbolRecord,
+    embedded: Vec<String>,
+}
+
+fn go_structs<'a>(masked: &str, symbols: &'a [SymbolRecord]) -> Vec<GoStruct<'a>> {
+    let mut out = Vec::new();
+    for sym in symbols.iter().filter(|s| s.kind == "type") {
+        let Some(text) = masked.get(sym.byte_start..sym.byte_end) else {
+            continue;
+        };
+        let Some(head) = GO_STRUCT.find(text) else {
+            continue;
+        };
+        let body = &text[head.end()..];
+        let mut embedded = Vec::new();
+        let (mut depth, mut start) = (0usize, 0usize);
+        for (i, b) in body.bytes().enumerate() {
+            match b {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' if depth == 0 => {
+                    embedded.extend(go_embedded(&body[start..i]));
+                    break;
+                }
+                b'}' | b')' | b']' => depth -= 1,
+                b'\n' | b';' if depth == 0 => {
+                    embedded.extend(go_embedded(&body[start..i]));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(GoStruct { sym, embedded });
+    }
+    out
+}
+
+fn go_embedded(field: &str) -> Option<String> {
+    GO_EMBEDDED
+        .captures(field.trim())
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+/// The receiver type of a Go method.
+fn go_receiver<'a>(masked: &'a str, method: &SymbolRecord) -> Option<&'a str> {
+    GO_RECEIVER
+        .captures(masked.get(method.byte_start..method.byte_end)?)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
+fn go_methods_of<'a>(
+    masked: &'a str,
+    symbols: &'a [SymbolRecord],
+    receiver: &'a str,
+) -> impl Iterator<Item = &'a SymbolRecord> {
+    symbols
+        .iter()
+        .filter(|m| m.kind == "method" && go_receiver(masked, m) == Some(receiver))
+}
+
 fn server_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     let mut out = Vec::new();
+    if lang == "go" {
+        for s in go_structs(masked, symbols) {
+            for method in go_methods_of(masked, symbols, &s.sym.name) {
+                if unique_name(symbols, &method.name).is_none() {
+                    continue;
+                }
+                for base in &s.embedded {
+                    out.push(fact(&method.name, FAMILY_GRPC_SERVER, &[base]));
+                }
+            }
+        }
+        return out;
+    }
     for class in symbols
         .iter()
         .filter(|s| matches!(s.kind.as_str(), "class" | "impl"))
@@ -177,17 +298,7 @@ fn server_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
         if bases.is_empty() {
             continue;
         }
-        for method in symbols.iter().filter(|m| {
-            is_callable(m)
-                && m.byte_start > class.byte_start
-                && m.byte_end <= class.byte_end
-                && !symbols.iter().any(|mid| {
-                    is_callable(mid)
-                        && mid.byte_start < m.byte_start
-                        && m.byte_end <= mid.byte_end
-                        && mid.byte_start > class.byte_start
-                })
-        }) {
+        for method in methods_of(symbols, class) {
             if unique_name(symbols, &method.name).is_none() {
                 continue;
             }
@@ -199,12 +310,63 @@ fn server_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
     out
 }
 
+/// `_STUB_SUFFIXES` L43, tried in that order (`_service_from_stub` L379-383).
+const STUB_SUFFIXES: [&str; 4] = ["BlockingStub", "FutureStub", "Stub", "Client"];
+
+/// `_is_generated_grpc_type` L168-177: the names of generated stubs and server bases, which
+/// are never a handler. `*Server`, `*Base` and `*Service` stay possible handlers.
+fn is_generated_type(name: &str) -> bool {
+    name.starts_with("Unimplemented")
+        || name.ends_with("Servicer")
+        || name.ends_with("ImplBase")
+        || STUB_SUFFIXES
+            .iter()
+            .any(|s| name.len() > s.len() && name.ends_with(s))
+}
+
+/// Files whose types are generated stub helpers (`stub_owned` L198-217).
+fn is_generated_file(rel_path: &str) -> bool {
+    rel_path.ends_with("_grpc.pb.go") || rel_path.ends_with("_pb2_grpc.py")
+}
+
+/// One `grpc.member` fact per method of each concrete type: the graph rebuild decides whether
+/// the type's whole method set matches a service.
+fn member_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
+    let mut types: Vec<(&SymbolRecord, Vec<&SymbolRecord>)> = Vec::new();
+    if lang == "go" {
+        for s in go_structs(masked, symbols) {
+            let methods = go_methods_of(masked, symbols, &s.sym.name).collect();
+            types.push((s.sym, methods));
+        }
+    } else if matches!(
+        lang,
+        "python" | "ruby" | "typescript" | "tsx" | "javascript" | "jsx"
+    ) {
+        for class in symbols.iter().filter(|s| s.kind == "class") {
+            types.push((class, methods_of(symbols, class).collect()));
+        }
+    }
+    let mut out = Vec::new();
+    for (ty, methods) in &types {
+        let defined_once = types.iter().filter(|(t, _)| t.name == ty.name).count() == 1;
+        if !defined_once || is_generated_type(&ty.name) {
+            continue;
+        }
+        for method in methods {
+            if unique_name(symbols, &method.name).is_some() {
+                out.push(fact(&method.name, FAMILY_GRPC_MEMBER, &[&ty.name]));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::extract_file;
     use sch_core::EdgeKind;
-    use sch_core::xlink::decode_fact;
+    use sch_core::xlink::{FAMILY_GRPC_MEMBER, decode_fact};
 
     fn facts_of(lang: &str, path: &str, src: &str) -> Vec<(String, String, Vec<String>)> {
         extract_file(1, path, lang, src, 1.0)
@@ -253,35 +415,216 @@ mod tests {
     fn server_methods_carry_the_base_of_their_class_or_impl() {
         let py = "import grpc\nclass G(pb.GreeterServicer, metaclass=M):\n    def SayHello(self):\n        pass\n";
         assert_eq!(
-            facts_of("python", "s.py", py),
-            [(
-                "SayHello".into(),
-                FAMILY_GRPC_SERVER.into(),
-                vec!["pb.GreeterServicer".into()]
-            )]
+            servers("python", "s.py", py),
+            [("SayHello".to_string(), strs(&["pb.GreeterServicer"]))]
         );
         let rs = "use tonic::x;\nstruct T;\nimpl g_server::Greeter for T {\n    fn say_hello(&self) {}\n}\n";
         assert_eq!(
-            facts_of("rust", "s.rs", rs),
-            [(
-                "say_hello".into(),
-                FAMILY_GRPC_SERVER.into(),
-                vec!["g_server::Greeter".into()]
-            )]
+            servers("rust", "s.rs", rs),
+            [("say_hello".to_string(), strs(&["g_server::Greeter"]))]
         );
         let rb = "require 'x_services_pb'\nclass S < A::Greeter::Service\n  def say_hello(r, c)\n  end\nend\n";
         assert_eq!(
-            facts_of("ruby", "s.rb", rb),
-            [(
-                "say_hello".into(),
-                FAMILY_GRPC_SERVER.into(),
-                vec!["A::Greeter::Service".into()]
-            )]
+            servers("ruby", "s.rb", rb),
+            [("say_hello".to_string(), strs(&["A::Greeter::Service"]))]
         );
         let ts = "import 'grpc';\nclass H extends Base implements GreeterServer, Other {\n  sayHello() {}\n}\n";
-        let found = facts_of("typescript", "s.ts", ts);
-        let bases: Vec<&str> = found.iter().map(|f| f.2[0].as_str()).collect();
+        let found = servers("typescript", "s.ts", ts);
+        let bases: Vec<&str> = found.iter().map(|f| f.1[0].as_str()).collect();
         assert_eq!(bases, ["Base", "GreeterServer", "Other"]);
+    }
+
+    fn of_family(
+        found: Vec<(String, String, Vec<String>)>,
+        family: &str,
+    ) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<_> = found
+            .into_iter()
+            .filter(|f| f.1 == family)
+            .map(|f| (f.0, f.2))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn servers(lang: &str, path: &str, src: &str) -> Vec<(String, Vec<String>)> {
+        of_family(facts_of(lang, path, src), FAMILY_GRPC_SERVER)
+    }
+
+    fn strs(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    const GO_CLIENT: &str = "package main\n\nimport (\n\t\"google.golang.org/grpc\"\n\tpb \"x/helloworld\"\n)\n\nfunc greet(conn *grpc.ClientConn) {\n\tc := pb.NewGreeterClient(conn)\n\tc.SayHello(ctx, req)\n\t// c.Gone(ctx, req)\n\tlog.Println(\"c.Quoted(\")\n}\n";
+
+    #[test]
+    fn go_client_lists_service_and_called_methods_of_the_function_holding_the_constructor() {
+        assert_eq!(
+            of_family(facts_of("go", "a.go", GO_CLIENT), FAMILY_GRPC_CLIENT),
+            [(
+                "greet".to_string(),
+                strs(&["Greeter", "NewGreeterClient", "Println", "SayHello"])
+            )]
+        );
+    }
+
+    #[test]
+    fn go_constructor_look_alikes_and_the_generated_constructor_itself_yield_nothing() {
+        for body in [
+            "c := pb.NewGreeterClientX(conn)\n\tc.SayHello(ctx, r)",
+            "c := pb.newGreeterClient(conn)\n\tc.SayHello(ctx, r)",
+            "c := pb.NewClient(conn)\n\tc.SayHello(ctx, r)",
+            "// c := pb.NewGreeterClient(conn)\n\tc.SayHello(ctx, r)",
+            "s := \"pb.NewGreeterClient(conn)\"\n\tc.SayHello(ctx, r)",
+            "s := `pb.NewGreeterClient(conn)`\n\tc.SayHello(ctx, r)",
+        ] {
+            let src = format!(
+                "package main\nimport \"google.golang.org/grpc\"\nfunc f() {{\n\t{body}\n}}\n"
+            );
+            assert!(
+                of_family(facts_of("go", "a.go", &src), FAMILY_GRPC_CLIENT).is_empty(),
+                "{body}"
+            );
+        }
+        let generated = "package pb\nimport \"google.golang.org/grpc\"\nfunc NewGreeterClient(cc grpc.ClientConnInterface) GreeterClient {\n\treturn &greeterClient{cc}\n}\n";
+        assert!(facts_of("go", "a_grpc.pb.go", generated).is_empty());
+        let ungated = GO_CLIENT
+            .replace("google.golang.org/grpc", "net/http")
+            .replace("*grpc.ClientConn", "*Conn");
+        assert!(facts_of("go", "a.go", &ungated).is_empty());
+    }
+
+    const GO_SERVER: &str = "package main\nimport \"google.golang.org/grpc\"\n\ntype server struct {\n\tpb.UnimplementedGreeterServer\n\tmu   sync.Mutex\n\tname string `json:\"pb.UnimplementedFooServer\"`\n}\n\nfunc (s *server) SayHello(ctx context.Context, in *pb.HelloRequest) (*pb.HelloReply, error) {\n\treturn nil, nil\n}\n\nfunc (server) Chat(stream pb.Greeter_ChatServer) error {\n\treturn nil\n}\n";
+
+    #[test]
+    fn go_methods_carry_the_generated_base_their_receiver_struct_embeds() {
+        let found = facts_of("go", "s.go", GO_SERVER);
+        assert_eq!(
+            of_family(found, FAMILY_GRPC_SERVER),
+            [
+                ("Chat".to_string(), strs(&["pb.UnimplementedGreeterServer"])),
+                (
+                    "SayHello".to_string(),
+                    strs(&["pb.UnimplementedGreeterServer"])
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn go_embedding_look_alikes_are_not_bases() {
+        for fields in [
+            "x pb.UnimplementedGreeterServer",
+            "// pb.UnimplementedGreeterServer",
+            "inner struct {\n\t\tpb.UnimplementedGreeterServer\n\t}",
+            "name string `pb.UnimplementedGreeterServer`",
+        ] {
+            let src = format!(
+                "package main\nimport \"google.golang.org/grpc\"\ntype server struct {{\n\t{fields}\n}}\nfunc (s *server) SayHello() {{}}\n"
+            );
+            assert!(
+                of_family(facts_of("go", "s.go", &src), FAMILY_GRPC_SERVER).is_empty(),
+                "{fields}"
+            );
+        }
+        let interface = "package main\nimport \"google.golang.org/grpc\"\ntype server interface {\n\tpb.UnimplementedGreeterServer\n}\nfunc (s *server) SayHello() {}\n";
+        assert!(of_family(facts_of("go", "s.go", interface), FAMILY_GRPC_SERVER).is_empty());
+        let two = GO_SERVER.replace(
+            "func (server) Chat",
+            "func (s *other) SayHello(x int) {}\nfunc (server) Chat",
+        );
+        let found = of_family(facts_of("go", "s.go", &two), FAMILY_GRPC_SERVER);
+        assert_eq!(
+            found.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(),
+            ["Chat"],
+            "a name defined on two receivers is dropped"
+        );
+    }
+
+    #[test]
+    fn every_method_of_a_concrete_type_is_a_member_for_the_method_set_fallback() {
+        let found = of_family(facts_of("go", "s.go", GO_SERVER), FAMILY_GRPC_MEMBER);
+        assert_eq!(
+            found,
+            [
+                ("Chat".to_string(), strs(&["server"])),
+                ("SayHello".to_string(), strs(&["server"]))
+            ]
+        );
+        let py = "import grpc\nclass Impl(object):\n    def SayHello(self):\n        pass\n    def helper(self):\n        pass\n";
+        assert_eq!(
+            of_family(facts_of("python", "i.py", py), FAMILY_GRPC_MEMBER),
+            [
+                ("SayHello".to_string(), strs(&["Impl"])),
+                ("helper".to_string(), strs(&["Impl"]))
+            ]
+        );
+        let ts = "import 'grpc';\nclass H {\n  sayHello() {}\n}\n";
+        assert_eq!(
+            of_family(facts_of("typescript", "h.ts", ts), FAMILY_GRPC_MEMBER),
+            [("sayHello".to_string(), strs(&["H"]))]
+        );
+        let rb = "require 'x_services_pb'\nclass R\n  def say_hello(r, c)\n  end\nend\n";
+        assert_eq!(
+            of_family(facts_of("ruby", "r.rb", rb), FAMILY_GRPC_MEMBER),
+            [("say_hello".to_string(), strs(&["R"]))]
+        );
+    }
+
+    #[test]
+    fn generated_stubs_interfaces_and_twice_defined_types_are_no_members() {
+        for (path, lang, src) in [
+            (
+                "a_grpc.pb.go",
+                "go",
+                "package pb\nimport \"google.golang.org/grpc\"\ntype greeterServer struct{}\nfunc (s *greeterServer) SayHello() {}\n",
+            ),
+            (
+                "a_pb2_grpc.py",
+                "python",
+                "import grpc\nclass Greeter(object):\n    def SayHello(self):\n        pass\n",
+            ),
+            (
+                "a.py",
+                "python",
+                "import grpc\nclass GreeterStub(object):\n    def SayHello(self):\n        pass\n",
+            ),
+            (
+                "a.py",
+                "python",
+                "import grpc\nclass GreeterClient(object):\n    def SayHello(self):\n        pass\n",
+            ),
+            (
+                "a.py",
+                "python",
+                "import grpc\nclass GreeterServicer(object):\n    def SayHello(self):\n        pass\n",
+            ),
+            (
+                "a.go",
+                "go",
+                "package pb\nimport \"google.golang.org/grpc\"\ntype UnimplementedGreeterServer struct{}\nfunc (UnimplementedGreeterServer) SayHello() {}\n",
+            ),
+            (
+                "a.go",
+                "go",
+                "package pb\nimport \"google.golang.org/grpc\"\ntype GreeterServer interface{}\nfunc (g GreeterServer) SayHello() {}\n",
+            ),
+            (
+                "a.ts",
+                "typescript",
+                "import 'grpc';\ninterface I {\n  sayHello(): void;\n}\n",
+            ),
+            (
+                "a.py",
+                "python",
+                "import grpc\nclass T(object):\n    def a(self):\n        pass\nclass T(object):\n    def b(self):\n        pass\n",
+            ),
+        ] {
+            assert!(
+                of_family(facts_of(lang, path, src), FAMILY_GRPC_MEMBER).is_empty(),
+                "{path}: {src}"
+            );
+        }
     }
 
     #[test]

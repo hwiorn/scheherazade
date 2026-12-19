@@ -18,6 +18,8 @@ pub const GRAPHQL_FIELD_KIND: &str = "graphql_field";
 pub const FAMILY_ORM_MODEL: &str = "orm.model";
 pub const FAMILY_GRPC_CLIENT: &str = "grpc.client";
 pub const FAMILY_GRPC_SERVER: &str = "grpc.server";
+/// A method of a type that may implement a service by its method set alone: the part is the type.
+pub const FAMILY_GRPC_MEMBER: &str = "grpc.member";
 pub const FAMILY_GRAPHQL_OP: &str = "gql.op";
 pub const FAMILY_GRAPHQL_RESOLVER: &str = "gql.resolver";
 /// A resolver bound by an explicit name (Ariadne decorator, resolver map): the field must exist.

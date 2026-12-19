@@ -263,6 +263,89 @@ fn grpc_look_alikes_do_not_link() {
     );
 }
 
+const GO_GRPC: &[(&str, &str)] = &[
+    (
+        "clients/client.go",
+        "package main\n\nimport (\n\t\"google.golang.org/grpc\"\n\tpb \"x/greeter\"\n)\n\n\
+         func greetGo(conn *grpc.ClientConn) {\n\tc := pb.NewGreeterClient(conn)\n\tc.SayHello(ctx, req)\n}\n\n\
+         func lookAlikeGo(conn *grpc.ClientConn) {\n\tc := pb.NewGreeterClientX(conn)\n\tc.SayHello(ctx, req)\n}\n",
+    ),
+    (
+        "servers/embedded.go",
+        "package main\n\nimport \"google.golang.org/grpc\"\n\ntype embeddedServer struct {\n\tpb.UnimplementedGreeterServer\n}\n\n\
+         func (s *embeddedServer) SayHello(ctx context.Context, in *pb.HelloRequest) (*pb.HelloReply, error) {\n\treturn nil, nil\n}\n\n\
+         func (s *embeddedServer) Chat(stream pb.Greeter_ChatServer) error {\n\treturn nil\n}\n",
+    ),
+    (
+        "servers/plain.go",
+        "package main\n\nimport \"google.golang.org/grpc\"\n\ntype plainServer struct{}\n\n\
+         func (s *plainServer) SayHello(ctx context.Context) error { return nil }\n\n\
+         func (s *plainServer) Chat(ctx context.Context) error { return nil }\n\n\
+         func (s *plainServer) Close() {}\n",
+    ),
+    (
+        "servers/partial.go",
+        "package main\n\nimport \"google.golang.org/grpc\"\n\ntype partialServer struct{}\n\n\
+         func (s *partialServer) SayHello(ctx context.Context) error { return nil }\n",
+    ),
+    (
+        "pb/greeter_grpc.pb.go",
+        "package pb\n\nimport \"google.golang.org/grpc\"\n\ntype greeterHelper struct{}\n\n\
+         func (s *greeterHelper) SayHello(ctx context.Context) error { return nil }\n\n\
+         func (s *greeterHelper) Chat(ctx context.Context) error { return nil }\n",
+    ),
+    (
+        "servers/plain.ts",
+        "import * as grpc from '@grpc/grpc-js';\nclass TsPlain {\n  sayHello(call, cb) {}\n  chat(call) {}\n}\n",
+    ),
+];
+
+fn count(pairs: &[(String, String)], src: &str, dst: &str) -> usize {
+    pairs.iter().filter(|(a, b)| a == src && b == dst).count()
+}
+
+#[test]
+fn grpc_go_clients_embedded_servers_and_method_sets_link_to_the_rpcs() {
+    let (_dir, store) = project_with(&[PROTO], GO_GRPC);
+    let calls = pairs(&store, "grpc_link");
+    assert!(
+        calls.contains(&pair("greetGo", "demo.v1.Greeter/SayHello")),
+        "{calls:?}"
+    );
+    // embedded.go (a base) and plain.go (a method set); partial.go and the generated helper are not.
+    assert_eq!(
+        count(&calls, "demo.v1.Greeter/SayHello", "SayHello"),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        count(&calls, "demo.v1.Greeter/Chat", "Chat"),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        count(&calls, "demo.v1.Greeter/SayHello", "sayHello"),
+        1,
+        "{calls:?}"
+    );
+    assert_eq!(
+        count(&calls, "demo.v1.Greeter/Chat", "chat"),
+        1,
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|(a, b)| a != "lookAlikeGo" && b != "Close"),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().all(|(a, _)| a != "demo.v1.Other/SayHello"),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&pair("greetGo", "SayHello")), "{calls:?}");
+}
+
 #[test]
 fn grpc_service_name_defined_in_two_packages_is_ambiguous_and_stays_unlinked() {
     let (_dir, store) = indexed(&[
