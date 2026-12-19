@@ -46,7 +46,7 @@ use sch_core::xlink::{
     FAMILY_GRPC_CLIENT, FAMILY_GRPC_MEMBER, FAMILY_GRPC_REGISTRATION, FAMILY_GRPC_SERVER,
     service_in_descriptor,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 use tree_sitter::Node;
 
@@ -268,22 +268,49 @@ fn go_embedded(field: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-fn go_methods_of<'a>(
+/// The methods of each receiver type, in symbol order, read once per file.
+fn go_methods_by_receiver<'a>(
     masked: &'a str,
     symbols: &'a [SymbolRecord],
-    receiver: &'a str,
-) -> impl Iterator<Item = &'a SymbolRecord> {
-    symbols
-        .iter()
-        .filter(|m| m.kind == "method" && go_receiver(masked, m) == Some(receiver))
+) -> HashMap<&'a str, Vec<&'a SymbolRecord>> {
+    let mut by_receiver: HashMap<&str, Vec<&SymbolRecord>> = HashMap::new();
+    for method in symbols.iter().filter(|m| m.kind == "method") {
+        if let Some(receiver) = go_receiver(masked, method) {
+            by_receiver.entry(receiver).or_default().push(method);
+        }
+    }
+    by_receiver
+}
+
+/// `unique_name` for the many lookups one file's extraction makes: a symbol by its name, absent
+/// when the file defines that name more than once.
+struct UniqueNames<'a>(HashMap<&'a str, Option<&'a SymbolRecord>>);
+
+impl<'a> UniqueNames<'a> {
+    fn of(symbols: &'a [SymbolRecord]) -> Self {
+        let mut names = HashMap::new();
+        for s in symbols {
+            names
+                .entry(s.name.as_str())
+                .and_modify(|seen| *seen = None)
+                .or_insert(Some(s));
+        }
+        Self(names)
+    }
+
+    fn get(&self, name: &str) -> Option<&'a SymbolRecord> {
+        self.0.get(name).copied().flatten()
+    }
 }
 
 fn server_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     let mut out = Vec::new();
+    let names = UniqueNames::of(symbols);
     if lang == "go" {
+        let methods = go_methods_by_receiver(masked, symbols);
         for s in go_structs(masked, symbols) {
-            for method in go_methods_of(masked, symbols, &s.sym.name) {
-                if unique_name(symbols, &method.name).is_none() {
+            for method in methods.get(s.sym.name.as_str()).into_iter().flatten() {
+                if names.get(&method.name).is_none() {
                     continue;
                 }
                 for base in &s.embedded {
@@ -306,7 +333,7 @@ fn server_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
             continue;
         }
         for method in methods_of(symbols, class) {
-            if unique_name(symbols, &method.name).is_none() {
+            if names.get(&method.name).is_none() {
                 continue;
             }
             for base in &bases {
@@ -515,8 +542,12 @@ fn is_generated_file(rel_path: &str) -> bool {
 fn member_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<ExtractedEdgeHint> {
     let mut types: Vec<(&SymbolRecord, Vec<&SymbolRecord>)> = Vec::new();
     if lang == "go" {
+        let by_receiver = go_methods_by_receiver(masked, symbols);
         for s in go_structs(masked, symbols) {
-            let methods = go_methods_of(masked, symbols, &s.sym.name).collect();
+            let methods = by_receiver
+                .get(s.sym.name.as_str())
+                .cloned()
+                .unwrap_or_default();
             types.push((s.sym, methods));
         }
     } else if matches!(
@@ -527,14 +558,19 @@ fn member_facts(lang: &str, masked: &str, symbols: &[SymbolRecord]) -> Vec<Extra
             types.push((class, methods_of(symbols, class).collect()));
         }
     }
+    let mut types_named: HashMap<&str, usize> = HashMap::new();
+    for (ty, _) in &types {
+        *types_named.entry(ty.name.as_str()).or_default() += 1;
+    }
+    let names = UniqueNames::of(symbols);
     let mut out = Vec::new();
     for (ty, methods) in &types {
-        let defined_once = types.iter().filter(|(t, _)| t.name == ty.name).count() == 1;
+        let defined_once = types_named[ty.name.as_str()] == 1;
         if !defined_once || methods.len() < 2 || is_generated_type(&ty.name) {
             continue;
         }
         for method in methods {
-            if unique_name(symbols, &method.name).is_some() {
+            if names.get(&method.name).is_some() {
                 out.push(fact(&method.name, FAMILY_GRPC_MEMBER, &[&ty.name]));
             }
         }
@@ -720,6 +756,50 @@ mod tests {
             ["Chat"],
             "a name defined on two receivers is dropped"
         );
+    }
+
+    #[test]
+    fn a_type_the_file_defines_twice_has_no_member_facts() {
+        for (lang, path, src) in [
+            (
+                "go",
+                "s.go",
+                "package main\nimport \"google.golang.org/grpc\"\ntype S struct{}\ntype S struct{}\nfunc (s *S) A() {}\nfunc (s *S) B() {}\n",
+            ),
+            (
+                "python",
+                "s.py",
+                "import grpc\nclass S(object):\n    def a(self):\n        pass\n    def b(self):\n        pass\nclass S(object):\n    def c(self):\n        pass\n",
+            ),
+        ] {
+            assert!(
+                of_family(facts_of(lang, path, src), FAMILY_GRPC_MEMBER).is_empty(),
+                "{lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_methods_of_one_type_come_in_source_order_and_each_type_keeps_its_own() {
+        let src = "package main\nimport \"google.golang.org/grpc\"\ntype A struct{ pb.UnimplementedAServer }\ntype B struct{ pb.UnimplementedBServer }\nfunc (a *A) Zeta() {}\nfunc (b *B) Beta() {}\nfunc (a *A) Alpha() {}\nfunc (b B) Gamma() {}\n";
+        let facts = facts_of("go", "s.go", src);
+        let of = |family: &str, owner: &str| -> Vec<String> {
+            facts
+                .iter()
+                .filter(|(_, fam, parts)| fam == family && parts[0].contains(owner))
+                .map(|(name, _, _)| name.clone())
+                .collect()
+        };
+        assert_eq!(
+            of(FAMILY_GRPC_SERVER, "UnimplementedAServer"),
+            ["Zeta", "Alpha"]
+        );
+        assert_eq!(
+            of(FAMILY_GRPC_SERVER, "UnimplementedBServer"),
+            ["Beta", "Gamma"]
+        );
+        assert_eq!(of(FAMILY_GRPC_MEMBER, "A"), ["Zeta", "Alpha"]);
+        assert_eq!(of(FAMILY_GRPC_MEMBER, "B"), ["Beta", "Gamma"]);
     }
 
     #[test]
@@ -923,5 +1003,42 @@ mod tests {
         let src = "import 'grpc';\nfunction f() {}\ns.addService(<any>d.service, { a: f });\n";
         let found = regs("typescript", "s.ts", src);
         assert_eq!(found, [reg("f", "d.service", "a")]);
+    }
+
+    /// 300 servers of 20 methods each: the work per file must grow with the file, not with the
+    /// product of its types and methods (6,000 methods took 12.5 s in a dev build when every
+    /// method re-read every symbol). The bound is ten times what the linear version takes.
+    #[test]
+    fn a_go_file_with_thousands_of_server_methods_is_extracted_in_linear_time() {
+        let mut src = String::from("package main\n\nimport \"google.golang.org/grpc\"\n\n");
+        for n in 0..300 {
+            src.push_str(&format!(
+                "type Server{n} struct {{\n\tpb.UnimplementedSvc{n}Server\n}}\n\n"
+            ));
+            for m in 0..20 {
+                src.push_str(&format!(
+                    "func (s *Server{n}) Method{n}x{m}(ctx context.Context, r *pb.Req) (*pb.Resp, error) {{\n\treturn nil, nil\n}}\n\n"
+                ));
+            }
+        }
+        let started = std::time::Instant::now();
+        let facts = facts_of("go", "server/main.go", &src);
+        let elapsed = started.elapsed();
+        let family = |f: &str| facts.iter().filter(|(_, fam, _)| fam == f).count();
+        assert_eq!(family(FAMILY_GRPC_SERVER), 6000);
+        assert_eq!(family(FAMILY_GRPC_MEMBER), 6000);
+        assert!(
+            facts.contains(&(
+                "Method7x19".to_string(),
+                FAMILY_GRPC_SERVER.to_string(),
+                strs(&["pb.UnimplementedSvc7Server"])
+            )),
+            "{:?}",
+            &facts[..3]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "extracting took {elapsed:?}"
+        );
     }
 }
