@@ -163,14 +163,15 @@ fn rebuild_graph(store: &mut Store) -> Result<()> {
     let syms = store.all_symbols()?;
     let index = ResolutionIndex::build(&syms);
     let mut resolved = Vec::new();
-    for h in store.all_edge_hints()? {
-        index.resolve(&h, &mut resolved);
-    }
+    store.for_each_edge_hint(|h| index.resolve(h, &mut resolved))?;
     sch_graph::routes::apply_routes(store, &syms, &mut resolved)?;
     sch_graph::xlang::apply_http_links(store, &mut resolved)?;
+    // The lookup tables are done; free them before the engine and the communities need room.
+    drop(index);
     let t_resolved = std::time::Instant::now();
     let eng = GraphEngine::from_parts(syms, resolved.clone());
     let comms = eng.detect_communities();
+    drop(eng);
     let t_communities = std::time::Instant::now();
     store.commit_graph_rebuild(&resolved, &comms)?;
     tracing::info!(

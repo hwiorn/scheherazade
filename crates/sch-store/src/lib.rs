@@ -2,8 +2,10 @@ mod doc_refs;
 #[cfg(test)]
 mod doc_test_support;
 mod docs;
+mod hints;
 mod http_calls;
 mod routes;
+mod symbol_scan;
 pub use doc_refs::{DocRefStats, EXTRACTED as DOC_REF_EXTRACTED, INFERRED as DOC_REF_INFERRED};
 pub use docs::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, SectionSymbol,
@@ -11,6 +13,7 @@ pub use docs::{
 };
 pub use http_calls::HttpCallSite;
 pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
+pub use symbol_scan::SymbolText;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -164,6 +167,9 @@ where
     }
 }
 
+/// Free pages (4 KiB each) a settled index may carry before they are handed back: 1 MiB.
+const RECLAIM_FREE_PAGES: i64 = 256;
+
 /// Largest `IN (...)` list sent in one statement, below SQLite's variable limit.
 const SQL_IN_CHUNK: usize = 500;
 
@@ -245,6 +251,30 @@ impl Store {
         })
     }
 
+    /// Give free pages back to the file. A pragma that returns one row per freed page frees
+    /// nothing unless every row is read, which `execute_batch` does not do.
+    pub(crate) fn reclaim_free_pages(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    }
+
+    /// Fold the write-ahead log into the database file and truncate it, so a settled index
+    /// does not carry megabytes of log. `Ok(false)` when a reader or writer held it back.
+    pub fn wal_truncate(&self) -> Result<bool> {
+        let free: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if free > RECLAIM_FREE_PAGES {
+            self.reclaim_free_pages()?;
+        }
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
+    }
+
     /// Prune expired ephemeral session/review/telemetry records and reclaim free pages.
     pub fn prune_and_vacuum(
         &mut self,
@@ -307,11 +337,13 @@ impl Store {
             .unwrap_or(0);
         if ver >= 4 {
             self.migrate_test_cover()?;
+            self.migrate_edge_hints_compact()?;
             return self.migrate_doc_sections();
         }
         if ver >= 3 {
             retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
             self.migrate_test_cover()?;
+            self.migrate_edge_hints_compact()?;
             return self.migrate_doc_sections();
         }
         // Strictly code/doc index + context graph + ephemeral session/ediff state.
@@ -428,6 +460,7 @@ impl Store {
         })?;
         retry_busy(|| self.conn.execute_batch(routes::ROUTES_SCHEMA))?;
         self.migrate_test_cover()?;
+        self.migrate_edge_hints_compact()?;
         self.migrate_doc_sections()
     }
 
@@ -576,14 +609,10 @@ impl Store {
                 )?;
                 let mut select_fid = tx.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
                 let mut del_sym = tx.prepare_cached("DELETE FROM symbols WHERE file_id = ?1")?;
-                let mut del_hints =
-                    tx.prepare_cached("DELETE FROM edge_hints WHERE file_id = ?1")?;
+                let mut hint_names = hints::HintNames::default();
                 let mut ins_sym = tx.prepare_cached(
                     "INSERT INTO symbols (file_id, name, fqname, kind, signature, start_line, end_line, byte_start, byte_end, parent_id, is_test, deprioritize_weight)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )?;
-                let mut ins_hint = tx.prepare_cached(
-                    "INSERT INTO edge_hints (file_id, src_name, dst_name, kind) VALUES (?1, ?2, ?3, ?4)",
                 )?;
                 let mut del_doc = tx.prepare_cached("DELETE FROM doc_lines WHERE file_id = ?1")?;
                 let mut ins_doc = tx.prepare_cached(
@@ -607,7 +636,6 @@ impl Store {
                     let file_id: i64 =
                         select_fid.query_row(params![item.rel_path], |r| r.get(0))?;
                     del_sym.execute(params![file_id])?;
-                    del_hints.execute(params![file_id])?;
                     for sym in &item.symbols {
                         // Store empty fqname in DB (computed on read as file_path || '::' || name) to save ~30MB
                         ins_sym.execute(params![
@@ -625,9 +653,7 @@ impl Store {
                             sym.deprioritize_weight,
                         ])?;
                     }
-                    for (src, dst, kind) in &item.edge_hints {
-                        ins_hint.execute(params![file_id, src, dst, kind.as_str()])?;
-                    }
+                    hint_names.replace_for_file(&tx, file_id, &item.edge_hints)?;
                 }
 
                 for item in doc_items {
@@ -713,10 +739,6 @@ impl Store {
                 |r| r.get(0),
             )?;
             tx.execute("DELETE FROM symbols WHERE file_id = ?1", params![file_id])?;
-            tx.execute(
-                "DELETE FROM edge_hints WHERE file_id = ?1",
-                params![file_id],
-            )?;
 
             for sym in symbols {
                 tx.execute(
@@ -738,12 +760,7 @@ impl Store {
                     ],
                 )?;
             }
-            for (src, dst, kind) in edge_hints {
-                tx.execute(
-                    "INSERT INTO edge_hints (file_id, src_name, dst_name, kind) VALUES (?1, ?2, ?3, ?4)",
-                    params![file_id, src, dst, kind.as_str()],
-                )?;
-            }
+            hints::HintNames::default().replace_for_file(&tx, file_id, edge_hints)?;
             tx.execute(
                 "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '1')
                  ON CONFLICT(key) DO UPDATE SET value = '1'",
@@ -815,6 +832,24 @@ impl Store {
             tx.commit()?;
             Ok(file_id)
         })
+    }
+
+    /// Every edge hint, one at a time: a full rebuild resolves each hint as it is read instead
+    /// of holding 400k of them (three strings each) in memory at once.
+    pub fn for_each_edge_hint<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(&StoredEdgeHint),
+    {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, h.src_name, h.dst_name, h.kind
+             FROM edge_hints h
+             JOIN files f ON f.id = h.file_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            visit(&Self::map_edge_hint(r)?);
+        }
+        Ok(())
     }
 
     pub fn all_edge_hints(&self) -> Result<Vec<StoredEdgeHint>> {
@@ -1489,22 +1524,30 @@ impl Store {
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id",
             )?;
-            let rows = stmt.query_map([], Self::map_symbol)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+            let count: i64 = tx.query_row("SELECT count(*) FROM symbols", [], |r| r.get(0))?;
+            let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            for row in stmt.query_map([], Self::map_symbol)? {
+                out.push(row?);
+            }
+            out
         };
+        // Rows come in primary-key order, so each source's edges are contiguous.
         let edges = {
             let mut stmt =
                 tx.prepare("SELECT src_id, dst_id, kind, provenance, confidence FROM edges")?;
-            let rows = stmt.query_map([], |r| {
-                Ok(EdgeRecord {
+            let count: i64 = tx.query_row("SELECT count(*) FROM edges", [], |r| r.get(0))?;
+            let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                out.push(EdgeRecord {
                     src_id: r.get(0)?,
                     dst_id: r.get(1)?,
-                    kind: EdgeKind::from_str_lossy(&r.get::<_, String>(2)?),
-                    provenance: EdgeProvenance::from_str_lossy(&r.get::<_, String>(3)?),
+                    kind: EdgeKind::from_str_lossy(r.get_ref(2)?.as_str()?),
+                    provenance: EdgeProvenance::from_str_lossy(r.get_ref(3)?.as_str()?),
                     confidence: r.get(4)?,
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                });
+            }
+            out
         };
         let mut file_revs = std::collections::HashMap::new();
         {
@@ -1829,6 +1872,87 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_truncate_empties_the_log_a_write_burst_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let store = Store::open(&db).unwrap();
+        let stat = FileStat {
+            size: 1,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 1,
+        };
+        for i in 0..50 {
+            store
+                .upsert_file(&format!("f{i}.rs"), FileKind::Code, "rust", &stat, "h", "r")
+                .unwrap();
+        }
+        let wal = dir.path().join("index.db-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "a write leaves log"
+        );
+        assert!(store.wal_truncate().unwrap());
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_eq!(store.list_files().unwrap().len(), 50);
+    }
+
+    #[test]
+    fn wal_truncate_also_hands_free_pages_back_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut store = Store::open(&db).unwrap();
+        let stat = FileStat {
+            size: 1,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 1,
+        };
+        let bulky: Vec<SymbolRecord> = (0..600)
+            .map(|i| SymbolRecord {
+                id: 0,
+                file_id: 0,
+                file_path: String::new(),
+                name: format!("sym{i}"),
+                fqname: String::new(),
+                kind: "function".into(),
+                signature: "x".repeat(3000),
+                start_line: 1,
+                end_line: 1,
+                byte_start: 0,
+                byte_end: 1,
+                parent_id: None,
+                is_test: false,
+                deprioritize_weight: 1.0,
+            })
+            .collect();
+        store
+            .commit_code_file("big.rs", "rust", &stat, "h", "r", &bulky, &[])
+            .unwrap();
+        assert!(store.wal_truncate().unwrap());
+        let full = std::fs::metadata(&db).unwrap().len();
+        assert!(full > 1_500_000, "the fixture must be big: {full}");
+
+        store.prune_missing_files(&HashSet::new()).unwrap();
+        let free: i64 = store
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            free > RECLAIM_FREE_PAGES,
+            "deleting leaves free pages: {free}"
+        );
+
+        assert!(store.wal_truncate().unwrap());
+        let free_after: i64 = store
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(free_after, 0);
+        assert!(std::fs::metadata(&db).unwrap().len() < full / 4);
+    }
 
     #[test]
     fn store_has_no_memory_tables_and_tracks_symbols_seen_and_savings() {

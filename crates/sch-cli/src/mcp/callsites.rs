@@ -130,6 +130,15 @@ pub fn scan_calls(root: &Path, files: &[String], targets: &[Target]) -> CallScan
         let Ok(content) = std::fs::read_to_string(&abs) else {
             continue;
         };
+        // `name(` needs the name itself: most files hold none of the targets, so skip the
+        // per-line regex for the targets a plain substring test rules out.
+        let wanted: Vec<&&(&Target, Regex)> = wanted
+            .iter()
+            .filter(|(t, _)| content.contains(t.name.as_str()))
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
         for (idx, line) in content.lines().enumerate() {
             for (target, rx) in &wanted {
                 let Some(found) = rx.find(line) else { continue };

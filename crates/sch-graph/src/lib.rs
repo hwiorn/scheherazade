@@ -1,5 +1,8 @@
+mod name_match;
 pub mod resolve;
 pub mod routes;
+mod store_search;
+pub use store_search::{SymbolSearch, search_symbols_in_store, suggest_symbol_in_store};
 pub mod xlang;
 
 use anyhow::Result;
@@ -123,25 +126,66 @@ pub struct Subgraph {
     pub edges: Vec<EdgeRecord>,
 }
 
+/// Hasher for the engine's symbol-id keys: one multiply instead of SipHash. The keys are
+/// database row ids, not attacker-chosen, and the maps are probed hundreds of thousands of
+/// times when the graph is loaded.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_i64(&mut self, id: i64) {
+        self.0 = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type IdMap<V> = HashMap<i64, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+/// Edges keyed by one endpoint, each key's list allocated once at its final size.
+fn group_edges(edges: &[EdgeRecord], key: fn(&EdgeRecord) -> i64) -> IdMap<Vec<EdgeRecord>> {
+    let mut degree: IdMap<usize> = IdMap::default();
+    for e in edges {
+        *degree.entry(key(e)).or_default() += 1;
+    }
+    let mut grouped: IdMap<Vec<EdgeRecord>> =
+        IdMap::with_capacity_and_hasher(degree.len(), Default::default());
+    grouped.extend(
+        degree
+            .into_iter()
+            .map(|(id, n)| (id, Vec::with_capacity(n))),
+    );
+    for e in edges {
+        if let Some(list) = grouped.get_mut(&key(e)) {
+            list.push(e.clone());
+        }
+    }
+    grouped
+}
+
 pub struct GraphEngine {
-    symbols: HashMap<i64, SymbolRecord>,
-    outgoing: HashMap<i64, Vec<EdgeRecord>>,
-    incoming: HashMap<i64, Vec<EdgeRecord>>,
+    symbols: IdMap<SymbolRecord>,
+    outgoing: IdMap<Vec<EdgeRecord>>,
+    incoming: IdMap<Vec<EdgeRecord>>,
     file_revs: HashMap<i64, String>,
 }
 
 impl GraphEngine {
     pub fn from_parts(all_syms: Vec<SymbolRecord>, all_edges: Vec<EdgeRecord>) -> Self {
-        let mut symbols = HashMap::with_capacity(all_syms.len());
+        let mut symbols = IdMap::with_capacity_and_hasher(all_syms.len(), Default::default());
         for s in all_syms {
             symbols.insert(s.id, s);
         }
-        let mut outgoing: HashMap<i64, Vec<EdgeRecord>> = HashMap::new();
-        let mut incoming: HashMap<i64, Vec<EdgeRecord>> = HashMap::new();
-        for e in all_edges {
-            outgoing.entry(e.src_id).or_default().push(e.clone());
-            incoming.entry(e.dst_id).or_default().push(e);
-        }
+        let outgoing = group_edges(&all_edges, |e| e.src_id);
+        let incoming = group_edges(&all_edges, |e| e.dst_id);
         Self {
             symbols,
             outgoing,
@@ -199,10 +243,15 @@ impl GraphEngine {
         if limit == 0 {
             return Vec::new();
         }
+        let probe = name_match::NameProbe::new(query);
         let mut hits: Vec<(u32, SymbolRecord)> = self
             .symbols
             .values()
-            .filter_map(|s| name_score(query, s).map(|score| (score, s.clone())))
+            .filter_map(|s| {
+                probe
+                    .score(&s.name, &s.fqname, &s.signature)
+                    .map(|score| (score, s.clone()))
+            })
             .collect();
         hits.sort_by(|(sa, a), (sb, b)| {
             sb.cmp(sa)
@@ -221,21 +270,10 @@ impl GraphEngine {
     /// The symbol whose name is closest to `query` by edit distance, for a "did you mean" hint
     /// when nothing matched. A guess to verify, never a result.
     pub fn suggest_symbol(&self, query: &str) -> Option<SymbolRecord> {
-        let wanted = squash(query);
-        if wanted.chars().count() < MIN_SUGGEST_CHARS {
-            return None;
-        }
-        let allowed = (wanted.chars().count() / 3).max(1);
+        let mut suggester = Suggester::new(query)?;
         self.symbols
             .values()
-            .filter_map(|s| {
-                let name = squash(&s.name);
-                if name.chars().count().abs_diff(wanted.chars().count()) > allowed {
-                    return None;
-                }
-                let dist = edit_distance(&wanted, &name);
-                (dist <= allowed).then_some((dist, s))
-            })
+            .filter_map(|s| suggester.distance(&s.name).map(|dist| (dist, s)))
             .min_by(|(da, a), (db, b)| {
                 da.cmp(db)
                     .then_with(|| a.name.len().cmp(&b.name.len()))
@@ -967,56 +1005,64 @@ fn split_words(s: &str) -> Vec<String> {
     words
 }
 
-/// Tiered relevance of `sym` for `query`, or `None` when it does not match at all:
-/// exact name 1000, same name ignoring case and separators 800, qualified (`Type::name`,
-/// `path::name`) 500, name prefix 100, all query words among the name's words 10,
-/// substring of the name 2, substring of the signature or fqname 1.
-fn name_score(query: &str, sym: &SymbolRecord) -> Option<u32> {
-    if sym.name == query {
-        return Some(SCORE_EXACT);
-    }
-    let q = query.to_lowercase();
-    let name = sym.name.to_lowercase();
-    let squashed = squash(query);
-    if !squashed.is_empty() && squashed == squash(&sym.name) {
-        return Some(SCORE_NORMALIZED);
-    }
-    let qualified = q.contains("::") || q.contains('.') || q.contains('/');
-    if qualified {
-        let fq = sym.fqname.to_lowercase();
-        if fq == q || fq.ends_with(&format!("::{q}")) || fq.ends_with(&format!(".{q}")) {
-            return Some(SCORE_QUALIFIED);
-        }
-    }
-    if name.starts_with(&q) {
-        return Some(SCORE_PREFIX);
-    }
-    let q_words = split_words(query);
-    if q_words.len() > 1 || (q_words.len() == 1 && q_words[0] != q) {
-        let name_words = split_words(&sym.name);
-        if !q_words.is_empty() && q_words.iter().all(|w| name_words.contains(w)) {
-            return Some(SCORE_WORDS);
-        }
-    }
-    if name.contains(&q) {
-        return Some(SCORE_NAME_SUBSTRING);
-    }
-    (sym.signature.to_lowercase().contains(&q) || sym.fqname.to_lowercase().contains(&q))
-        .then_some(SCORE_OTHER_SUBSTRING)
+/// Edit distance from a fixed query to many names, for the "did you mean" guess. Buffers are
+/// reused across names, and a name is dropped as soon as no alignment can stay within `allowed`.
+pub(crate) struct Suggester {
+    wanted: Vec<char>,
+    allowed: usize,
+    name: Vec<char>,
+    prev: Vec<usize>,
+    cur: Vec<usize>,
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != *cb);
-            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+impl Suggester {
+    /// `None` when the query is too short to guess from.
+    pub(crate) fn new(query: &str) -> Option<Self> {
+        let wanted: Vec<char> = squash(query).chars().collect();
+        if wanted.len() < MIN_SUGGEST_CHARS {
+            return None;
         }
-        prev = cur;
+        let allowed = (wanted.len() / 3).max(1);
+        Some(Self {
+            wanted,
+            allowed,
+            name: Vec::new(),
+            prev: Vec::new(),
+            cur: Vec::new(),
+        })
     }
-    prev[b.len()]
+
+    /// Distance of `name` (squashed) from the query when it is within the allowed distance.
+    pub(crate) fn distance(&mut self, name: &str) -> Option<usize> {
+        self.name.clear();
+        self.name.extend(
+            name.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase),
+        );
+        if self.name.len().abs_diff(self.wanted.len()) > self.allowed {
+            return None;
+        }
+        self.prev.clear();
+        self.prev.extend(0..=self.name.len());
+        for (i, ca) in self.wanted.iter().enumerate() {
+            self.cur.clear();
+            self.cur.push(i + 1);
+            for (j, cb) in self.name.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                let best = (self.prev[j] + cost)
+                    .min(self.prev[j + 1] + 1)
+                    .min(self.cur[j] + 1);
+                self.cur.push(best);
+            }
+            if self.cur.iter().all(|d| *d > self.allowed) {
+                return None;
+            }
+            std::mem::swap(&mut self.prev, &mut self.cur);
+        }
+        let dist = self.prev[self.name.len()];
+        (dist <= self.allowed).then_some(dist)
+    }
 }
 
 /// Directory names that mark everything below them as tests (paths.py:349 `_TEST_DIR_SEGMENTS`).
@@ -1401,6 +1447,90 @@ mod tests {
         assert_eq!(hits[0].name, "validate_args");
         let words = eng.search_symbols_in_snapshot("args validate", 10);
         assert_eq!(words[0].name, "validate_args");
+    }
+
+    fn full_edit_distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != *cb);
+                cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick(&mut self, alphabet: &[char]) -> char {
+            alphabet[(self.next() % alphabet.len() as u64) as usize]
+        }
+
+        fn word(&mut self, alphabet: &[char], len: usize) -> String {
+            (0..len).map(|_| self.pick(alphabet)).collect()
+        }
+
+        /// `text` with up to four random insertions, deletions and substitutions.
+        fn edit(&mut self, alphabet: &[char], text: &str) -> String {
+            let mut chars: Vec<char> = text.chars().collect();
+            for _ in 0..(self.next() % 5) {
+                let at = (self.next() % (chars.len() as u64 + 1)) as usize;
+                let c = self.pick(alphabet);
+                match self.next() % 3 {
+                    0 => chars.insert(at, c),
+                    1 if at < chars.len() => {
+                        chars.remove(at);
+                    }
+                    _ if at < chars.len() => chars[at] = c,
+                    _ => {}
+                }
+            }
+            chars.into_iter().collect()
+        }
+    }
+
+    #[test]
+    fn bounded_distance_equals_the_full_distance_whenever_it_is_within_range() {
+        let alphabet: Vec<char> = "abcAB_é1".chars().collect();
+        let mut rng = Xorshift(0x2545_f491);
+        let (mut within, mut beyond) = (0, 0);
+        for round in 0..4000 {
+            let query = rng.word(&alphabet, 3 + round % 8);
+            let name = if round % 2 == 0 {
+                rng.word(&alphabet, 2 + (round * 7) % 11)
+            } else {
+                rng.edit(&alphabet, &query)
+            };
+            let Some(mut suggester) = Suggester::new(&query) else {
+                continue;
+            };
+            let full = full_edit_distance(&squash(&query), &squash(&name));
+            match suggester.distance(&name) {
+                Some(d) => {
+                    assert_eq!(d, full, "{query:?} vs {name:?}");
+                    within += 1;
+                }
+                None => {
+                    assert!(full > suggester.allowed, "{query:?} vs {name:?} = {full}");
+                    beyond += 1;
+                }
+            }
+        }
+        assert!(
+            within > 100 && beyond > 100,
+            "{within} within, {beyond} beyond"
+        );
     }
 
     #[test]

@@ -451,8 +451,23 @@ pub fn stat_file(path: &Path) -> Result<FileStat> {
     }
 }
 
+/// An advisory lock held until dropped.
+///
+/// Dropping unlocks explicitly instead of relying on the close: a thread that spawns a process
+/// while the lock is held gives the child a copy of the descriptor until its `exec`, and
+/// `flock` stays held while any copy is open, so a lock merely closed can still look taken
+/// for as long as the child takes to reach `exec`.
+#[derive(Debug)]
+pub struct NamedLock(fs::File);
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Acquire a persistent advisory exclusive lock for serializing project-wide operations (mason, edit).
-pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<fs::File> {
+pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<NamedLock> {
     let canon = key_path
         .canonicalize()
         .unwrap_or_else(|_| key_path.to_path_buf());
@@ -464,12 +479,12 @@ pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<fs::File> 
         .write(true)
         .open(&lock_path)?;
     lock_file.lock()?;
-    Ok(lock_file)
+    Ok(NamedLock(lock_file))
 }
 
 /// Non-blocking advisory lock (`try_lock`): returns `Ok(None)` immediately if another process
 /// holds the lock so concurrent MCP/Emacs queries NEVER block waiting on an active indexer.
-pub fn try_acquire_named_lock(namespace: &str, key_path: &Path) -> Result<Option<fs::File>> {
+pub fn try_acquire_named_lock(namespace: &str, key_path: &Path) -> Result<Option<NamedLock>> {
     let canon = key_path
         .canonicalize()
         .unwrap_or_else(|_| key_path.to_path_buf());
@@ -481,7 +496,7 @@ pub fn try_acquire_named_lock(namespace: &str, key_path: &Path) -> Result<Option
         .write(true)
         .open(&lock_path)?;
     match lock_file.try_lock() {
-        Ok(()) => Ok(Some(lock_file)),
+        Ok(()) => Ok(Some(NamedLock(lock_file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -520,7 +535,7 @@ pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> 
         Ok(compute_rev(new_content.as_bytes()))
     })();
 
-    let _ = lock_file.unlock();
+    drop(lock_file);
     result
 }
 

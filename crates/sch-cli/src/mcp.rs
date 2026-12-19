@@ -315,21 +315,20 @@ impl McpServer {
 
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
-                let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
-                note_snapshot_stale(&mut freshness, snap_stale);
                 let url_routes = routes::routes_for_query(&store, query)?;
                 if !url_routes.is_empty() {
                     let out = routes::route_lines(&url_routes);
                     return Ok(Value::String(with_banners(out, None, &freshness)));
                 }
-                let all = eng.search_symbols_in_snapshot(query, usize::MAX);
-                let total = all.len();
+                let found = sch_graph::search_symbols_in_store(&store, query, limit)?;
+                note_snapshot_stale(&mut freshness, found.stale);
+                let total = found.total;
 
                 let mut out = String::new();
                 let mut revs: Vec<(String, String)> = Vec::new();
                 let mut total_bytes = 0usize;
-                for s in all.iter().take(limit) {
-                    let rev = eng.file_rev(s.file_id).unwrap_or_default().to_string();
+                for s in &found.hits {
+                    let rev = found.file_revs.get(&s.file_id).cloned().unwrap_or_default();
                     out.push_str(&text::symbol_line(
                         &s.file_path,
                         s.start_line,
@@ -362,8 +361,8 @@ impl McpServer {
                 }
                 if total == 0 {
                     out.push_str(&format!("no symbols match {query:?}\n"));
-                    if let Some(hint) = answers::suggestion_line(&eng, query) {
-                        out.push_str(&hint);
+                    if let Some(guess) = sch_graph::suggest_symbol_in_store(&store, query)? {
+                        out.push_str(&answers::suggestion_text(&guess));
                     }
                 }
                 let banner = text::truncation_banner(

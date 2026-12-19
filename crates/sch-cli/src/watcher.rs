@@ -28,6 +28,7 @@ use sch_core::{Config, PendingEdit, detect_language};
 use sch_store::Store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -46,6 +47,10 @@ const MAX_SYNC_FAILURE_RETRIES: u32 = 5;
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_DIR_WATCHES: usize = 50_000;
 const DEFAULT_CATCH_UP_GATE: Duration = Duration::from_millis(3000);
+/// Quiet time after the last write before the write-ahead log is folded into the database.
+const WAL_IDLE: Duration = Duration::from_millis(1000);
+/// Longest a termination signal waits for the worker to finish the sync it is in the middle of.
+const SIGNAL_DRAIN_LIMIT: Duration = Duration::from_secs(8);
 /// Pending edits reported in one freshness envelope.
 const MAX_REPORTED_PENDING: usize = 20;
 const IN_PROGRESS: &str = "<indexing_in_progress>";
@@ -368,6 +373,65 @@ pub fn effect_of(root: &Path, event: &Event) -> EventEffect {
     effect
 }
 
+/// When the write-ahead log last grew, so it can be truncated once writes stop: a settled
+/// index should not keep megabytes of log (they count toward the project's disk use).
+#[derive(Default)]
+struct IdleWal {
+    last_write: Option<Instant>,
+}
+
+impl IdleWal {
+    fn note_write(&mut self, now: Instant) {
+        self.last_write = Some(now);
+    }
+
+    /// Time left until the log may be truncated; `None` when it is already clean.
+    fn due_in(&self, now: Instant) -> Option<Duration> {
+        self.last_write
+            .map(|at| (at + WAL_IDLE).saturating_duration_since(now))
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.due_in(now) == Some(Duration::ZERO)
+    }
+
+    fn clean(&mut self) {
+        self.last_write = None;
+    }
+}
+
+/// Hand the memory the allocator keeps for freed blocks back to the OS. A sync leaves the heap
+/// at its high-water mark (graph rebuild, parse buffers), and a settled server would otherwise
+/// hold that for as long as it runs.
+fn release_unused_memory() {
+    // SAFETY: `mi_collect` only returns free memory to the OS; it is valid to call at any time
+    // from any thread while mimalloc is the global allocator (see main.rs).
+    unsafe { libmimalloc_sys::mi_collect(true) };
+}
+
+/// Truncate the log if writes have stopped; a held-back checkpoint is retried after the same
+/// quiet time.
+fn truncate_wal_when_idle(shared: &Shared, store: &Store, wal: &mut IdleWal, now: Instant) {
+    if !wal.is_due(now) {
+        return;
+    }
+    if lock(&shared.state).has_work() {
+        wal.note_write(now);
+        return;
+    }
+    match store.wal_truncate() {
+        Ok(true) => {
+            wal.clean();
+            release_unused_memory();
+        }
+        Ok(false) => wal.note_write(now),
+        Err(e) => {
+            tracing::warn!("write-ahead log truncate failed: {e:#}");
+            wal.clean();
+        }
+    }
+}
+
 /// State shared by the worker thread and the request threads.
 struct Shared {
     root: PathBuf,
@@ -557,6 +621,8 @@ fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
 
     let worker_config = config.clone();
     let worker_shared = Arc::clone(&shared);
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let finished = Arc::clone(&worker_finished);
     let worker = std::thread::Builder::new()
         .name("sch-watch".to_string())
         .spawn(move || {
@@ -568,13 +634,51 @@ fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
                 lock(&worker_shared.state).degraded = Some("watcher thread panicked".to_string());
             }
             settle_catch_up(&worker_shared, false);
+            worker_finished.store(true, Ordering::SeqCst);
         })?;
+    drain_on_terminate(tx.clone(), finished);
     Ok(WatchHandle {
         tx,
         worker: Some(worker),
         root,
     })
 }
+
+/// A termination signal ends the process only after the worker has finished the sync it is in
+/// the middle of (bounded by `SIGNAL_DRAIN_LIMIT`). Killed mid-sync, the index keeps
+/// `graph_dirty` set and the next start rebuilds the whole graph before it can answer.
+/// Without a tokio runtime (unit tests) the default signal behaviour stays.
+#[cfg(unix)]
+fn drain_on_terminate(stop: Sender<Msg>, finished: Arc<AtomicBool>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            tracing::warn!(
+                "cannot listen for termination signals; a signal ends the sync abruptly"
+            );
+            return;
+        };
+        let code = tokio::select! {
+            _ = term.recv() => 143,
+            _ = int.recv() => 130,
+        };
+        let _ = stop.send(Msg::Stop);
+        let deadline = Instant::now() + SIGNAL_DRAIN_LIMIT;
+        while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::process::exit(code);
+    });
+}
+
+#[cfg(not(unix))]
+fn drain_on_terminate(_stop: Sender<Msg>, _finished: Arc<AtomicBool>) {}
 
 /// Watch `dir`: on Linux one non-recursive watch per directory the walk keeps (so ignored
 /// trees such as `target/` cost no inotify watch), elsewhere one recursive stream.
@@ -690,12 +794,20 @@ fn run_worker(
     }
     settle_catch_up(shared, outcome_of(&caught_up) == Outcome::Done);
     refresh_communities_when_idle(config, shared, &mut store);
+    let mut wal = IdleWal::default();
+    wal.note_write(Instant::now());
+    if let Err(e) = store.prune_hint_names_when_bloated() {
+        tracing::warn!("hint name pruning failed: {e:#}");
+    }
 
     loop {
         let now = Instant::now();
-        let wait = lock(&shared.state)
+        let mut wait = lock(&shared.state)
             .next_due()
             .map_or(Duration::from_secs(1), |d| d.saturating_duration_since(now));
+        if let Some(until_clean) = wal.due_in(now) {
+            wait = wait.min(until_clean);
+        }
         match rx.recv_timeout(wait) {
             Ok(Msg::Fs(Ok(event))) => {
                 handle_event(config, shared, &mut watcher, &mut dir_watches, &event)
@@ -705,9 +817,15 @@ fn run_worker(
                 tracing::warn!("watch error ({e}); scheduling a full scan");
                 lock(&shared.state).require_full_scan(Instant::now(), shared.debounce);
             }
-            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                if let Err(e) = store.wal_truncate() {
+                    tracing::warn!("write-ahead log truncate failed: {e:#}");
+                }
+                return;
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
+        truncate_wal_when_idle(shared, &store, &mut wal, Instant::now());
         if !lock(&shared.state).is_due(Instant::now()) {
             continue;
         }
@@ -739,6 +857,7 @@ fn run_worker(
             return;
         }
         refresh_communities_when_idle(config, shared, &mut store);
+        wal.note_write(Instant::now());
     }
 }
 
@@ -786,6 +905,29 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_log_is_truncated_only_after_a_quiet_second_and_a_new_write_restarts_the_wait() {
+        let t0 = Instant::now();
+        let mut wal = IdleWal::default();
+        assert_eq!(wal.due_in(t0), None, "a clean log has nothing to do");
+        assert!(!wal.is_due(t0));
+
+        wal.note_write(t0);
+        assert_eq!(wal.due_in(t0 + ms(400)), Some(WAL_IDLE - ms(400)));
+        assert!(!wal.is_due(t0 + ms(999)));
+        assert!(wal.is_due(t0 + WAL_IDLE));
+
+        wal.note_write(t0 + ms(900));
+        assert!(
+            !wal.is_due(t0 + WAL_IDLE),
+            "the new write restarts the wait"
+        );
+        assert!(wal.is_due(t0 + ms(900) + WAL_IDLE));
+
+        wal.clean();
+        assert_eq!(wal.due_in(t0 + ms(5000)), None);
     }
 
     fn event(kind: EventKind, path: &Path) -> Event {
