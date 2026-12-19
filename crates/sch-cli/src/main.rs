@@ -367,7 +367,7 @@ async fn main() -> Result<()> {
                 }
                 QueryKind::Docs { query } => {
                     let (hits, snap_stale) =
-                        store.with_read_snapshot(|s| s.search_doc_lines(&query, 20))?;
+                        store.with_read_snapshot(|s| s.search_doc_hits(&query, 20))?;
                     let mut f = freshness;
                     if snap_stale {
                         f.stale = true;

@@ -439,6 +439,26 @@ impl Store {
         }))
     }
 
+    /// Ranked answer for `query` in the line-oriented shape of `search_doc_lines`: the heading
+    /// sections the full-text index ranks first, or, with no section match, the line-substring
+    /// scan so a fragment inside a word still finds its line.
+    pub fn search_doc_hits(&self, query: &str, limit: usize) -> Result<Vec<super::DocSearchHit>> {
+        let sections = self.search_doc_sections(query, limit)?;
+        if sections.is_empty() {
+            return self.search_doc_lines(query, limit);
+        }
+        Ok(sections
+            .into_iter()
+            .map(|h| super::DocSearchHit {
+                file_path: h.file_path,
+                line_no: h.hit_line,
+                page_or_sheet: String::new(),
+                section_path: h.heading_path,
+                text: h.snippet,
+            })
+            .collect())
+    }
+
     /// Sections that cite `symbol_id`, best evidence first.
     pub fn docs_for_symbol(&self, symbol_id: i64, limit: usize) -> Result<Vec<DocCitation>> {
         let mut stmt = self.conn.prepare_cached(
@@ -522,6 +542,26 @@ mod tests {
         let korean = s.search_doc_sections("검색 설명한다", 5).unwrap();
         assert_eq!(korean[0].heading_path, "검색");
         assert_eq!(korean[0].hit_line, 7);
+    }
+
+    #[test]
+    fn ranked_hits_find_identifier_words_and_fall_back_to_a_fragment_inside_a_word() {
+        let mut s = store();
+        put_doc(&mut s, "docs/guide.md", GUIDE);
+        // The line scan cannot match "user name" against the text "getUserName".
+        let by_words = s.search_doc_hits("user name", 5).unwrap();
+        assert_eq!(by_words.len(), 1);
+        assert_eq!(
+            (by_words[0].file_path.as_str(), by_words[0].line_no),
+            ("docs/guide.md", 3)
+        );
+        assert_eq!(by_words[0].section_path, "Setup");
+        assert!(by_words[0].text.contains("getUserName"));
+        // A fragment inside a word has no section match, so the line scan answers.
+        let fragment = s.search_doc_hits("ead_file_sy", 5).unwrap();
+        assert_eq!(fragment.len(), 1);
+        assert_eq!(fragment[0].line_no, 5);
+        assert!(s.search_doc_hits("zzzabsent", 5).unwrap().is_empty());
     }
 
     #[test]
