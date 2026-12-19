@@ -197,8 +197,15 @@ impl Workspace {
             let (Some(_), Some(db)) = (&s.data, &s.db) else {
                 continue;
             };
-            match sibling_cache::CACHE.lease(&s.name, db) {
-                Ok(lease) => held.push((s.name.as_str(), lease)),
+            let lease = sibling_cache::CACHE
+                .lease(&s.name, db)
+                .and_then(|lease| lease.has_plain_index().map(|has| (lease, has)));
+            match lease {
+                Ok((lease, true)) => held.push((s.name.as_str(), lease)),
+                Ok((_, false)) => notes.push(format!(
+                    "workspace: sibling {} has no plain-reference index (re-index it with this version); plain references to it are not shown",
+                    s.name
+                )),
                 Err(why) => notes.push(format!(
                     "workspace: sibling {} could not be opened for symbol references: {why}; references into it are not shown",
                     s.name

@@ -73,6 +73,9 @@ struct Entry {
     store: Store,
     state: SiblingState,
     data: Arc<RepoData>,
+    /// Whether the index has the lookup plain references need; it can only change with a write,
+    /// which retires the entry.
+    plain_index: bool,
 }
 
 impl Entry {
@@ -114,6 +117,9 @@ impl SiblingCache {
         let version = data_version(&store)?;
         let stamp = Stamp::of(db);
         let (state, data) = load(&store)?;
+        let plain_index = store
+            .has_hint_target_index()
+            .map_err(|e| format!("{e:#}"))?;
         let data = Arc::new(data);
         self.put(Entry {
             name: name.to_string(),
@@ -123,6 +129,7 @@ impl SiblingCache {
             store,
             state: state.clone(),
             data: Arc::clone(&data),
+            plain_index,
         });
         Ok((state, data))
     }
@@ -187,6 +194,17 @@ impl Lease<'_> {
             (Some(entry), _) => &entry.store,
             (None, Some(store)) => store,
             (None, None) => unreachable!("a lease holds a connection from its creation"),
+        }
+    }
+
+    /// Whether the sibling's index can answer plain-reference lookups without scanning.
+    pub(super) fn has_plain_index(&self) -> Result<bool, String> {
+        match &self.cached {
+            Some(entry) => Ok(entry.plain_index),
+            None => self
+                .store()
+                .has_hint_target_index()
+                .map_err(|e| format!("{e:#}")),
         }
     }
 }
@@ -447,5 +465,45 @@ mod tests {
                 .err()
                 .is_some()
         );
+    }
+
+    fn index_without_plain_lookup(dir: &tempfile::TempDir, with_plain_index: bool) -> PathBuf {
+        let db = dir.path().join("index.db");
+        let store = Store::open(&db).unwrap();
+        if !with_plain_index {
+            store
+                .connection()
+                .execute_batch("DROP INDEX idx_hint_rows_dst;")
+                .unwrap();
+        }
+        db
+    }
+
+    fn ready(_: &Store) -> Result<(SiblingState, RepoData), String> {
+        Ok((SiblingState::Ready, RepoData::default()))
+    }
+
+    #[test]
+    fn a_lease_without_a_cached_entry_asks_the_index_itself() {
+        for with in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = index_without_plain_lookup(&dir, with);
+            let cache = SiblingCache::new(4);
+            let lease = cache.lease("s", &db).unwrap();
+            assert_eq!(lease.has_plain_index(), Ok(with));
+        }
+    }
+
+    #[test]
+    fn a_cached_entry_remembers_whether_its_index_has_the_plain_lookup() {
+        for with in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = index_without_plain_lookup(&dir, with);
+            let cache = SiblingCache::new(4);
+            cache.read("s", &db, ready).unwrap();
+            let lease = cache.lease("s", &db).unwrap();
+            assert!(lease.cached.is_some(), "served from the cache");
+            assert_eq!(lease.has_plain_index(), Ok(with));
+        }
     }
 }

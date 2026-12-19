@@ -1052,6 +1052,79 @@ mod plain_references {
         assert!(calls_only["cross_repo"].is_null(), "{calls_only}");
     }
 
+    const NO_PLAIN_INDEX_NOTE: &str = "workspace: sibling app has no plain-reference index (re-index it with this version); plain references to it are not shown";
+
+    /// Makes every read of the call hints by their target fail ("integer overflow"). That is the
+    /// lookup that scans the whole table without the index, so it cannot go unnoticed: it
+    /// surfaces as an "unavailable" note instead of a quiet full scan.
+    const FAIL_HINT_READS_BY_TARGET: &str = "DROP VIEW edge_hints;
+         CREATE VIEW edge_hints AS
+             SELECT id AS file_id, 'x' AS src_name,
+                    CAST(abs(-9223372036854775807 - 1) AS TEXT) AS dst_name,
+                    'calls' AS kind
+             FROM files;";
+
+    /// The shape a 0.4.0 index has: no `idx_hint_rows_dst`. Siblings are opened read-only, so
+    /// no migration adds it. `also` runs in the same connection (a later writable open would
+    /// create the index again).
+    fn as_written_by_0_4_0(dir: &Path, also: &str) {
+        let store = Store::open(&Config::for_project(dir).db_path).unwrap();
+        store
+            .connection()
+            .execute_batch(&format!("DROP INDEX idx_hint_rows_dst; {also}"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sibling_without_the_plain_reference_index_is_skipped_with_a_note() {
+        let sibling = billing();
+        let app =
+            app("from billing.core import charge\n\ndef pay(order):\n    return charge(order)\n");
+        as_written_by_0_4_0(app.path(), FAIL_HINT_READS_BY_TARGET);
+        list_siblings(sibling.path(), &[("app", app.path())]);
+        let text = explore(sibling.path(), "charge").await;
+        assert!(text.contains(NO_PLAIN_INDEX_NOTE), "{text}");
+        assert!(reference_lines(&text).is_empty(), "{text}");
+        assert!(!text.contains("unavailable"), "{text}");
+        assert_eq!(
+            text.matches("no plain-reference index").count(),
+            1,
+            "{text}"
+        );
+        let payload = impact(sibling.path(), "charge").await;
+        assert!(
+            payload["cross_repo"]["links"]
+                .as_array()
+                .is_none_or(|l| l.is_empty()),
+            "{payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contract_links_into_a_sibling_without_the_plain_index_still_link() {
+        let server_dir = indexed(&[SERVER_JS]);
+        let client = indexed(&[CLIENT_TS]);
+        as_written_by_0_4_0(client.path(), "");
+        list_siblings(server_dir.path(), &[("app", client.path())]);
+        let srv = server(server_dir.path()).await;
+        let answer = srv
+            .dispatch_tool(
+                "find_referencing_symbols",
+                json!({ "file_path": "app.js", "line": 2, "character": 10 }),
+            )
+            .await
+            .unwrap();
+        let text = answer.as_str().expect("a text answer");
+        assert!(
+            cross_lines(text).iter().any(|l| l
+                .starts_with("cross-repo <- app:web/client.ts:1 loadUsers")
+                && l.contains("http_call")),
+            "{text}"
+        );
+        assert!(text.contains(NO_PLAIN_INDEX_NOTE), "{text}");
+        assert!(!text.contains("across repositories unavailable"), "{text}");
+    }
+
     #[tokio::test]
     async fn the_symbol_references_answer_lists_the_sibling_calls_to_the_symbol() {
         let sibling = billing();

@@ -31,6 +31,21 @@ pub struct CallHintSite {
 }
 
 impl Store {
+    /// Whether the index by hint target exists, which `call_hint_sites_to` depends on to stay
+    /// a lookup. An index written before it was added has none and is never migrated while it
+    /// is only read.
+    pub fn has_hint_target_index(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_hint_rows_dst'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Targets of the call hints written under `src_name` in `file_path`, in the order they were
     /// extracted.
     pub fn call_hint_targets(&self, file_path: &str, src_name: &str) -> Result<Vec<String>> {
@@ -158,6 +173,17 @@ mod tests {
             plan.iter().any(|d| d.contains("idx_hint_rows_dst")),
             "plan: {plan:#?}"
         );
+    }
+
+    #[test]
+    fn the_target_index_is_reported_present_and_absent() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.has_hint_target_index().unwrap());
+        store
+            .conn
+            .execute_batch("DROP INDEX idx_hint_rows_dst;")
+            .unwrap();
+        assert!(!store.has_hint_target_index().unwrap());
     }
 
     fn hint(src: &str, dst: &str, kind: EdgeKind) -> (String, String, EdgeKind) {
