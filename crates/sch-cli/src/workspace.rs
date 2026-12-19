@@ -3,8 +3,9 @@
 //!
 //! `<project>/.scheherazade/workspace.json` lists the siblings the user chose:
 //! `{"siblings": [{"name": "server", "root": "../server"}]}`; `name` defaults to the directory
-//! name. Nothing of a sibling is copied or stored here: its index is opened read-only for the
-//! duration of one query. Every way a sibling can fail to take part is an explicit state, and
+//! name. Nothing of a sibling is copied or stored on disk here: its index is opened read-only, and
+//! what linking reads from it is kept in memory only until the sibling is indexed again (see
+//! `sibling_cache`). Every way a sibling can fail to take part is an explicit state, and
 //! `explore` / `analyze_impact` print it instead of leaving the links out silently.
 //!
 //! The file is per project and links are read from the listing project's side, so two projects
@@ -17,7 +18,10 @@ use sch_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+mod sibling_cache;
 
 pub const WORKSPACE_FILE: &str = "workspace.json";
 
@@ -58,7 +62,7 @@ pub struct Sibling {
     pub name: String,
     pub root: PathBuf,
     pub state: SiblingState,
-    data: Option<RepoData>,
+    data: Option<Arc<RepoData>>,
 }
 
 #[derive(Debug)]
@@ -166,7 +170,11 @@ impl Workspace {
     fn report(&self, local: &Store, local_name: &str) -> Result<CrossReport> {
         let mut repos =
             vec![RepoData::load(local_name, local).context("reading this project's index")?];
-        repos.extend(self.siblings.iter().filter_map(|s| s.data.clone()));
+        repos.extend(
+            self.siblings
+                .iter()
+                .filter_map(|s| s.data.as_deref().cloned()),
+        );
         Ok(cross_links(&repos))
     }
 }
@@ -240,20 +248,21 @@ fn read_sibling(
     name: &str,
     root: &Path,
     db: &Path,
-) -> std::result::Result<(SiblingState, RepoData), String> {
-    let store = open_read_only(db)?;
-    if let Some(table) = store
-        .missing_required_table()
-        .map_err(|e| format!("{e:#}"))?
-    {
-        return Err(format!(
-            "old index format (no {table} table); run `scheherazade index` in {}",
-            root.display()
-        ));
-    }
-    let state = sibling_state(&store).map_err(|e| format!("{e:#}"))?;
-    let data = RepoData::load(name, &store).map_err(|e| format!("{e:#}"))?;
-    Ok((state, data))
+) -> std::result::Result<(SiblingState, Arc<RepoData>), String> {
+    sibling_cache::CACHE.read(name, db, |store| {
+        if let Some(table) = store
+            .missing_required_table()
+            .map_err(|e| format!("{e:#}"))?
+        {
+            return Err(format!(
+                "old index format (no {table} table); run `scheherazade index` in {}",
+                root.display()
+            ));
+        }
+        let state = sibling_state(store).map_err(|e| format!("{e:#}"))?;
+        let data = RepoData::load(name, store).map_err(|e| format!("{e:#}"))?;
+        Ok((state, data))
+    })
 }
 
 /// The only way this module opens another project's index: no writes, no migration, and a
