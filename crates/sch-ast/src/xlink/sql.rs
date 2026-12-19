@@ -17,7 +17,7 @@ const IDENT: &str = r#"(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)"#;
 
 static CREATE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)\bcreate\s+(?:or\s+replace\s+)?(?:(?:global\s+|local\s+)?(?:temporary\s+|temp\s+)|unlogged\s+|external\s+)?table\s+(?:if\s+not\s+exists\s+)?({IDENT}(?:\s*\.\s*{IDENT})*)"
+        r"(?im)(?:^|;)\s*(create\s+(?:or\s+replace\s+)?(?:(?:global\s+|local\s+)?(?:temporary\s+|temp\s+)|unlogged\s+|external\s+)?table\s+(?:if\s+not\s+exists\s+)?({IDENT}(?:\s*\.\s*{IDENT})*))"
     ))
     .expect("static regex")
 });
@@ -42,8 +42,8 @@ pub(super) fn table_symbols(
     CREATE_TABLE
         .captures_iter(&masked)
         .filter_map(|c| {
-            let whole = c.get(0)?;
-            let name = clean_name(c.get(1)?.as_str());
+            let whole = c.get(1)?;
+            let name = clean_name(c.get(2)?.as_str());
             let line = line_at(source, whole.start());
             let signature = source[whole.start()..]
                 .lines()
@@ -97,6 +97,18 @@ mod tests {
                    CREATE FUNCTION f() RETURNS void AS $$ CREATE TABLE d (x int); $$;\n\
                    ALTER TABLE e ADD COLUMN y int;\n";
         assert_eq!(names(src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_statement_that_starts_with_create_table_defines_one() {
+        let src = "SELECT 'x'; CREATE TABLE a (x int);\n  create table b (x int);\nCOMMENT ON y IS 'z' -- create table c (x int)\nPREPARE p AS CREATE TABLE d (x int);\n";
+        assert_eq!(names(src), ["a", "b"]);
+    }
+
+    #[test]
+    fn mysql_backslash_escaped_quotes_do_not_hide_later_tables() {
+        let src = "INSERT INTO t VALUES ('Jax didn\\'t say', 'x');\nCREATE TABLE IF NOT EXISTS `late` (id int);\n";
+        assert_eq!(names(src), ["late"]);
     }
 
     #[test]

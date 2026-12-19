@@ -7,8 +7,10 @@ pub(crate) struct Syntax {
     pub block_comments: bool,
     /// Quote bytes that open a string literal to blank (none: strings are left alone).
     pub quotes: &'static [u8],
-    /// A backslash escapes the next byte inside a string; otherwise a doubled quote does (SQL).
+    /// A backslash escapes the next byte inside a string.
     pub backslash_escapes: bool,
+    /// A doubled quote inside a string is an escaped quote, not the end (SQL).
+    pub doubled_quote_escape: bool,
     /// `$tag$ ... $tag$` (PostgreSQL function bodies).
     pub dollar_quotes: bool,
     /// `""" ... """` block strings (GraphQL descriptions), blanked before ordinary strings.
@@ -19,7 +21,9 @@ pub(crate) const SQL: Syntax = Syntax {
     line_comments: &["--"],
     block_comments: true,
     quotes: b"'",
-    backslash_escapes: false,
+    // MySQL dumps escape a quote as `\'`; PostgreSQL strings seldom end in a backslash.
+    backslash_escapes: true,
+    doubled_quote_escape: true,
     dollar_quotes: true,
     triple_quotes: false,
 };
@@ -29,6 +33,7 @@ pub(crate) const PROTO: Syntax = Syntax {
     block_comments: true,
     quotes: b"\"'",
     backslash_escapes: true,
+    doubled_quote_escape: false,
     dollar_quotes: false,
     triple_quotes: false,
 };
@@ -39,6 +44,7 @@ pub(crate) const C_LIKE: Syntax = Syntax {
     block_comments: true,
     quotes: b"",
     backslash_escapes: false,
+    doubled_quote_escape: false,
     dollar_quotes: false,
     triple_quotes: false,
 };
@@ -49,6 +55,7 @@ pub(crate) const GRAPHQL: Syntax = Syntax {
     block_comments: false,
     quotes: b"\"",
     backslash_escapes: true,
+    doubled_quote_escape: false,
     dollar_quotes: false,
     triple_quotes: true,
 };
@@ -59,6 +66,7 @@ pub(crate) const HASH: Syntax = Syntax {
     block_comments: false,
     quotes: b"",
     backslash_escapes: false,
+    doubled_quote_escape: false,
     dollar_quotes: false,
     triple_quotes: false,
 };
@@ -103,7 +111,7 @@ pub(crate) fn mask(source: &str, syntax: &Syntax) -> String {
                     continue;
                 }
                 if bytes[j] == quote {
-                    if !syntax.backslash_escapes && bytes.get(j + 1) == Some(&quote) {
+                    if syntax.doubled_quote_escape && bytes.get(j + 1) == Some(&quote) {
                         j += 2;
                         continue;
                     }
@@ -174,6 +182,12 @@ mod tests {
             m.split_whitespace().collect::<Vec<_>>(),
             ["a", "b", "c", "e"]
         );
+    }
+
+    #[test]
+    fn sql_strings_honour_both_doubled_quotes_and_mysql_backslash_escapes() {
+        let m = mask("a 'it\\'s' b 'x''y' c", &SQL);
+        assert_eq!(m.split_whitespace().collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 
     #[test]
