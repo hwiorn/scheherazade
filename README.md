@@ -167,7 +167,28 @@ Each project keeps its own index. To see calls that cross repositories (an HTTP 
 {"siblings": [{"name": "orders-service", "root": "../orders-service"}]}
 ```
 
-`explore` and `analyze_impact` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only, and what linking reads from it is kept in memory only until the sibling is indexed again, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions. Treat `workspace.json` like code you run: its roots may be absolute or use `..`, so a committed file in a cloned repository can make `explore` read another indexed project on your machine (read-only) and print its symbol names; only keep a sibling whose project you trust. The siblings' contracts, facts, calls and routes are read once per sibling index and kept in memory (at most 16 siblings) until the sibling is written again; the first query after a re-index pays the read, whose cost grows with the sibling's size. This project's own side is still read on every call.
+`explore` and `analyze_impact` then print `cross-repo -> repo:path:line name` (this symbol depends on a sibling's) and `cross-repo <- ...` (a sibling's symbol depends on this one, so a change here can break it). Nothing of a sibling is copied or stored: its index is opened read-only, and what linking reads from it is kept in memory only until the sibling is indexed again, so a sibling that is re-indexed is picked up by the next query. A project without the file behaves exactly as before. A match that fits more than one repository stays unlinked and says why. A sibling that is missing, unreadable, stale, or whose index leaves its directory through a symlink is named in the answer instead of being left out silently. The file is per project: list each other to see links in both directions. The siblings' contracts, facts, calls and routes are read once per sibling index and kept in memory (at most 16 siblings) until the sibling is written again; the first query after a re-index pays the read, whose cost grows with the sibling's size. This project's own side is still read on every call.
+
+#### Which siblings may be linked (the allowlist)
+
+A sibling is opened only when its directory is allowed by a file in **your** configuration, not by the project:
+
+- Path: `$SCHEHERAZADE_WORKSPACE_ALLOW_FILE` if set, else `${XDG_CONFIG_HOME:-$HOME/.config}/scheherazade/allowed-roots.json`.
+- Form: `{"allowed_roots": ["/home/me/work", "/home/me/oss/auryn"]}`. Entries must be absolute and existing; others are ignored and named in the output.
+- Rule: the sibling's real path (symlinks and `..` resolved) must be one of the listed directories or inside one. Otherwise the sibling is `REJECTED`, its index is never opened, and the note says `allow it with: scheherazade workspace allow <dir>`. With no file, nothing is allowed. A file that cannot be read or parsed rejects every sibling, and says so.
+- A project without a `workspace.json` is unaffected and does not read the allowlist.
+
+Commands (none of them reads anything from a sibling's index):
+
+```
+scheherazade workspace allow <dir>    # add <dir> (stored as its real path); creates the file 0600 in a 0700 directory; repeating it changes nothing
+scheherazade workspace revoke <dir>   # remove it again
+scheherazade workspace list           # the allowlist path and entries, and for this project each listed sibling: allowed, REJECTED or MISSING
+```
+
+`allow` refuses `/`, your home directory and any directory above it, and anything that is not a directory: allow the folder that holds the projects you trust, not everything you own. `list --json` prints the same as JSON.
+
+**Changed since 0.4.0 (breaking).** In 0.4.0 every sibling in `workspace.json` was opened. A `workspace.json` committed in a cloned repository could therefore list another project of yours by absolute path or `..` and make `explore` and `analyze_impact` read its index (read-only) and print its symbol names into the agent's output. The project's own file can no longer grant itself that access. If you used a workspace with 0.4.0, run `scheherazade workspace allow <dir>` once for each directory that holds your sibling projects (for example `scheherazade workspace allow ~/work`); until then those siblings show as `REJECTED` with that exact command.
 
 ## Architecture
 
