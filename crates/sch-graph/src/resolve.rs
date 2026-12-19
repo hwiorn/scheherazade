@@ -138,11 +138,22 @@ struct RustLoc {
     /// The package directory (the one above `src`, `tests`, `examples` or `benches`): its
     /// integration tests and binaries reach its library by name, not by `crate::`.
     package_root: String,
+    /// Under the package's `src/` (its library and binaries), not an integration test,
+    /// example or bench, each of which is a crate of its own.
+    in_src: bool,
     crate_name: String,
     module: Vec<String>,
 }
 
 impl RustLoc {
+    /// Can code in `self` name an item of `cand` without a path or import that says so? Its
+    /// own crate, or the package's library and binaries (what an integration test reaches
+    /// through `use package::*`); never another integration test, which is a crate of its own.
+    fn reaches(&self, cand: &RustLoc) -> bool {
+        self.package_root == cand.package_root
+            && (self.crate_root == cand.crate_root || cand.in_src)
+    }
+
     fn of(path: &str) -> Self {
         let comps = components(path);
         let (crate_root, below): (String, Vec<&str>) =
@@ -157,8 +168,13 @@ impl RustLoc {
                 .iter()
                 .position(|c| matches!(*c, "tests" | "examples" | "benches"))
             {
+                // `tests/a.rs` and `tests/a/support.rs` are one crate, rooted at `tests/a`.
                 let end = (i + 2).min(comps.len());
-                (comps[..end].join("/"), comps[end..].to_vec())
+                let mut root = comps[..end.saturating_sub(1)].join("/");
+                if let Some(last) = comps.get(end.saturating_sub(1)) {
+                    root = format!("{root}/{}", stem(last));
+                }
+                (root, comps[end..].to_vec())
             } else {
                 (String::new(), comps.clone())
             };
@@ -188,6 +204,7 @@ impl RustLoc {
                     .position(|c| matches!(*c, "tests" | "examples" | "benches"))
             })
             .map_or(String::new(), |i| comps[..i].join("/"));
+        let in_src = comps.contains(&"src");
         let crate_name = package_root
             .rsplit('/')
             .next()
@@ -196,6 +213,7 @@ impl RustLoc {
         Self {
             crate_root,
             package_root,
+            in_src,
             crate_name,
             module,
         }
@@ -522,7 +540,7 @@ impl ResolutionIndex {
         let free = if Lang::of(&h.file_path) == Lang::Rust {
             let caller = self.loc(&h.file_path);
             free.into_iter()
-                .filter(|id| self.loc(self.file_of(*id)).package_root == caller.package_root)
+                .filter(|id| caller.reaches(&self.loc(self.file_of(*id))))
                 .collect()
         } else {
             free
@@ -550,7 +568,7 @@ impl ResolutionIndex {
             let caller = self.loc(&h.file_path);
             return all
                 .into_iter()
-                .filter(|id| self.loc(self.file_of(*id)).package_root == caller.package_root)
+                .filter(|id| caller.reaches(&self.loc(self.file_of(*id))))
                 .collect();
         }
         all
@@ -631,7 +649,7 @@ impl ResolutionIndex {
             .filter_map(|id| {
                 let cand = self.loc(self.file_of(id));
                 if module_qual.is_empty() {
-                    return (cand.package_root == caller.package_root).then_some((0, id));
+                    return caller.reaches(&cand).then_some((0, id));
                 }
                 let tier = rust_module_tier(module_qual, &cand, &caller).or_else(|| {
                     // `super::f` written inside an inline `mod tests { .. }` names the
@@ -680,7 +698,7 @@ impl ResolutionIndex {
             .filter(|id| {
                 let cand = self.loc(self.file_of(*id));
                 if crate_local {
-                    cand.package_root == caller.package_root
+                    caller.reaches(&cand)
                 } else {
                     !head.is_empty() && cand.crate_name == head
                 }

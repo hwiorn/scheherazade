@@ -454,7 +454,7 @@ fn route_hints_keep_their_own_encoding_and_never_bind_by_spec() {
 }
 
 #[test]
-fn a_bare_rust_name_of_another_file_stays_in_the_callers_crate() {
+fn a_bare_rust_name_of_another_file_stays_in_the_callers_package() {
     let syms = vec![
         func(1, "k/src/a.rs", "run", 1, 3),
         func(2, "j/src/b.rs", "helper", 1, 3),
@@ -465,4 +465,21 @@ fn a_bare_rust_name_of_another_file_stays_in_the_callers_crate() {
         dsts(&resolve(&syms, hint("k/src/a.rs", "run", "shared"))),
         vec![3]
     );
+}
+
+#[test]
+fn an_integration_test_reaches_the_library_but_not_another_integration_test() {
+    let syms = vec![
+        func(1, "k/tests/a.rs", "check", 1, 3),
+        func(2, "k/src/lib.rs", "api", 1, 3),
+        func(3, "k/tests/b.rs", "rig", 1, 3),
+        func(4, "k/tests/a/support.rs", "helper", 1, 3),
+    ];
+    let h = |dst: &str| hint("k/tests/a.rs", "check", dst);
+    assert_eq!(dsts(&resolve(&syms, h("api"))), vec![2]);
+    assert!(resolve(&syms, h("rig")).is_empty());
+    // The submodule directory of the same test crate is reachable.
+    assert_eq!(dsts(&resolve(&syms, h("helper"))), vec![4]);
+    // The library never calls into a test crate.
+    assert!(resolve(&syms, hint("k/src/lib.rs", "api", "rig")).is_empty());
 }
