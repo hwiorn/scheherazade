@@ -150,6 +150,9 @@ pub struct ExploreSymbol {
     pub body: String,
     /// `METHOD /path (file:line)` of each route bound to this symbol as handler.
     pub routes: Vec<String>,
+    /// Links into and out of the sibling repositories of a workspace, each line marked
+    /// `cross-repo`.
+    pub cross_repo: Vec<String>,
     /// `path:call_site_lines name` rows, `~` after the name for inferred and `?` for ambiguous edges.
     /// `None` when the caller asked for outgoing edges only.
     pub callers: Option<Vec<String>>,
@@ -170,6 +173,10 @@ fn relation_lines(sym: &ExploreSymbol) -> String {
     let mut out = String::new();
     for route in &sym.routes {
         out.push_str(&format!("route: {route}\n"));
+    }
+    for line in &sym.cross_repo {
+        out.push_str(line);
+        out.push('\n');
     }
     match &sym.callers {
         Some(callers) if callers.is_empty() => out.push_str("<- none\n"),
@@ -400,6 +407,7 @@ mod tests {
             end_line: line + body.lines().count() as u32,
             body: body.into(),
             routes: vec![],
+            cross_repo: vec![],
             callers: Some(vec![format!("src/c.rs:{line} caller_of_{name}")]),
             callees: vec![],
             tests: vec![],

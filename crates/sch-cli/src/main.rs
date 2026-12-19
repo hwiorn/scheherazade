@@ -9,6 +9,9 @@ mod text;
 mod tools;
 mod treesit;
 mod watcher;
+mod workspace;
+#[cfg(test)]
+mod workspace_e2e;
 #[cfg(test)]
 mod xlang_e2e;
 #[cfg(test)]

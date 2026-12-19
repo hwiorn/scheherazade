@@ -22,7 +22,7 @@ pub fn is_doc_full_mode() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn current_extraction_policy_version() -> &'static str {
+pub(crate) fn current_extraction_policy_version() -> &'static str {
     #[cfg(test)]
     if let Some(policy) = test_hooks::policy() {
         return policy;

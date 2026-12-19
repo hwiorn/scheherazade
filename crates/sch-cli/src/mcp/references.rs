@@ -9,6 +9,7 @@ use super::routes::handler_routes;
 use super::{McpServer, max_results_arg, note_snapshot_stale, with_banners};
 use crate::indexer::sync_index;
 use crate::text;
+use crate::workspace::CrossContext;
 use anyhow::Result;
 use sch_core::{SymbolRecord, detect_language, safe_resolve_path};
 use sch_graph::{Direction, GraphEngine};
@@ -219,6 +220,11 @@ impl McpServer {
         let unlinked = unlinked_rows(&ev.unlinked);
         if !unlinked.is_empty() {
             obj.insert("unlinked".into(), json!(unlinked));
+        }
+        if let Some(cross) =
+            CrossContext::for_query(&self.config, &store).and_then(|c| c.json_for(target.id))
+        {
+            obj.insert("cross_repo".into(), cross);
         }
         if ev.callers.is_empty() {
             obj.insert("note".into(), json!(EMPTY_CALLERS_CAVEAT));

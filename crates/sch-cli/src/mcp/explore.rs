@@ -16,6 +16,7 @@ use super::routes::{handler_ids, handler_routes, route_lines, routes_for_query};
 use super::{McpServer, NO_MATCH_PREFIX, note_snapshot_stale};
 use crate::indexer::sync_index;
 use crate::text::{self, ExploreSymbol};
+use crate::workspace::CrossContext;
 use anyhow::{Result, bail};
 use sch_core::{EdgeKind, FreshnessEnvelope, SymbolRecord};
 use sch_graph::{Direction, GraphEngine};
@@ -317,6 +318,7 @@ impl McpServer {
         let scan = answers::scan_for(&self.config.project_root, &store, &shown)?;
         let mut total_bytes = 0usize;
         let mut symbols = Vec::new();
+        let cross = CrossContext::for_query(&self.config, &store);
         for s in &shown {
             let rev = eng.file_rev(s.file_id).unwrap_or_default().to_string();
             let body = self.symbol_body(&store, s, &rev, tool, &mut freshness, &mut total_bytes)?;
@@ -349,6 +351,10 @@ impl McpServer {
                 } else {
                     Vec::new()
                 },
+                cross_repo: cross
+                    .as_ref()
+                    .map(|c| c.lines_for(s.id))
+                    .unwrap_or_default(),
                 callers,
                 callees,
                 tests: cut_rows(
@@ -363,8 +369,13 @@ impl McpServer {
             });
         }
 
+        let workspace_notes: String = cross
+            .iter()
+            .flat_map(|c| c.notes())
+            .map(|n| format!("{n}\n"))
+            .collect();
         let preface = format!(
-            "{}{route_text}",
+            "{}{workspace_notes}{route_text}",
             text::pending_banner(&freshness).unwrap_or_default()
         );
         let rendered = text::render_explore(query, &symbols, matches.len(), opts.budget, &preface);
