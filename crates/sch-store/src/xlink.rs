@@ -6,7 +6,7 @@ use super::Store;
 use anyhow::Result;
 use rusqlite::params;
 use sch_core::xlink::decode_fact;
-use sch_core::{EdgeKind, FileKind};
+use sch_core::{EdgeKind, FileKind, SymbolRecord};
 
 /// One side of a contract a symbol takes part in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,28 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// The contract definitions (`table`, `rpc`, `graphql_field`), the only symbols a fact is
+    /// ever paired with.
+    pub fn contract_symbols(&self) -> Result<Vec<SymbolRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.file_id, f.path, s.name, s.fqname, s.kind, s.signature,
+                    s.start_line, s.end_line, s.byte_start, s.byte_end, s.parent_id,
+                    s.is_test, s.deprioritize_weight
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.kind IN (?1, ?2, ?3)
+             ORDER BY f.path, s.start_line, s.id",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                sch_core::xlink::TABLE_KIND,
+                sch_core::xlink::RPC_KIND,
+                sch_core::xlink::GRAPHQL_FIELD_KIND,
+            ],
+            Self::map_symbol,
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Whether any file holds an `xlink_fact` hint or a contract definition symbol (`table`,

@@ -5,6 +5,7 @@ mod docs;
 mod hints;
 mod http_calls;
 mod routes;
+mod sibling;
 mod symbol_scan;
 mod xlink;
 pub use doc_refs::{DocRefStats, EXTRACTED as DOC_REF_EXTRACTED, INFERRED as DOC_REF_INFERRED};
@@ -14,6 +15,7 @@ pub use docs::{
 };
 pub use http_calls::HttpCallSite;
 pub use routes::{RouteBinding, RouteCounts, RouteRecord, RouteStatus};
+pub use sibling::IndexFreshness;
 pub use symbol_scan::SymbolText;
 pub use xlink::XlinkFact;
 

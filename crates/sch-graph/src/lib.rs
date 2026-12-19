@@ -1,3 +1,4 @@
+pub mod crossrepo;
 mod name_match;
 pub mod resolve;
 pub mod routes;
