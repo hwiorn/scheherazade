@@ -351,6 +351,17 @@ impl Store {
     /// Existing indexes skip the base schema, so the column is added here. Safe to run again, and
     /// safe when two processes open the index at once: the check and the change share one write
     /// transaction.
+    /// Set every file's extraction stamp to `policy`. A pass by a binary that does not know the
+    /// stamp column rewrites all rows under its own policy and leaves the stamps behind; once
+    /// that pass is recorded as complete, the stamps are void and must say so.
+    pub fn stamp_all_files(&self, policy: &str) -> Result<()> {
+        retry_busy(|| {
+            self.conn
+                .execute("UPDATE files SET extraction_policy = ?1", params![policy])
+        })?;
+        Ok(())
+    }
+
     fn migrate_file_extraction_policy(&self) -> Result<()> {
         retry_busy(|| {
             let tx =

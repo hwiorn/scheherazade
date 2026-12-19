@@ -540,6 +540,16 @@ fn run_sync(
     let started = std::time::Instant::now();
 
     let mut existing: HashMap<String, FileRecord> = HashMap::new();
+    let expected_policy = current_extraction_policy_version();
+    let recorded_policy = store.get_meta("extraction_policy_version")?;
+    let policy_mismatch = recorded_policy.as_deref() != Some(expected_policy);
+    if let Some(finished) = recorded_policy
+        .as_deref()
+        .filter(|p| !p.is_empty() && *p != expected_policy)
+    {
+        // Another policy ran to completion: its rows replaced ours whatever the stamps say.
+        store.stamp_all_files(finished)?;
+    }
     for f in store.list_files()? {
         existing.insert(f.path.clone(), f);
     }
@@ -561,9 +571,6 @@ fn run_sync(
             .collect(),
         _ => HashSet::new(),
     };
-    let expected_policy = current_extraction_policy_version();
-    let policy_mismatch =
-        store.get_meta("extraction_policy_version")?.as_deref() != Some(expected_policy);
     let force_backfill = store.needs_edge_hints_backfill()?;
     // A backfill rewrites every file and a policy change every file not yet converted, so a
     // scoped request widens to the whole tree.
@@ -1136,6 +1143,31 @@ mod tests {
         );
         assert!(!resumed.stale, "{:?}", resumed.stale_files);
         assert_eq!(sync_index_force(&cfg, &mut store).unwrap().synced_files, 0);
+    }
+
+    /// A binary that predates the stamp column re-extracts every file under its own policy and
+    /// leaves the stamps alone. Back on the newer binary the stamps still read "converted" while
+    /// the rows are not, so a finished pass by another policy must void them.
+    #[test]
+    fn a_pass_by_another_policy_voids_the_file_stamps() {
+        let files = resume_fixture();
+        let (_dir, cfg, mut store) = project_of(&files);
+        test_hooks::set_policy("new");
+        sync_index_force(&cfg, &mut store).unwrap();
+        store.set_meta("extraction_policy_version", "old").unwrap();
+        let again = sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(
+            again.synced_files,
+            files.len(),
+            "every file is extracted again, none is trusted on its stamp"
+        );
+        assert_eq!(
+            store
+                .get_meta("extraction_policy_version")
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
     }
 
     #[test]
