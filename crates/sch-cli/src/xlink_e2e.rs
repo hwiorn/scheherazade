@@ -2,7 +2,7 @@
 //! client and `.proto` service, GraphQL operation and schema, event publisher and subscriber)
 //! live in different files and languages, and check which edges the graph rebuild writes.
 
-use crate::indexer::sync_index_force;
+use crate::indexer::{sync_index_force, sync_paths};
 use sch_core::Config;
 use sch_store::Store;
 use std::fs;
@@ -521,4 +521,92 @@ fn events_published_and_subscribed_in_one_file_are_an_in_process_bus_and_do_not_
         "def test_a(bus)\n  bus.subscribe(\"a.b\")\nend\n\ndef test_b(bus)\n  bus.publish(\"a.b\", 1)\nend\n",
     )]);
     assert_eq!(pairs(&store, "event_link"), Vec::<(String, String)>::new());
+}
+
+// ---- indexes built before the contract links existed -----------------------------------------
+
+#[test]
+fn an_index_from_before_the_contract_links_gains_them_on_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, body) in [
+        DDL,
+        (
+            "app/models.py",
+            "class User(Base):\n    __tablename__ = \"users\"\n",
+        ),
+    ] {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let cfg = Config::for_project(dir.path());
+    let mut store = Store::open(&cfg.db_path).unwrap();
+    sync_index_force(&cfg, &mut store).unwrap();
+    assert_eq!(pairs(&store, "orm_map"), vec![pair("User", "users")]);
+
+    // What a previous release left behind: no facts, no table symbols, no edges, old policy.
+    store
+        .connection()
+        .execute_batch(
+            "DELETE FROM edges WHERE kind = 'orm_map';
+             DELETE FROM symbols WHERE kind = 'table';
+             DELETE FROM edge_hint_rows WHERE kind_id =
+                 (SELECT id FROM hint_names WHERE name = 'xlink_fact');
+             UPDATE files SET extraction_policy = '9:compact';
+             UPDATE sch_meta SET value = '9:compact' WHERE key = 'extraction_policy_version';",
+        )
+        .unwrap();
+    assert_eq!(pairs(&store, "orm_map"), Vec::<(String, String)>::new());
+
+    sync_index_force(&cfg, &mut store).unwrap();
+    assert_eq!(pairs(&store, "orm_map"), vec![pair("User", "users")]);
+}
+
+#[test]
+fn an_incremental_sync_keeps_links_and_follows_an_edit_of_either_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |rel: &str, body: &str| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write(DDL.0, DDL.1);
+    write(
+        "app/models.py",
+        "class User(Base):\n    __tablename__ = \"users\"\n",
+    );
+    write("app/util.py", "def helper():\n    return 1\n");
+    let cfg = Config::for_project(dir.path());
+    let mut store = Store::open(&cfg.db_path).unwrap();
+    sync_index_force(&cfg, &mut store).unwrap();
+    assert_eq!(pairs(&store, "orm_map"), vec![pair("User", "users")]);
+
+    write(
+        "app/util.py",
+        "def helper():\n    return 2\n\ndef extra():\n    pass\n",
+    );
+    sync_paths(&cfg, &mut store, &["app/util.py".to_string()]).unwrap();
+    assert_eq!(
+        pairs(&store, "orm_map"),
+        vec![pair("User", "users")],
+        "editing an unrelated file must not drop the link"
+    );
+
+    write(
+        "app/models.py",
+        "class User(Base):\n    __tablename__ = \"orders\"\n",
+    );
+    sync_paths(&cfg, &mut store, &["app/models.py".to_string()]).unwrap();
+    assert_eq!(pairs(&store, "orm_map"), vec![pair("User", "orders")]);
+
+    write(
+        DDL.0,
+        "CREATE TABLE users (id INTEGER);\nCREATE TABLE ledger (id INTEGER);\n",
+    );
+    sync_paths(&cfg, &mut store, &[DDL.0.to_string()]).unwrap();
+    assert_eq!(
+        pairs(&store, "orm_map"),
+        Vec::<(String, String)>::new(),
+        "dropping the table from the DDL removes the link"
+    );
 }
