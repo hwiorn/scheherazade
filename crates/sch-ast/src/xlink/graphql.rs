@@ -50,6 +50,10 @@ fn root_for_keyword(word: &str) -> Option<&'static str> {
     }
 }
 
+static OPERATION_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(query|mutation|subscription|fragment)\b"));
+static FRAGMENT_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^fragment\s+([A-Za-z_]\w*)\s+on\s+([A-Za-z_]\w*)"));
 static TYPE_HEAD: LazyLock<Regex> =
     LazyLock::new(|| re(r"\b(?:extend\s+)?(?:type|interface)\s+([A-Za-z_]\w*)"));
 static DEF_WORD: LazyLock<Regex> = LazyLock::new(|| {
@@ -269,17 +273,15 @@ fn operation_root_fields(text: &str) -> Vec<(&'static str, String)> {
         ));
         i = close + 1;
     }
-    let head = re(r"^(query|mutation|subscription|fragment)\b");
-    let frag = re(r"^fragment\s+([A-Za-z_]\w*)\s+on\s+([A-Za-z_]\w*)");
     let mut fragments = Fragments::new();
     for (header, body) in &defs {
-        if let Some(c) = frag.captures(header) {
+        if let Some(c) = FRAGMENT_HEAD.captures(header) {
             fragments.insert(c[1].to_string(), (c[2].to_string(), body.clone()));
         }
     }
     let mut out: Vec<(&'static str, String)> = Vec::new();
     for (header, body) in &defs {
-        let root = match head.captures(header) {
+        let root = match OPERATION_HEAD.captures(header) {
             Some(c) if &c[1] == "fragment" => continue,
             Some(c) => root_for_keyword(&c[1]),
             None if header.is_empty() => Some("Query"),
@@ -773,6 +775,33 @@ mod tests {
             "other".into(),
             vec![FAMILY_GRAPHQL_OP.into(), "Mutation".into(), "m".into()]
         )));
+    }
+
+    /// 500 documents in 500 functions of one file each reach their own function, whatever the
+    /// per-document work costs.
+    #[test]
+    fn a_file_with_many_documents_gives_each_function_its_own_fact() {
+        let mut ts = String::from("import { gql } from 'x/graphql';\n");
+        for i in 0..500 {
+            ts.push_str(&format!(
+                "function f{i}() {{ return gql`query {{ field{i} }}`; }}\n"
+            ));
+        }
+        let found = hints("typescript", "a.ts", &ts);
+        assert_eq!(found.len(), 500);
+        for i in 0..500 {
+            assert!(
+                found.contains(&(
+                    format!("f{i}"),
+                    vec![
+                        FAMILY_GRAPHQL_OP.into(),
+                        "Query".into(),
+                        format!("field{i}")
+                    ]
+                )),
+                "f{i} lost its fact"
+            );
+        }
     }
 
     #[test]
