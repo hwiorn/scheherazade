@@ -1,9 +1,8 @@
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use sch_core::{
-    Config, DocLine, FileKind, FileRecord, FileStat, FreshnessEnvelope,
-    compute_blake3, compute_rev, detect_language, safe_resolve_path, stat_file,
-    try_acquire_named_lock,
+    Config, DocLine, FileKind, FileRecord, FileStat, FreshnessEnvelope, compute_blake3,
+    compute_rev, detect_language, safe_resolve_path, stat_file, try_acquire_named_lock,
 };
 use sch_graph::GraphEngine;
 use sch_graph::resolve::ResolutionIndex;
@@ -1386,7 +1385,10 @@ mod tests {
     fn qualified_call_fixture() -> Vec<(&'static str, &'static str)> {
         vec![
             // The reported shape: one crate checked out twice, each copy calls its own module.
-            ("a/omnia-bin/src/lib.rs", "pub mod policy;\npub mod manager;\n"),
+            (
+                "a/omnia-bin/src/lib.rs",
+                "pub mod policy;\npub mod manager;\n",
+            ),
             (
                 "a/omnia-bin/src/policy.rs",
                 "pub fn validate(root: &str) -> u8 { 1 }\npub fn other() {}\n",
@@ -1395,8 +1397,14 @@ mod tests {
                 "a/omnia-bin/src/manager.rs",
                 "use crate::policy::other as renamed;\npub fn digest() { crate::policy::validate(\"x\"); renamed(); std::fs::read(\"p\"); }\n",
             ),
-            ("b/omnia-bin/src/lib.rs", "pub mod policy;\npub mod manager;\n"),
-            ("b/omnia-bin/src/policy.rs", "pub fn validate(root: &str) -> u8 { 1 }\n"),
+            (
+                "b/omnia-bin/src/lib.rs",
+                "pub mod policy;\npub mod manager;\n",
+            ),
+            (
+                "b/omnia-bin/src/policy.rs",
+                "pub fn validate(root: &str) -> u8 { 1 }\n",
+            ),
             (
                 "b/omnia-bin/src/manager.rs",
                 "pub fn digest() { crate::policy::validate(\"y\"); }\n",
@@ -1428,20 +1436,50 @@ mod tests {
         catch_up(&cfg, &mut store).unwrap();
 
         let only = |src: &str, dst: &str| {
-            let got: Vec<String> = callees_of(&store, src).into_iter().map(|(d, _)| d).collect();
-            assert!(got.iter().any(|d| d == dst), "{src} -> {dst} missing in {got:?}");
+            let got: Vec<String> = callees_of(&store, src)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect();
+            assert!(
+                got.iter().any(|d| d == dst),
+                "{src} -> {dst} missing in {got:?}"
+            );
         };
         let never = |src: &str, dst: &str| {
-            let got: Vec<String> = callees_of(&store, src).into_iter().map(|(d, _)| d).collect();
-            assert!(!got.iter().any(|d| d == dst), "{src} -> {dst} must not exist: {got:?}");
+            let got: Vec<String> = callees_of(&store, src)
+                .into_iter()
+                .map(|(d, _)| d)
+                .collect();
+            assert!(
+                !got.iter().any(|d| d == dst),
+                "{src} -> {dst} must not exist: {got:?}"
+            );
         };
         // Rust: the copy in the caller's crate, through a path and through a `use` alias.
-        only("a/omnia-bin/src/manager.rs::digest", "a/omnia-bin/src/policy.rs::validate");
-        only("a/omnia-bin/src/manager.rs::digest", "a/omnia-bin/src/policy.rs::other");
-        only("b/omnia-bin/src/manager.rs::digest", "b/omnia-bin/src/policy.rs::validate");
-        never("a/omnia-bin/src/manager.rs::digest", "b/omnia-bin/src/policy.rs::validate");
-        never("b/omnia-bin/src/manager.rs::digest", "a/omnia-bin/src/policy.rs::validate");
-        never("a/omnia-bin/src/manager.rs::digest", "a/omnia-bin/src/fs.rs::read");
+        only(
+            "a/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/policy.rs::validate",
+        );
+        only(
+            "a/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/policy.rs::other",
+        );
+        only(
+            "b/omnia-bin/src/manager.rs::digest",
+            "b/omnia-bin/src/policy.rs::validate",
+        );
+        never(
+            "a/omnia-bin/src/manager.rs::digest",
+            "b/omnia-bin/src/policy.rs::validate",
+        );
+        never(
+            "b/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/policy.rs::validate",
+        );
+        never(
+            "a/omnia-bin/src/manager.rs::digest",
+            "a/omnia-bin/src/fs.rs::read",
+        );
         // Rust: `Self::f`, `self.f` and `Type::f` bind the enclosing type, never the other type.
         only("a/omnia-bin/src/ty.rs::new", "a/omnia-bin/src/ty.rs::build");
         only("a/omnia-bin/src/ty.rs::run", "a/omnia-bin/src/ty.rs::step");
