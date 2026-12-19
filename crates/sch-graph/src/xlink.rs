@@ -519,8 +519,10 @@ fn link_graphql(syms: &[SymbolRecord], facts: &[XlinkFact]) -> Vec<Outcome> {
 /// Port of Auryn's events seam (`packages/events/.../stitch.py` L313-340): publisher and
 /// subscriber meet on the literal topic name, one subscriber to every publisher of it. The edge
 /// runs subscriber -> publisher, like a call from the dependent to what it depends on, so an
-/// impact query on a publisher reaches its subscribers. Auryn has no limit on the fan-out; a
-/// topic past [`EVENT_MAX_FANOUT`] on either side stays unlinked here.
+/// impact query on a publisher reaches its subscribers. Two differences from Auryn, both found
+/// by running it on real code: a publisher and subscriber in the same file are not linked (an
+/// in-process bus and the tests of it publish and subscribe side by side, which says nothing
+/// about two components), and a topic past [`EVENT_MAX_FANOUT`] on either side stays unlinked.
 fn link_events(facts: &[XlinkFact]) -> Vec<Outcome> {
     let mut by_topic: BTreeMap<&str, (Vec<&XlinkFact>, Vec<&XlinkFact>)> = BTreeMap::new();
     for f in facts {
@@ -559,7 +561,7 @@ fn link_events(facts: &[XlinkFact]) -> Vec<Outcome> {
             }
             let edges: Vec<EdgeRecord> = pubs
                 .iter()
-                .filter(|p| p.src_symbol_id != sub.src_symbol_id)
+                .filter(|p| p.file_path != sub.file_path)
                 .map(|p| {
                     edge(
                         sub.src_symbol_id,
@@ -829,11 +831,13 @@ mod tests {
     }
 
     fn evt(id: i64, name: &str, family: &str, topic: &str) -> XlinkFact {
-        fact(id, name, family, &[topic])
+        let mut f = fact(id, name, family, &[topic]);
+        f.file_path = format!("file{id}.py");
+        f
     }
 
     #[test]
-    fn events_link_each_subscriber_to_every_publisher_of_the_topic_but_not_itself() {
+    fn events_link_each_subscriber_to_every_publisher_of_the_topic_in_another_file() {
         let facts = [
             evt(1, "pub_a", FAMILY_EVENT_PUBLISH, "t"),
             evt(2, "pub_b", FAMILY_EVENT_PUBLISH, "t"),
@@ -860,5 +864,14 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].status, LinkStatus::Ambiguous);
         assert!(out[0].edges.is_empty());
+    }
+
+    #[test]
+    fn events_in_one_file_are_an_in_process_bus_and_stay_unlinked() {
+        let mut p = evt(1, "pub", FAMILY_EVENT_PUBLISH, "t");
+        let mut s = evt(2, "sub", FAMILY_EVENT_SUBSCRIBE, "t");
+        p.file_path = "same.rb".into();
+        s.file_path = "same.rb".into();
+        assert!(link_events(&[p, s]).is_empty());
     }
 }

@@ -10,7 +10,7 @@ use sch_store::Store;
 use std::path::Path;
 
 /// Edge kinds accepted by the `edge_types` argument, in the order they are listed in errors.
-const EDGE_KIND_NAMES: [(&str, EdgeKind); 7] = [
+const EDGE_KIND_NAMES: [(&str, EdgeKind); 12] = [
     ("calls", EdgeKind::Calls),
     ("imports", EdgeKind::Imports),
     ("implements", EdgeKind::Implements),
@@ -18,6 +18,11 @@ const EDGE_KIND_NAMES: [(&str, EdgeKind); 7] = [
     ("route", EdgeKind::Route),
     ("ipc", EdgeKind::Ipc),
     ("doc_ref", EdgeKind::DocRef),
+    ("http_call", EdgeKind::HttpCall),
+    ("orm_map", EdgeKind::OrmMap),
+    ("grpc_link", EdgeKind::GrpcLink),
+    ("graphql_link", EdgeKind::GraphqlLink),
+    ("event_link", EdgeKind::EventLink),
 ];
 
 /// Parse a comma-separated `edge_types` value; blank or absent means every kind (an empty list).
@@ -313,6 +318,20 @@ mod tests {
         assert!(
             err.contains("teleports") && err.contains("doc_ref"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn cross_language_edge_kinds_are_accepted_by_name() {
+        assert_eq!(
+            parse_edge_kinds(Some("http_call,orm_map,grpc_link,graphql_link,event_link")).unwrap(),
+            [
+                EdgeKind::HttpCall,
+                EdgeKind::OrmMap,
+                EdgeKind::GrpcLink,
+                EdgeKind::GraphqlLink,
+                EdgeKind::EventLink
+            ]
         );
     }
 

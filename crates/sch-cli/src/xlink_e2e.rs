@@ -513,3 +513,12 @@ fn events_topic_with_too_many_publishers_is_ambiguous_and_stays_unlinked() {
     let (_dir, store) = indexed(&refs);
     assert_eq!(pairs(&store, "event_link"), Vec::<(String, String)>::new());
 }
+
+#[test]
+fn events_published_and_subscribed_in_one_file_are_an_in_process_bus_and_do_not_link() {
+    let (_dir, store) = indexed(&[(
+        "bus/bus_test.rb",
+        "def test_a(bus)\n  bus.subscribe(\"a.b\")\nend\n\ndef test_b(bus)\n  bus.publish(\"a.b\", 1)\nend\n",
+    )]);
+    assert_eq!(pairs(&store, "event_link"), Vec::<(String, String)>::new());
+}
