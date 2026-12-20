@@ -182,7 +182,7 @@ fn canary_fingerprint<'a>(words: impl Fn(&'a str) -> Vec<&'a str>) -> String {
     let mut hash: u32 = 0x811c_9dc5;
     for text in CANARY_TEXTS {
         for word in words(text) {
-            for byte in word.bytes().chain([b' ']) {
+            for byte in word.bytes().chain(*b" ") {
                 hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
             }
         }
