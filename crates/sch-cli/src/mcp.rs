@@ -2182,6 +2182,51 @@ mod tests {
         assert!(!by_id.contains("docs fallback"), "{by_id}");
     }
 
+    async fn project_with_docs(files: &[(&str, &str)]) -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let srv = McpServer::new(Config::for_project(dir.path()))
+            .await
+            .unwrap();
+        (dir, srv)
+    }
+
+    #[tokio::test]
+    async fn explore_fallback_ignores_a_section_that_has_only_one_word_of_a_typo() {
+        let (_dir, srv) =
+            project_with_docs(&[("notes.md", "# Args\nThe args are parsed here.\n")]).await;
+        let typo = call_text(&srv, "explore", json!({"query":"valdiate_args"})).await;
+        assert!(
+            typo.starts_with("no symbols match \"valdiate_args\""),
+            "{typo}"
+        );
+        assert!(!typo.contains("docs fallback"), "{typo}");
+        let camel = call_text(&srv, "explore", json!({"query":"argsParse"})).await;
+        assert!(
+            camel.contains("docs fallback"),
+            "the identifier words are all there: {camel}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_fallback_matches_a_korean_phrase_and_refuses_a_half_match() {
+        let (_dir, srv) =
+            project_with_docs(&[("ko.md", "# 수도\n서울은 한국의 수도입니다.\n")]).await;
+        let hit = call_text(&srv, "explore", json!({"query":"한국의 수도"})).await;
+        assert!(hit.contains("docs fallback"), "{hit}");
+        assert!(
+            hit.contains("ko.md:2 (수도) 서울은 한국의 수도입니다."),
+            "{hit}"
+        );
+        let half = call_text(&srv, "explore", json!({"query":"한국의 대통령"})).await;
+        assert!(half.starts_with("no symbols match"), "{half}");
+        assert!(!half.contains("docs fallback"), "{half}");
+    }
+
     #[tokio::test]
     async fn explore_fallback_respects_the_budget_and_never_replaces_a_symbol_match() {
         let (_dir, srv) = documented_server().await;

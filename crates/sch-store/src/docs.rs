@@ -643,6 +643,16 @@ impl Store {
             .collect())
     }
 
+    /// The own text of a section (its subsections excluded), as the full-text index holds it;
+    /// `None` for an id that names no section.
+    pub fn doc_section_text(&self, section_id: i64) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT text FROM doc_sections WHERE id = ?1")?;
+        let mut rows = stmt.query_map(params![section_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// Sections that cite `symbol_id`, best evidence first.
     pub fn docs_for_symbol(&self, symbol_id: i64, limit: usize) -> Result<Vec<DocCitation>> {
         let mut stmt = self.conn.prepare_cached(
@@ -754,6 +764,30 @@ mod tests {
         put_doc(&mut s, "a.md", "# T\nbody\n");
         assert!(s.search_doc_sections("?! \"*", 5).unwrap().is_empty());
         assert!(s.search_doc_sections("zzzabsent", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sections_own_text_is_read_whole_and_a_missing_id_is_none() {
+        let mut s = store();
+        let body = "한국어 🎨 e\u{301}tude. ".repeat(3_000);
+        put_doc(
+            &mut s,
+            "d.md",
+            &format!("# Top\n{body}\n## Sub\nchild text\n"),
+        );
+        let id: i64 = s
+            .conn
+            .query_row("SELECT id FROM doc_sections WHERE title = 'Top'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let text = s.doc_section_text(id).unwrap().unwrap();
+        assert!(text.contains(body.trim_end()), "the whole own text");
+        assert!(
+            !text.contains("child text"),
+            "the subsection is not part of it"
+        );
+        assert_eq!(s.doc_section_text(id + 1000).unwrap(), None);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 use super::DOC_OVERFLOW_PROBE as OVERFLOW_PROBE;
 use crate::text;
 use anyhow::Result;
+use sch_docs::scripts::script_units;
 use sch_docs::tokens::query_terms;
 use sch_store::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, Store,
@@ -35,8 +36,14 @@ const EXPAND_HUB_LIMIT: usize = 12;
 const FALLBACK_SECTIONS: usize = 2;
 /// Hits read to find that many that cover the query.
 const FALLBACK_PROBE: usize = 8;
-/// Section text read to check a hit against the query's terms.
-const COVERAGE_CHARS: usize = 20_000;
+/// A Latin term shorter than this never counts toward coverage (`id`, `db`, `of`).
+const COVERAGE_MIN_CHARS: usize = 3;
+/// English function words: ordinary in a phrase, so a match on one says nothing about the topic.
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "are", "how", "what", "where", "why", "who", "when", "which", "does",
+    "this", "that", "with", "from", "you", "can", "not", "was", "has", "have", "into", "your",
+    "its",
+];
 const FALLBACK_LABEL: &str = "docs fallback: closest document sections, no symbol matched\n";
 const RELATED_LABEL: &str = "related: other sections citing the same symbols as the hits above\n";
 const SNAPSHOT_CAVEAT: &str = "note: documents reflect the indexed snapshot and may be stale\n";
@@ -269,11 +276,33 @@ fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Resu
     Ok(DocsAnswer { body, truncated })
 }
 
+/// Whether a section covers a query: of the terms that carry meaning, a strict majority occurs in
+/// its heading path or own text. The full-text query ORs its terms and matches prefixes, so a hit
+/// on one stray word (`args` for `valdiate_args`) is not an answer. A script term (a bigram of
+/// Han, Kana, Hangul or Thai) counts when its characters occur in the lowercased section, as the
+/// index matches it; any other term must start a word of the section (`get` finds `getter` and not
+/// `target`), and a stop word or a term under `COVERAGE_MIN_CHARS` characters is not counted at
+/// all. With nothing left to count the section does not cover the query.
+fn covers_query(terms: &[String], heading_path: &str, text: &str) -> bool {
+    let haystack = format!("{heading_path}\n{text}").to_lowercase();
+    let words: HashSet<String> = query_terms(&haystack, 1).into_iter().collect();
+    let (mut counted, mut found) = (0usize, 0usize);
+    for term in terms {
+        if script_units(term).is_some() {
+            counted += 1;
+            found += usize::from(haystack.contains(term.as_str()));
+        } else if term.chars().count() >= COVERAGE_MIN_CHARS && !STOP_WORDS.contains(&term.as_str())
+        {
+            counted += 1;
+            found += usize::from(words.iter().any(|w| w.starts_with(term.as_str())));
+        }
+    }
+    counted > 0 && found * 2 > counted
+}
+
 /// The `explore` fallback: the best section or two for `query` with their linked symbols, labelled
-/// as documentation and not as a symbol match. A hit counts only when at least half of the
-/// query's distinct terms occur in its heading path or text: the full-text query ORs its terms and
-/// matches prefixes, so a stray word (`args` in `valdiate_args`) would otherwise put an unrelated
-/// section under a query that has no answer. Empty when no section qualifies.
+/// as documentation and not as a symbol match, and only sections that `covers_query`. Empty when
+/// no section qualifies.
 pub(super) fn fallback_rows(store: &Store, query: &str) -> Result<String> {
     let terms = query_terms(query, 1);
     if terms.is_empty() {
@@ -284,17 +313,10 @@ pub(super) fn fallback_rows(store: &Store, query: &str) -> Result<String> {
         if chosen.len() == FALLBACK_SECTIONS {
             break;
         }
-        let SectionLookup::Found(section) =
-            store.get_doc_section(&hit.section_id.to_string(), COVERAGE_CHARS)?
-        else {
+        let Some(text) = store.doc_section_text(hit.section_id)? else {
             continue;
         };
-        let haystack = format!("{}\n{}", hit.heading_path, section.text).to_lowercase();
-        let covered = terms
-            .iter()
-            .filter(|t| haystack.contains(t.as_str()))
-            .count();
-        if covered > 0 && covered * 2 >= terms.len() {
+        if covers_query(&terms, &hit.heading_path, &text) {
             chosen.push(hit);
         }
     }
@@ -669,6 +691,88 @@ mod tests {
         }
         let sec = ask(&s, json!({"section": "Rendering", "expand": 3}));
         assert!(sec.body.starts_with("Section: Rendering"), "{}", sec.body);
+    }
+
+    /// The fallback rows for `query` over one document, as text.
+    fn fallback(md: &str, query: &str) -> String {
+        let mut s = Store::open_in_memory().unwrap();
+        s.commit_file_batch(&[], &[doc("d.md", md)], "").unwrap();
+        fallback_rows(&s, query).unwrap()
+    }
+
+    #[test]
+    fn a_fallback_needs_a_strict_majority_so_one_stray_word_of_a_typo_is_not_an_answer() {
+        // `valdiate_args` is the terms valdiate and args: one of two is not a majority.
+        assert_eq!(
+            fallback("# Notes\nThe args are parsed here.\n", "valdiate_args"),
+            ""
+        );
+        assert_eq!(fallback("# Notes\nvaldiate only.\n", "valdiate_args"), "");
+        assert!(!fallback("# Notes\nvaldiate the args.\n", "valdiate_args").is_empty());
+        // camelCase: fetchuserprofle, fetch, user, profle; fetch and user are half, not a majority.
+        assert_eq!(
+            fallback("# Fetch\nFetch the user list.\n", "fetchUserProfle"),
+            ""
+        );
+        assert!(
+            !fallback(
+                "# Fetch\nFetch the user profile here.\n",
+                "fetchUserProfile"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_majority_boundary_is_two_of_two_and_two_of_three() {
+        assert_eq!(fallback("# T\nalpha only here.\n", "alpha beta"), "");
+        assert!(!fallback("# T\nalpha and beta here.\n", "alpha beta").is_empty());
+        assert_eq!(fallback("# T\nalpha only here.\n", "alpha beta gamma"), "");
+        assert!(!fallback("# T\nalpha and beta here.\n", "alpha beta gamma").is_empty());
+        assert_eq!(fallback("# T\nalpha here.\n", "alpha beta gamma delta"), "");
+        assert!(!fallback("# T\nalpha beta gamma here.\n", "alpha beta gamma delta").is_empty());
+    }
+
+    #[test]
+    fn a_term_must_start_a_word_of_the_section_and_stop_words_and_short_terms_do_not_count() {
+        assert_eq!(fallback("# T\nThe target is hit.\n", "get"), "");
+        // `value` finds the section; `get` sits inside `target` and is not a word of it.
+        assert_eq!(fallback("# T\nThe target value.\n", "get value"), "");
+        assert!(!fallback("# T\nGet the target value.\n", "get value").is_empty());
+        assert!(!fallback("# T\nGet the value.\n", "get").is_empty());
+        assert!(!fallback("# T\nRendering is slow.\n", "render").is_empty());
+        assert_eq!(fallback("# T\nthe quick fox\n", "the"), "");
+        assert_eq!(fallback("# T\nsee db now\n", "db"), "");
+        assert_eq!(
+            fallback("# T\nthe args of it\n", "the args of valdiate"),
+            "",
+            "the and of are not terms: args is one of two"
+        );
+        assert!(!fallback("# T\nthe args of valdiate\n", "the args of valdiate").is_empty());
+    }
+
+    #[test]
+    fn an_identifier_query_is_covered_by_the_words_of_the_section() {
+        assert!(!fallback("# T\nGet the user name here.\n", "getUserName").is_empty());
+    }
+
+    #[test]
+    fn a_fallback_for_cjk_text_matches_character_bigrams_by_majority() {
+        let md = "# 수도\n서울은 한국의 수도입니다.\n";
+        assert!(!fallback(md, "한국의 수도").is_empty());
+        assert_eq!(fallback(md, "한국의 대통령"), "");
+        let zh = "# 首都\n东京是日本的首都。\n";
+        assert!(!fallback(zh, "东京是日本").is_empty());
+        assert_eq!(fallback(zh, "东京是美国"), "");
+        let th = "# เมือง\nกรุงเทพเป็นเมืองหลวง\n";
+        assert!(!fallback(th, "กรุงเทพ").is_empty());
+    }
+
+    #[test]
+    fn the_whole_own_text_of_a_long_section_is_checked_not_a_prefix() {
+        let filler = "lorem ipsum dolor sit amet ".repeat(2_000);
+        let md = format!("# Long\n{filler}\nzebraquux kangarooflux at the very end\n");
+        assert!(!fallback(&md, "zebraquux kangarooflux").is_empty());
     }
 
     #[test]
