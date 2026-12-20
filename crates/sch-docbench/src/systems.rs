@@ -14,6 +14,7 @@ use sch_store::{DocFileBatchItem, Store};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug)]
 pub struct Doc {
     pub id: String,
     pub title: String,

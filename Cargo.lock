@@ -2021,6 +2021,7 @@ dependencies = [
  "rusqlite",
  "sch-core",
  "sch-docs",
+ "sch-docs-eval",
  "sch-store",
  "serde_json",
  "tempfile",
