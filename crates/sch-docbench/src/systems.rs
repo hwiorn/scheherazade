@@ -350,6 +350,25 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_system_cannot_find_cjk_words_inside_running_text() {
+        let docs = [
+            doc("zh1", "地理", "东京是日本的首都"),
+            doc("ja1", "地理", "東京は日本の首都です"),
+            doc("th1", "ภูมิศาสตร์", "กรุงเทพเป็นเมืองหลวงของประเทศไทย"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let idx = StoreIndex::build(dir.path(), &docs).unwrap();
+        for q in ["首都", "日本", "เมืองหลวง", "ประเทศไทย"] {
+            assert!(idx.search(q, 10).unwrap().is_empty(), "A unexpectedly found {q}");
+        }
+        // Prefix matching rescues only a word that starts the run.
+        assert_eq!(idx.search("东京", 10).unwrap(), vec![0]);
+        assert_eq!(idx.search("東京", 10).unwrap(), vec![1]);
+        // The whole unsegmented run is the only thing that matches.
+        assert_eq!(idx.search("东京是日本的首都", 10).unwrap(), vec![0]);
+    }
+
+    #[test]
     fn fusion_ranks_a_passage_found_by_both_lists_first() {
         let fused = fuse(&[&[1, 2, 3], &[3, 2, 9]], 5);
         assert_eq!(fused[0], 3);
