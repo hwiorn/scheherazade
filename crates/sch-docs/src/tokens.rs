@@ -9,7 +9,7 @@
 //! vowel signs, Devanagari matras, Russian stress marks) stay inside their word; the query-side
 //! split here ([`crate::scripts::split_terms`] with marks kept) must agree with it.
 
-use crate::scripts::{script_units, split_terms};
+use crate::scripts::{Scripts, bigram_runs, script_units, split_terms};
 use crate::segment::bigram_and_word_runs;
 use std::collections::HashSet;
 
@@ -133,17 +133,32 @@ fn split_segment(segment: &str, words: &mut Vec<String>) {
 }
 
 /// The terms of a free-text query: bigrammed (and for Han/Kana/Thai also cut into words) where the
-/// text is Han/Kana/Hangul/Thai, identifiers
-/// expanded, split where the index tokenizer splits (combining marks stay inside words),
-/// lowercased, deduplicated, keeping only terms of at least `min_chars` characters. A query of
-/// those scripts yields one term per character, and every term costs the database a posting list
-/// (about 0.2 ms each on a 2,000-section index), so only the first `MAX_SCRIPT_TERMS` distinct
-/// script terms are kept, in query order. Other terms are not capped.
+/// text is Han/Kana/Hangul/Thai, identifiers expanded, split where the index tokenizer splits
+/// (combining marks stay inside words), lowercased, deduplicated, keeping only terms of at least
+/// `min_chars` characters. A query of those scripts yields one term per character, and every term
+/// costs the database a posting list (about 0.2 ms each on a 2,000-section index), so only the
+/// first `MAX_SCRIPT_TERMS` distinct script terms (bigrams and words together) are kept, in query
+/// order. Other terms are not capped.
 pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
+    distinct_terms(&prepare(text), min_chars)
+}
+
+/// [`query_terms`] without the ICU words: the identifiers and the bigrams only. For a caller that
+/// checks a query against a text by characters (the `explore` document fallback counts the
+/// terms found in a section), where a word repeats evidence its bigrams already give and a
+/// one-character word, a Chinese particle such as `是`, would count as a match of its own.
+pub fn coverage_terms(text: &str, min_chars: usize) -> Vec<String> {
+    distinct_terms(
+        &expand_identifiers(&bigram_runs(text, Scripts::CjkThai)),
+        min_chars,
+    )
+}
+
+fn distinct_terms(prepared: &str, min_chars: usize) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut script_terms = 0;
-    for term in split_terms(&prepare(text), true) {
+    for term in split_terms(prepared, true) {
         if term.chars().count() < min_chars || !seen.insert(term.clone()) {
             continue;
         }
@@ -193,7 +208,6 @@ pub fn fts_match_query(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scripts::{Scripts, bigram_runs};
 
     #[test]
     fn camel_acronym_snake_kebab_and_paths_split_and_keep_the_original() {
@@ -271,6 +285,29 @@ mod tests {
         let kana = query_terms("日本のテキスト", 1);
         assert_eq!(kana[..6], ["日本", "本の", "のテ", "テキ", "キス", "スト"]);
         assert!(kana.contains(&"テキスト".to_string()), "{kana:?}");
+    }
+
+    #[test]
+    fn coverage_terms_are_the_query_terms_without_the_words() {
+        assert_eq!(
+            coverage_terms("东京是美国 getUserName", 1),
+            [
+                "东京",
+                "京是",
+                "是美",
+                "美国",
+                "getusername",
+                "get",
+                "user",
+                "name"
+            ]
+        );
+        assert_eq!(
+            coverage_terms("수도입니다", 1),
+            query_terms("수도입니다", 1)
+        );
+        let with_words = query_terms("东京是美国", 1);
+        assert!(with_words.contains(&"是".to_string()), "{with_words:?}");
     }
 
     #[test]

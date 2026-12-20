@@ -15,7 +15,7 @@ use super::DOC_OVERFLOW_PROBE as OVERFLOW_PROBE;
 use crate::text;
 use anyhow::Result;
 use sch_docs::scripts::script_units;
-use sch_docs::tokens::query_terms;
+use sch_docs::tokens::coverage_terms;
 use sch_store::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, Store,
 };
@@ -292,21 +292,22 @@ fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Resu
 /// Whether a section covers a query: of the terms that carry meaning, a strict majority occurs in
 /// its heading path or own text. The full-text query ORs its terms and matches prefixes, so a hit
 /// on one stray word (`args` for `valdiate_args`) is not an answer. A script term (a bigram of
-/// Han, Kana, Hangul or Thai) counts when its characters occur in the lowercased section, as the
-/// index matches it; any other term must start a word of the section (`get` finds `getter` and not
-/// `target`), and a stop word or a term under `COVERAGE_MIN_CHARS` characters is not counted at
-/// all. With nothing left to count the section does not cover the query.
+/// Han, Kana, Hangul or Thai; the query's ICU words are left out, see `coverage_terms`) counts
+/// when its characters occur in the section, as the index matches it (these scripts have no case,
+/// so the section is not lowercased for it); any other term must start a word of the section
+/// (`get` finds `getter` and not `target`), and a stop word or a term under `COVERAGE_MIN_CHARS`
+/// characters is not counted at all. With nothing left to count the section does not cover the
+/// query.
 fn covers_query(terms: &[String], heading_path: &str, text: &str) -> bool {
     let original = format!("{heading_path}\n{text}");
     // Split the words of the section before lowercasing them: `SessionHookPolicy` has to yield
     // `session`, `hook` and `policy`, as it does in the query.
-    let words: HashSet<String> = query_terms(&original, 1).into_iter().collect();
-    let haystack = original.to_lowercase();
+    let words: HashSet<String> = coverage_terms(&original, 1).into_iter().collect();
     let (mut counted, mut found) = (0usize, 0usize);
     for term in terms {
         if script_units(term).is_some() {
             counted += 1;
-            found += usize::from(haystack.contains(term.as_str()));
+            found += usize::from(original.contains(term.as_str()));
         } else if term.chars().count() >= COVERAGE_MIN_CHARS && !STOP_WORDS.contains(&term.as_str())
         {
             counted += 1;
@@ -319,7 +320,7 @@ fn covers_query(terms: &[String], heading_path: &str, text: &str) -> bool {
 /// The `explore` fallback rows: one block per section (its hit line and linked `->` lines), best
 /// first, for the sections of `query` that `covers_query`. Empty when none qualifies.
 pub(super) fn fallback_rows(store: &Store, query: &str) -> Result<Vec<String>> {
-    let terms = query_terms(query, 1);
+    let terms = coverage_terms(query, 1);
     if terms.is_empty() {
         return Ok(Vec::new());
     }
@@ -838,13 +839,13 @@ mod tests {
 
     #[test]
     fn an_identifier_in_another_convention_than_the_query_still_covers_it() {
-        let snake = "# Policy\nSee `session_hook_policy` here.\n";
+        let snake = "# Notes\nSee `session_hook_policy` here.\n";
         assert!(!fallback(snake, "session_hook_policy").is_empty());
         assert!(!fallback(snake, "SessionHookPolicy").is_empty());
-        let camel = "# Policy\nSee `SessionHookPolicy` here.\n";
+        let camel = "# Notes\nSee `SessionHookPolicy` here.\n";
         assert!(!fallback(camel, "session_hook_policy").is_empty());
         // A different identifier that shares only the first word does not cover it.
-        let other = "# Policy\nSee `SessionCleanupJob` here.\n";
+        let other = "# Notes\nSee `SessionCleanupJob` here.\n";
         assert_eq!(fallback(other, "SessionHookPolicy"), "");
     }
 
@@ -861,13 +862,37 @@ mod tests {
     }
 
     #[test]
-    fn a_section_of_the_largest_size_is_checked_without_panicking_or_scanning_slowly() {
+    fn a_section_cut_at_the_section_cap_is_checked_without_panicking_or_scanning_slowly() {
+        // A stored section never exceeds MAX_SECTION_CHARS (200,000 bytes, `sections.rs`), and
+        // `covers_query` reads that stored text whole; the larger cut of the index text
+        // (MAX_INDEX_TEXT_BYTES) is unreachable from here and is tested in `sch_docs::tokens`.
         let word = "lorem ipsumDolorSit amet-consectetur 한국의 수도 e\u{301}tude 🎨 ";
-        let body = word.repeat(200_000 / word.len() + 1);
+        let body = word.repeat(sch_docs::sections::MAX_SECTION_CHARS * 5 / 4 / word.len() + 1);
+        assert!(body.len() > sch_docs::sections::MAX_SECTION_CHARS);
         let md = format!("# Big\nzebraquux kangarooflux\n{body}\n");
+        let mut s = Store::open_in_memory().unwrap();
+        s.commit_file_batch(&[], &[doc("d.md", &md)], "").unwrap();
+        let hit = s.search_doc_sections("zebraquux", 1).unwrap().remove(0);
+        let stored = s.doc_section_text(hit.section_id).unwrap().unwrap();
+        assert!(
+            stored.len() <= sch_docs::sections::MAX_SECTION_CHARS,
+            "{}",
+            stored.len()
+        );
         let started = std::time::Instant::now();
-        assert!(!fallback(&md, "zebraquux kangarooflux").is_empty());
+        assert!(
+            !fallback_rows(&s, "zebraquux kangarooflux")
+                .unwrap()
+                .is_empty()
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_script_term_is_found_in_the_section_whatever_the_case_around_it() {
+        let md = "# SETUP\nTHE 东京是日本 GUIDE\n";
+        assert!(!fallback(md, "东京是日本").is_empty());
+        assert_eq!(fallback(md, "东京是美国"), "");
     }
 
     #[test]

@@ -44,7 +44,8 @@ system SchehrazadeDocSearch {
     "A whitespace token keeps itself and, when it has two or more words, adds its lowercase words (camelCase, snake_case, kebab-case, paths, letter-digit boundaries); only a segment made entirely of ASCII is split, and the check applies to each segment between non-word characters, after the script runs were cut out."
   // proof: sch_docs::tokens::tests::camel_acronym_snake_kebab_and_paths_split_and_keep_the_original,
   //        only_tokens_that_are_entirely_ascii_are_expanded, the_guard_applies_to_each_word_segment_not_to_the_whole_token,
-  //        the_ascii_guard_survives_bigramming_first, an_identifier_glued_to_cjk_text_still_yields_its_words
+  //        the_ascii_guard_survives_bigramming_first, an_identifier_glued_to_cjk_text_still_yields_its_words,
+  //        a_curly_apostrophe_glued_to_an_identifier_does_not_defeat_the_ascii_split
 
   invariant DS6_IndexAndQueryAgree:
     "The text an index row is made of and the text a query is cut from go through the same function, so a term written in a query is found where the section holds it in the same script and spelling."
@@ -99,11 +100,14 @@ system SchehrazadeDocSearch {
   //        sch-cli src/mcp.rs::tests::search_documents_expand_follows_the_linked_symbol_to_the_other_citing_sections
 
   invariant DS14_ExploreDocsFallback:
-    "When explore finds no symbol, it shows at most two document sections, among the best eight hits, whose heading path and text contain a strict majority of the query's counted terms (a script term counts when its characters occur in the section, any other term of three or more characters that is not an English stop word counts when it starts a word of the section, nothing counted means no cover), under a label, in whole lines, and never beyond the budget."
+    "When explore finds no symbol, it shows at most two document sections, among the best eight hits, whose heading path and text contain a strict majority of the query's counted terms (a script term counts when its characters occur in the section, and only the bigram terms of a query count, not its ICU words, so a one-character word such as the particle 是 cannot make a section a match, any other term of three or more characters that is not an English stop word counts when it starts a word of the section, nothing counted means no cover), under a label, in whole lines, and never beyond the budget."
   // proof: sch-cli src/mcp/docs.rs::tests::a_fallback_needs_a_strict_majority_so_one_stray_word_of_a_typo_is_not_an_answer,
   //        the_majority_boundary_is_two_of_two_and_two_of_three,
   //        a_term_must_start_a_word_of_the_section_and_stop_words_and_short_terms_do_not_count,
   //        an_identifier_in_another_convention_than_the_query_still_covers_it,
+  //        a_script_term_is_found_in_the_section_whatever_the_case_around_it,
+  //        a_section_cut_at_the_section_cap_is_checked_without_panicking_or_scanning_slowly,
+  //        sch_docs::tokens::tests::coverage_terms_are_the_query_terms_without_the_words,
   //        a_fallback_for_cjk_text_matches_character_bigrams_by_majority,
   //        the_fallback_never_pushes_an_answer_over_its_budget_and_never_shows_a_label_alone,
   //        sch-cli src/mcp.rs::tests::explore_fallback_holds_the_hard_budget_at_every_size_with_multibyte_rows
