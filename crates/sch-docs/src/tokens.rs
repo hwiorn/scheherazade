@@ -96,14 +96,16 @@ fn is_word_char(c: char) -> bool {
 /// that is not entirely ASCII is left whole (a Cyrillic or accented word is not an identifier),
 /// while the ASCII segments around it still split: full-width CJK punctuation and typographic
 /// quotes have script Common, stay glued to an identifier (`「getUserName」`, `getUserName，`) and
-/// make the whole whitespace token non-ASCII.
+/// make the whole whitespace token non-ASCII. The typographic apostrophe U+2019 is the exception:
+/// it counts as ASCII, because it is how an English possessive is written (`SessionHookPolicy’s`)
+/// and `is_word_char` keeps it inside the segment.
 fn split_words(token: &str, ascii_only: bool) -> Vec<String> {
     let mut words = Vec::new();
     for segment in token
         .split(|c: char| !is_word_char(c))
         .filter(|s| !s.is_empty())
     {
-        if ascii_only && !segment.is_ascii() {
+        if ascii_only && !segment.chars().all(|c| c.is_ascii() || c == '\u{2019}') {
             continue;
         }
         split_segment(segment, &mut words);
@@ -449,6 +451,30 @@ mod tests {
     }
 
     #[test]
+    fn index_text_cuts_at_the_documented_bound_and_keeps_what_precedes_it() {
+        // Stored sections are capped at MAX_SECTION_CHARS, so the cut is reached here, with the
+        // text handed to `index_text` directly: a body of 2-byte characters that is longer than
+        // the bound, behind a heading that puts the cut inside a character.
+        let body = format!("first {}last", "é".repeat(MAX_INDEX_TEXT_BYTES));
+        let out = index_text("hh", &body);
+        assert!(
+            out.starts_with("hh first"),
+            "{}",
+            out.chars().take(20).collect::<String>()
+        );
+        assert!(
+            !out.contains("last"),
+            "text beyond the bound is not indexed"
+        );
+        let kept = indexed_body("hh", &body);
+        assert_eq!(kept.len() + "hh\n".len(), MAX_INDEX_TEXT_BYTES - 1);
+        assert_eq!(out, index_text("hh", kept));
+        // Exactly at the bound nothing is lost.
+        let exact = "x".repeat(MAX_INDEX_TEXT_BYTES - 3);
+        assert_eq!(index_text("hh", &exact).len(), MAX_INDEX_TEXT_BYTES);
+    }
+
+    #[test]
     fn an_identifier_beside_punctuation_that_is_not_ascii_is_still_split() {
         // Full-width CJK punctuation and typographic quotes have script Common, so they stay
         // glued to the identifier and make the whole whitespace token non-ASCII.
@@ -463,6 +489,24 @@ mod tests {
             let out = index_text("", text);
             assert!(out.contains("get user name"), "{text}: {out}");
         }
+    }
+
+    #[test]
+    fn a_curly_apostrophe_glued_to_an_identifier_does_not_defeat_the_ascii_split() {
+        assert_eq!(
+            expand_identifiers("SessionHookPolicy\u{2019}s"),
+            "SessionHookPolicy\u{2019}s session hook policy\u{2019}s"
+        );
+        assert_eq!(
+            expand_identifiers("SessionHookPolicy's"),
+            "SessionHookPolicy's session hook policy's"
+        );
+        // The guard still keeps other scripts whole, with or without the apostrophe.
+        assert_eq!(expand_identifiers("КакДела\u{2019}s"), "КакДела\u{2019}s");
+        assert_eq!(
+            expand_identifiers("naïveBayes\u{2019}s"),
+            "naïveBayes\u{2019}s"
+        );
     }
 
     #[test]
