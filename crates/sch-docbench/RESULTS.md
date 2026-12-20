@@ -19,7 +19,8 @@ All data is public and was downloaded from the Hugging Face hub without an accou
 - MIRACL v1.0 (Zhang et al., "MIRACL: A Multilingual Retrieval Dataset Covering 18 Diverse
   Languages", TACL 2023, arXiv:2210.09984). Topics and relevance judgments from `miracl/miracl`,
   passages from `miracl/miracl-corpus`. License: both dataset cards declare `apache-2.0`. The passages
-  are Wikipedia text (CC BY-SA); nothing was redistributed or committed.
+  are Wikipedia text (CC BY-SA); passage text was not committed. MIRACL query text (apache-2.0) and Wikipedia
+  titles are committed in `results/segment-eval/raw`.
 - Languages: en, ko, ja, zh, ar, ru, es, de, fr, hi, th.
 - Subset (script: `scripts/prep_miracl.py`, seed 42): queries come from the dev and train topic files
   (nothing is trained, so train topics are fair game) and need at least one relevant judgment; a seeded
