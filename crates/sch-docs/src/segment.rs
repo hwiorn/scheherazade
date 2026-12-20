@@ -2,13 +2,15 @@
 //!
 //! The text of these scripts has no spaces, so the FTS5 tokenizer cannot find a word inside it.
 //! `scripts::bigram_runs` already makes overlapping character bigrams; this module adds the words
-//! that ICU4X `icu_segmenter` finds with its dictionary model, so a query word matches the same
+//! that ICU4X `icu_segmenter` finds, so a query word matches the same
 //! word in a section as one token. Hangul is not segmented here: Korean keeps its bigrams only.
 //!
-//! The dictionary model is `WordSegmenter::try_new_dictionary` (icu_segmenter-2.4.0
-//! `src/word.rs:470`, `load_dictionary` `:883`): the Chinese/Japanese dictionary and the Thai,
-//! Lao, Khmer and Burmese dictionaries, all compiled into the binary. `segment_str` returns byte
-//! offsets of the break points, starting at 0 and ending at the string length (`word.rs:722`).
+//! The model is `WordSegmenter::try_new_auto`, the fallible form of `new_auto` (icu_segmenter-2.4.0
+//! `src/word.rs:316`; `load_auto` `:903`): the Chinese/Japanese dictionary, and for Thai, Lao, Khmer and Burmese an
+//! LSTM model, all compiled into the binary. Why the LSTM and not the Thai dictionary (the
+//! `try_new_dictionary` model): it is better on short lookups and worse on questions, see the
+//! README, "Document search". `segment_str` returns byte offsets of the break points, starting at
+//! 0 and ending at the string length (`word.rs:722`).
 //! Cutting a run into script pieces before the call is the benchmark's design
 //! (`segment-eval` branch, `arms.rs`, `Arm::run_text`).
 
@@ -90,8 +92,8 @@ thread_local! {
     static SOURCE: Source = const { Source::new() };
 }
 
-fn build_dictionary() -> Result<WordSegmenter, impl Display> {
-    WordSegmenter::try_new_dictionary(WordBreakOptions::default())
+fn build_auto() -> Result<WordSegmenter, impl Display> {
+    WordSegmenter::try_new_auto(WordBreakOptions::default())
 }
 
 /// Whether `word` is something to search for: ICU also reports the punctuation between words.
@@ -104,7 +106,7 @@ fn is_word(word: &str) -> bool {
 /// together would decide on the wrong dictionary; Hangul pieces yield nothing. When the
 /// segmenter is unavailable the result is empty, which leaves the run with its bigrams.
 pub fn segment_words(run: &str) -> Vec<&str> {
-    SOURCE.with(|source| words_with(source, &WARNED, build_dictionary, run))
+    SOURCE.with(|source| words_with(source, &WARNED, build_auto, run))
 }
 
 fn words_with<'a, E: Display>(
@@ -161,6 +163,48 @@ pub fn bigram_and_word_runs(text: &str) -> String {
     }
     out.push_str(&text[last..]);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The version of the `icu_segmenter` crate this binary is built with. `sch-docs/Cargo.toml` pins
+/// it exactly (`=2.4.0`) and a test keeps the two equal, so a dependency bump that forgets this
+/// constant fails the build's tests.
+pub const ICU_SEGMENTER_VERSION: &str = "2.4.0";
+
+/// Texts whose segmentation stands for the data: one sentence each of Chinese, Japanese and Thai.
+const CANARY_TEXTS: [&str; 3] = [
+    "我爱北京天安门，东京是日本的首都",
+    "今日は天気がいいですね、こんにちは世界",
+    "ทุกสองสัปดาห์ กรุงเทพเป็นเมืองหลวง",
+];
+
+/// FNV-1a over the words `words` finds in each canary text, as 8 hex digits.
+fn canary_fingerprint<'a>(words: impl Fn(&'a str) -> Vec<&'a str>) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for text in CANARY_TEXTS {
+        for word in words(text) {
+            for byte in word.bytes().chain([b' ']) {
+                hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+        }
+        hash = (hash ^ u32::from(b'\n')).wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Names the segmentation this binary indexes with, for the stamp of the document index: the
+/// crate version, and a fingerprint of how the compiled-in data cuts the canary texts. The data
+/// crate (`icu_segmenter_data`, `~2.4.0` in `icu_segmenter`) can move with `cargo update` while the
+/// crate stays at 2.4.0; the fingerprint is what notices that, for the words of the canary texts.
+/// A segmenter that cannot be built segments nothing, so its fingerprint differs from a working
+/// one and the index is rebuilt again when it works.
+pub fn segmenter_format() -> &'static str {
+    static FORMAT: OnceLock<String> = OnceLock::new();
+    FORMAT.get_or_init(|| {
+        format!(
+            "icu{ICU_SEGMENTER_VERSION}-{}",
+            canary_fingerprint(segment_words)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -239,5 +283,39 @@ mod tests {
 
         // The production source is separate: a failure above does not disable it.
         assert!(!segment_words("こんにちは世界").is_empty());
+    }
+
+    #[test]
+    fn the_pinned_icu_version_constant_matches_the_manifest() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest.contains(&format!(
+                "icu_segmenter = {{ version = \"={ICU_SEGMENTER_VERSION}\""
+            )),
+            "{manifest}"
+        );
+    }
+
+    #[test]
+    fn the_segmenter_format_names_the_version_and_follows_the_canary_segmentation() {
+        let format = segmenter_format();
+        let (version, fingerprint) = format.rsplit_once('-').unwrap();
+        assert_eq!(version, format!("icu{ICU_SEGMENTER_VERSION}"));
+        assert_eq!(fingerprint.len(), 8);
+        assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(segmenter_format(), format, "stable within a process");
+        fn whole(text: &str) -> Vec<&str> {
+            vec![text]
+        }
+        fn per_char(text: &str) -> Vec<&str> {
+            text.split_inclusive(|_| true).collect()
+        }
+        assert_ne!(canary_fingerprint(whole), canary_fingerprint(per_char));
+        assert_eq!(canary_fingerprint(whole), canary_fingerprint(whole));
+        assert_ne!(
+            canary_fingerprint(segment_words),
+            canary_fingerprint(whole),
+            "the real segmentation is not the identity"
+        );
     }
 }

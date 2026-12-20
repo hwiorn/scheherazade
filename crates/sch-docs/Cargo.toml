@@ -9,7 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 cfb.workspace = true
 flate2.workspace = true
-icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data", "auto"] }
 lopdf.workspace = true
 quick-xml.workspace = true
 regex.workspace = true

@@ -26,7 +26,13 @@ const FTS_TOKENIZER: &str = fts_tokenizer!();
 /// Meta key recording that the FTS content is in the current format, and under which extraction
 /// policy that was last known to hold.
 const DOC_FTS_FORMAT_KEY: &str = "doc_fts_format";
-const DOC_FTS_FORMAT: &str = "2";
+/// What the FTS table was filled with: the tokenization format (`3`: ICU words beside the
+/// bigrams of Han, Kana and Thai) and the segmenter that cut the words, so a new ICU version or
+/// data forces one rebuild. `2` was 0.6.0: bigrams only.
+fn doc_fts_format() -> &'static str {
+    static FORMAT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FORMAT.get_or_init(|| format!("3-{}", sch_docs::segment::segmenter_format()))
+}
 /// The first extraction policy number whose rows are written bigrammed (`12:compact`).
 const FTS_FORMAT_MIN_POLICY: u32 = 12;
 /// How long an opener waits for another process's rebuild of a big index to finish.
@@ -377,7 +383,7 @@ impl Store {
             }
             tx.execute(
                 "INSERT OR REPLACE INTO sch_meta(key, value) VALUES (?1, ?2)",
-                params![DOC_FTS_FORMAT_KEY, format!("{DOC_FTS_FORMAT}:{policy}")],
+                params![DOC_FTS_FORMAT_KEY, format!("{}:{policy}", doc_fts_format())],
             )?;
             tx.commit()
         })
@@ -391,8 +397,9 @@ impl Store {
     }
 
     /// Whether the FTS table must be rebuilt: it is declared with another tokenizer, or its rows
-    /// may have been written by another format. Rows are in the current format when the stamp is
-    /// there and the extraction policy is one this format writes (`12:*` and later, or a blank
+    /// may have been written by another format. Rows are in the current format when the stamp names
+    /// the current `doc_fts_format` (any other stamp rebuilds, under every policy) and the
+    /// extraction policy is one this format writes (`12:*` and later, or a blank
     /// policy while a conversion toward one runs); under an older policy they were last known good
     /// only if the stamp names that very policy, which is how a table rebuilt under `11:*` is not
     /// rebuilt again before the next sync converts it.
@@ -413,6 +420,14 @@ impl Store {
         let Some(stamp) = meta_in(conn, DOC_FTS_FORMAT_KEY)? else {
             return Ok(true);
         };
+        // A table filled under another format has other tokens in it, whatever policy wrote its
+        // rows since; the policy rules below only vouch for rows of this format.
+        let Some(stamped_policy) = stamp
+            .strip_prefix(doc_fts_format())
+            .and_then(|rest| rest.strip_prefix(':'))
+        else {
+            return Ok(true);
+        };
         let policy_meta = meta_in(conn, "extraction_policy_version")?;
         let policy = policy_meta.clone().unwrap_or_default();
         let target = meta_in(conn, "conversion_target_policy")?.unwrap_or_default();
@@ -429,7 +444,7 @@ impl Store {
             policy_meta.as_deref() == Some("") && !writes_current_format(&target);
         let trusted = writes_current_format(&policy)
             || (policy.is_empty() && writes_current_format(&target))
-            || (!older_binary_converting && stamp == format!("{DOC_FTS_FORMAT}:{policy}"));
+            || (!older_binary_converting && stamped_policy == policy);
         Ok(!trusted)
     }
 
@@ -1097,6 +1112,52 @@ mod tests {
             s.doc_fts_row_count().unwrap(),
             s.doc_section_count().unwrap() + 1
         );
+    }
+
+    fn meta_of(s: &Store, key: &str) -> Option<String> {
+        s.conn
+            .query_row("SELECT value FROM sch_meta WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_index_stamped_by_an_older_format_is_rebuilt_even_under_a_current_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            s.set_meta("extraction_policy_version", "12:compact")
+                .unwrap();
+        }
+        let current = format!("{}:12:compact", doc_fts_format());
+        for old in [
+            "2:12:compact",
+            "3-icu2.4.0-00000000:12:compact",
+            "3-icu2.3.0-00000000:12:compact",
+            "12:compact",
+        ] {
+            {
+                let s = Store::open(&db).unwrap();
+                assert!(
+                    meta_of(&s, DOC_FTS_FORMAT_KEY)
+                        .unwrap()
+                        .starts_with(&format!("{}:", doc_fts_format())),
+                    "an index of the current format keeps its stamp"
+                );
+                sentinel(&s);
+                s.set_meta(DOC_FTS_FORMAT_KEY, old).unwrap();
+            }
+            let s = Store::open(&db).unwrap();
+            assert_eq!(rows(&s), s.doc_section_count().unwrap(), "stamp {old:?}");
+            assert_eq!(
+                meta_of(&s, DOC_FTS_FORMAT_KEY).as_deref(),
+                Some(current.as_str())
+            );
+        }
     }
 
     #[test]
