@@ -359,6 +359,18 @@ impl Store {
                 return Ok(());
             }
             let policy = meta_in(&tx, "extraction_policy_version")?.unwrap_or_default();
+            let sections: i64 = tx.query_row("SELECT COUNT(*) FROM doc_sections", [], |r| r.get(0))?;
+            let started = std::time::Instant::now();
+            // At warn level on purpose: the default log filter hides info, and a rebuild that a
+            // client's startup timeout kills rolls back, so the start line is the only trace of
+            // it. A table that is only being stamped (a new index, no sections) says nothing.
+            if sections > 0 {
+                tracing::warn!(
+                    "rebuilding the document index of {sections} sections (one time after an \
+                     upgrade; it can take minutes on Chinese, Japanese or Thai text, and a killed \
+                     run starts over)"
+                );
+            }
             tx.execute_batch(&format!(
                 "DROP TABLE fts_doc_sections;
                  CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize=\"{FTS_TOKENIZER}\");"
@@ -385,7 +397,14 @@ impl Store {
                 "INSERT OR REPLACE INTO sch_meta(key, value) VALUES (?1, ?2)",
                 params![DOC_FTS_FORMAT_KEY, format!("{}:{policy}", doc_fts_format())],
             )?;
-            tx.commit()
+            tx.commit()?;
+            if sections > 0 {
+                tracing::warn!(
+                    "document index rebuilt: {sections} sections in {:.1} s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Ok(())
         })
         .map_err(|e| {
             if e.downcast_ref::<rusqlite::Error>().is_some_and(is_busy_error) {
