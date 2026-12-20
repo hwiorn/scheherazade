@@ -1,0 +1,110 @@
+// Scheherazade document search: observable behaviour (Allium)
+//
+// Scope: how section text and queries become FTS5 terms, when the index is rebuilt, and the
+// document features of 0.6.0 (explore "doc:" rows, search_documents expand, the explore docs
+// fallback). The code is the reference; every clause names the test that proves it
+// (crate::module::test, or file::test for the sch-cli server tests).
+//
+// Plan of the ICU change (clauses DS3, DS4, DS9 are new in it, the others describe 0.6.0):
+//   1. this contract            2. icu_segmenter in sch-docs + segment_words
+//   3. words wired in beside the bigrams, query cap re-measured
+//   4. doc_fts_format names the segmenter data, so one rebuild happens on upgrade
+//   5. production benchmark, cost table, follow-ups, README.
+
+system SchehrazadeDocSearch {
+
+  // ---- tokenization -----------------------------------------------------------------------
+
+  invariant DS1_BigramsForScriptsWithoutSpaces:
+    "A maximal run of Han, Hiragana, Katakana, Hangul or Thai characters (each with its combining marks) becomes overlapping character bigrams, a run of one character becomes that character, and text outside runs is kept; a run ends at any other character, so a space ends a Hangul word and a Latin letter ends a run."
+  // proof: sch_docs::scripts::tests::han_run_becomes_overlapping_bigrams,
+  //        a_lone_cjk_character_is_a_unigram, hangul_words_are_bigrammed_inside_each_space_separated_word,
+  //        a_decomposed_kana_keeps_its_voicing_mark_inside_its_bigram,
+  //        han_hiragana_and_katakana_bigram_across_the_script_boundary_like_lucene
+
+  invariant DS2_OtherScriptsAreUntouched:
+    "Text with no Han, Kana, Hangul or Thai character is split at characters that are not letters, digits, private-use characters or combining marks, folded to lower case, and given nothing beyond identifier words (DS5)."
+  // proof: sch_docs::scripts::tests::non_cjk_text_passes_through_and_runs_are_split_by_it,
+  //        sch_docs::tokens::tests::prose_korean_and_contractions_pass_through
+
+  invariant DS3_IcuWordsBesideBigramsForHanKanaThai:
+    "In a run that contains Han/Kana or Thai characters, the ICU dictionary word segmentation of each Han/Kana piece and each Thai piece is added to the bigrams of the whole run, at index time and at query time identically; Hangul pieces get no words, and a run without a Han/Kana/Thai piece yields exactly the bigrams of DS1."
+  // proof: sch_docs::segment::tests::segment_words_cuts_a_chinese_run_into_dictionary_words,
+  //        segment_words_cuts_a_japanese_run_at_word_boundaries, segment_words_cuts_a_thai_run_into_words,
+  //        segment_words_leaves_hangul_pieces_out,
+  //        sch_docs::tokens::tests::a_han_run_yields_its_words_and_its_bigrams,
+  //        a_run_with_only_hangul_or_other_scripts_is_byte_identical_to_the_bigram_output
+
+  invariant DS4_SegmentationIsTotalAndDeterministic:
+    "Word segmentation cuts only on character boundaries, returns the same words for the same input, and never panics on empty, very long, emoji, combining-mark or mixed Latin and CJK input; if the segmenter cannot be built the run keeps its bigrams, and a warning is logged once per process."
+  // proof: sch_docs::segment::tests::segment_words_never_panics_and_is_deterministic_on_odd_input,
+  //        a_failed_segmenter_construction_falls_back_to_bigrams_and_warns_once
+
+  invariant DS5_IdentifierExpansionOnlyOnAsciiSegments:
+    "A whitespace token keeps itself and, when it has two or more words, adds its lowercase words (camelCase, snake_case, kebab-case, paths, letter-digit boundaries); only a segment made entirely of ASCII is split, and the check applies to each segment between non-word characters, after the script runs were cut out."
+  // proof: sch_docs::tokens::tests::camel_acronym_snake_kebab_and_paths_split_and_keep_the_original,
+  //        only_tokens_that_are_entirely_ascii_are_expanded, the_guard_applies_to_each_word_segment_not_to_the_whole_token,
+  //        the_ascii_guard_survives_bigramming_first, an_identifier_glued_to_cjk_text_still_yields_its_words
+
+  invariant DS6_IndexAndQueryAgree:
+    "The text an index row is made of and the text a query is cut from go through the same function, so a term written in a query is found where the section holds it in the same script and spelling."
+  // proof: sch_docs::tokens::tests::query_and_index_text_use_the_same_preparation,
+  //        sch_store::docs::tests::a_lone_cjk_character_finds_the_words_that_start_with_it
+
+  invariant DS7_QueryShape:
+    "A query keeps its distinct terms of at least min_chars characters, in query order; at most 64 distinct script terms (bigrams and words alike) are kept, a script term takes a prefix star only when it is one character and the whole query, and any other term of two or more characters takes a prefix star when the caller asks for prefixes."
+  // proof: sch_docs::tokens::tests::at_most_64_script_terms_are_kept_in_query_order_and_dedup_is_linear,
+  //        a_lone_script_character_is_a_prefix_only_when_it_is_the_whole_query,
+  //        match_query_quotes_terms_and_optionally_prefixes,
+  //        sch_store::docs::tests::very_long_chinese_and_thai_queries_return_without_error_in_bounded_time
+
+  invariant DS8_IndexTextIsBounded:
+    "A section contributes at most its heading path, a newline and the text cut at 400,000 bytes (twice the 200,000-byte section cap) on a character boundary to the index; the cut is applied before the script transform."
+  // proof: sch_docs::tokens::tests::indexed_body_is_what_index_text_keeps_of_the_text,
+  //        index_text_cuts_at_the_documented_bound_and_keeps_what_precedes_it,
+  //        index_text_stays_within_its_documented_bound_for_three_byte_scripts
+
+  // ---- index format -----------------------------------------------------------------------
+
+  invariant DS9_FormatStampForcesOneRebuild:
+    "doc_fts_format names the tokenization format and the segmenter data; an index stamped with any other value is rebuilt from doc_sections on open, under every extraction policy, and an index stamped with the current value is not rebuilt."
+  // proof: sch_store::docs::tests::an_index_stamped_by_an_older_format_is_rebuilt_even_under_a_current_policy,
+  //        opening_an_up_to_date_index_does_not_rebuild_the_table
+
+  invariant DS10_RebuildIsAllOrNothingAndWaits:
+    "The rebuild drops and refills the table inside one IMMEDIATE transaction, rechecks staleness inside it so two processes rebuild once, leaves the old table intact when it fails, and waits for another process's rebuild up to a deadline before failing with a message that says what it waited for."
+  // proof: sch_store::docs::tests::a_failure_inside_the_refill_leaves_the_old_table_intact_and_the_next_open_rebuilds,
+  //        a_second_open_waits_for_a_slow_rebuild_instead_of_failing_with_database_is_locked,
+  //        waiting_too_long_for_another_processs_rebuild_says_what_was_awaited
+
+  invariant DS11_StampTrustRules:
+    "A conversion this binary performs never triggers a rebuild, and an older binary in the middle of a conversion makes every open rebuild until it finishes."
+  // proof: sch_store::docs::tests::a_conversion_by_this_binary_never_triggers_a_rebuild
+
+  // ---- document features of 0.6.0 ---------------------------------------------------------
+
+  invariant DS12_ExploreDocumentedIn:
+    "explore lists up to three citing sections under a symbol as 'doc: path:line (heading)' rows with the stale marker of search_documents, only when the budget has room, and a missing link table degrades to the symbols alone."
+  // proof: sch-cli src/mcp.rs::tests::explore_lists_up_to_three_documented_in_citations_under_a_symbol,
+  //        explore_marks_a_stale_documented_in_citation_like_the_doc_search,
+  //        explore_without_a_working_link_table_still_shows_the_symbols,
+  //        sch-cli src/text.rs::tests::explore_lists_documented_in_rows_only_when_the_budget_has_room_for_them
+
+  invariant DS13_SearchDocumentsExpand:
+    "search_documents expand=N (absent or 0 is off, capped at 10, a non-integer is an error) appends up to N sections that cite a symbol of the top three hits, skipping symbols cited by more than 12 sections and the direct hits, those sharing more symbols first, under a 'related:' label."
+  // proof: sch-cli src/mcp/docs.rs::tests::expand_is_capped_by_its_argument_and_by_the_hard_limit,
+  //        expand_skips_a_symbol_cited_by_more_sections_than_the_hub_limit,
+  //        expand_ranks_a_section_sharing_more_symbols_with_the_hit_first,
+  //        expand_changes_nothing_without_a_hit_or_a_link_and_rejects_a_bad_value,
+  //        sch-cli src/mcp.rs::tests::search_documents_expand_follows_the_linked_symbol_to_the_other_citing_sections
+
+  invariant DS14_ExploreDocsFallback:
+    "When explore finds no symbol, it shows at most two document sections, among the best eight hits, whose heading path and text contain a strict majority of the query's counted terms (a script term counts when its characters occur in the section, any other term of three or more characters that is not an English stop word counts when it starts a word of the section, nothing counted means no cover), under a label, in whole lines, and never beyond the budget."
+  // proof: sch-cli src/mcp/docs.rs::tests::a_fallback_needs_a_strict_majority_so_one_stray_word_of_a_typo_is_not_an_answer,
+  //        the_majority_boundary_is_two_of_two_and_two_of_three,
+  //        a_term_must_start_a_word_of_the_section_and_stop_words_and_short_terms_do_not_count,
+  //        an_identifier_in_another_convention_than_the_query_still_covers_it,
+  //        a_fallback_for_cjk_text_matches_character_bigrams_by_majority,
+  //        the_fallback_never_pushes_an_answer_over_its_budget_and_never_shows_a_label_alone,
+  //        sch-cli src/mcp.rs::tests::explore_fallback_holds_the_hard_budget_at_every_size_with_multibyte_rows
+}
