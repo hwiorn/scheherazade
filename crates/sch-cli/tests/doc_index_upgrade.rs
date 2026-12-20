@@ -12,6 +12,7 @@ fn index(root: &Path) -> Output {
         .arg(root)
         .arg("index")
         .env("SCHEHERAZADE_NO_WATCH", "1")
+        .env_remove("RUST_LOG")
         .output()
         .unwrap()
 }
@@ -21,7 +22,8 @@ fn stderr(o: &Output) -> String {
 }
 
 fn stamp(db: &Path) -> String {
-    Store::open(db)
+    // Read-only, so the test process never migrates (and so never rebuilds) the index itself.
+    Store::open_readonly(db)
         .unwrap()
         .get_meta("doc_fts_format")
         .unwrap()
