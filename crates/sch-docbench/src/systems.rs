@@ -231,7 +231,7 @@ pub fn native_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn quote_join(terms: &[String], sep: &str, prefix: bool) -> Option<String> {
+pub(crate) fn quote_join(terms: &[String], sep: &str, prefix: bool) -> Option<String> {
     let mut seen: Vec<&String> = Vec::new();
     let mut parts = Vec::new();
     for t in terms {

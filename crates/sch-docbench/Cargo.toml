@@ -17,6 +17,34 @@ sch-docs = { path = "../sch-docs" }
 sch-docs-eval = { path = "../sch-docs-eval" }
 sch-store = { path = "../sch-store" }
 serde_json.workspace = true
+icu_segmenter = { version = "=2.4.0", optional = true }
+jieba-rs = { version = "=0.12.1", optional = true }
+lindera = { version = "=7.4.2", default-features = false, optional = true }
+charabia = { version = "=0.10.0", default-features = false, optional = true }
+whatlang = { version = "0.18", optional = true }
+
+[features]
+icu = ["dep:icu_segmenter"]
+jieba = ["dep:jieba-rs"]
+lindera-ipadic = ["dep:lindera", "lindera/embed-ipadic"]
+lindera-ipadic-neologd = ["dep:lindera", "lindera/embed-ipadic-neologd"]
+lindera-unidic = ["dep:lindera", "lindera/embed-unidic"]
+lindera-unidic-cwj = ["dep:lindera", "lindera/embed-unidic-cwj"]
+lindera-unidic-csj = ["dep:lindera", "lindera/embed-unidic-csj"]
+lindera-jumandic = ["dep:lindera", "lindera/embed-jumandic"]
+lindera-sudachidict = ["dep:lindera", "lindera/embed-sudachidict"]
+lindera-ko-dic = ["dep:lindera", "lindera/embed-ko-dic"]
+lindera-cc-cedict = ["dep:lindera", "lindera/embed-cc-cedict"]
+lindera-jieba = ["dep:lindera", "lindera/embed-jieba"]
+lindera-fs = ["dep:lindera"]
+charabia-core = ["dep:charabia", "dep:whatlang"]
+charabia-zh = ["charabia-core", "charabia/chinese"]
+charabia-ja = ["charabia-core", "charabia/japanese"]
+charabia-ko = ["charabia-core", "charabia/korean"]
+charabia-th = ["charabia-core", "charabia/thai"]
+charabia-de = ["charabia-core", "charabia/german-segmentation", "charabia/thai"]
+charabia-all = ["charabia-zh", "charabia-ja", "charabia-ko", "charabia-th", "charabia-de"]
+charabia-camel = ["charabia-core", "charabia/latin-camelcase"]
 
 [dev-dependencies]
 tempfile.workspace = true

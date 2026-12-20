@@ -1,0 +1,20 @@
+	ok	3182168	39
+icu	ok	6621560	29
+jieba	ok	6017752	32
+lindera-ipadic	ok	51151128	106
+lindera-ko-dic	ok	89224792	190
+lindera-cc-cedict	ok	26790744	68
+lindera-unidic	ok	202939224	55
+lindera-jumandic	ok	134467160	78
+lindera-jieba	ok	55051416	148
+charabia-th	INVALID(first-ladder charabia rows: feature-name collision enabled every charabia language; see ladder_charabia.tsv)	-1	100
+charabia-zh	INVALID(first-ladder charabia rows: feature-name collision enabled every charabia language; see ladder_charabia.tsv)	-1	10
+charabia-ja	INVALID(first-ladder charabia rows: feature-name collision enabled every charabia language; see ladder_charabia.tsv)	-1	0
+charabia-ko	INVALID(first-ladder charabia rows: feature-name collision enabled every charabia language; see ladder_charabia.tsv)	-1	1
+charabia-de	INVALID(first-ladder charabia rows: feature-name collision enabled every charabia language; see ladder_charabia.tsv)	-1	0
+charabia	INVALID(first-ladder charabia rows: feature-name collision enabled every charabia language; see ladder_charabia.tsv)	-1	0
+lindera-ipadic-neologd	ok	740868632	180
+lindera-sudachidict	ok	595991320	173
+lindera-unidic-cwj	OOM-KILLED(10.5GB peak at rustc)	-1	1320
+lindera-unidic-csj	NOT-ATTEMPTED(same 1.3GB size as cwj)	-1	0
+done

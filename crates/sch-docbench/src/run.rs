@@ -22,12 +22,12 @@ pub const FUSIONS: [(&str, &[&str]); 6] = [
     ("E_S2+C3", &["S2", "C3"]),
 ];
 
-struct Outcome {
-    rankings: Vec<Vec<usize>>,
-    millis: Vec<f64>,
-    build_ms: f64,
-    db_bytes: u64,
-    fts_bytes: u64,
+pub(crate) struct Outcome {
+    pub(crate) rankings: Vec<Vec<usize>>,
+    pub(crate) millis: Vec<f64>,
+    pub(crate) build_ms: f64,
+    pub(crate) db_bytes: u64,
+    pub(crate) fts_bytes: u64,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -38,7 +38,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-fn timed_queries(
+pub(crate) fn timed_queries(
     ds: &Dataset,
     mut search: impl FnMut(&str) -> Result<Vec<usize>>,
 ) -> Result<(Vec<Vec<usize>>, Vec<f64>)> {
@@ -52,7 +52,7 @@ fn timed_queries(
     Ok((rankings, millis))
 }
 
-fn score(ds: &Dataset, o: &Outcome) -> Value {
+pub(crate) fn score(ds: &Dataset, o: &Outcome) -> Value {
     let (mut mrr, mut ndcg, mut r10, mut r100, mut first) =
         (vec![], vec![], vec![], vec![], vec![]);
     for (q, ranking) in ds.queries.iter().zip(&o.rankings) {
