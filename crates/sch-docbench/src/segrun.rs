@@ -7,7 +7,7 @@ use crate::clock::CpuTimer;
 use crate::data::Dataset;
 use crate::run::{Outcome, score, timed_queries};
 use crate::systems::sizes;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,43 @@ pub fn run_arms(name: &str, ds: &Dataset, work: &Path, arm_names: &[&str]) -> Re
     run_arms_checkpointed(name, ds, work, arm_names, None)
 }
 
+/// The checkpoint file of one arm of one dataset: keyed by both, so a `SEGEVAL_CKPT` directory
+/// shared by several datasets keeps their scores apart.
+fn checkpoint_path(dir: &Path, dataset: &str, arm: &str) -> PathBuf {
+    let clean = |s: &str| s.replace(['/', '+', '(', ')', '|'], "_");
+    dir.join(format!("{}.{}.json", clean(dataset), clean(arm)))
+}
+
+/// The scores saved in `path`, after checking they come from a run of this dataset: same name,
+/// same number of queries and passages. A checkpoint of another run is an error, never reused.
+fn load_checkpoint(
+    path: &Path,
+    dataset: &str,
+    ds: &Dataset,
+) -> Result<serde_json::Map<String, Value>> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let (n_queries, n_docs) = (ds.queries.len() as u64, ds.docs.len() as u64);
+    let same = v["dataset"].as_str() == Some(dataset)
+        && v["n_queries"].as_u64() == Some(n_queries)
+        && v["n_docs"].as_u64() == Some(n_docs);
+    if !same {
+        bail!(
+            "checkpoint {} is from another run (dataset {}, n_queries {}, n_docs {}) but this run is dataset {dataset:?}, n_queries {n_queries}, n_docs {n_docs}; delete it or point SEGEVAL_CKPT elsewhere",
+            path.display(),
+            v["dataset"],
+            v["n_queries"],
+            v["n_docs"],
+        );
+    }
+    match &v["systems"] {
+        Value::Object(m) => Ok(m.clone()),
+        other => bail!(
+            "checkpoint {} has no systems object: {other}",
+            path.display()
+        ),
+    }
+}
+
 /// [`run_arms`] that saves each finished arm under `ckpt` and reuses a saved arm instead of
 /// running it again, so a run killed by the shared host's memory reaper loses one arm, not all.
 pub fn run_arms_checkpointed(
@@ -104,16 +141,10 @@ pub fn run_arms_checkpointed(
     let mut systems = serde_json::Map::new();
     let mut failed = serde_json::Map::new();
     for &arm_name in arm_names {
-        let saved = ckpt.map(|d| {
-            d.join(format!(
-                "{}.json",
-                arm_name.replace(['/', '+', '(', ')', '|'], "_")
-            ))
-        });
+        let saved = ckpt.map(|d| checkpoint_path(d, name, arm_name));
         if let Some(p) = saved.as_ref().filter(|p| p.exists()) {
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(p)?)?;
-            for (k, s) in v.as_object().into_iter().flatten() {
-                systems.insert(k.clone(), s.clone());
+            for (k, s) in load_checkpoint(p, name, ds)? {
+                systems.insert(k, s);
             }
             continue;
         }
@@ -162,7 +193,15 @@ pub fn run_arms_checkpointed(
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&p, serde_json::to_string(&mine)?)?;
+            std::fs::write(
+                &p,
+                serde_json::to_string(&json!({
+                    "dataset": name,
+                    "n_queries": ds.queries.len(),
+                    "n_docs": ds.docs.len(),
+                    "systems": mine,
+                }))?,
+            )?;
         }
     }
     Ok(json!({
@@ -219,6 +258,13 @@ pub fn title_queries(
     seed: u64,
 ) -> Result<usize> {
     use std::collections::BTreeMap;
+    let dataset_dir = std::fs::canonicalize(dataset_dir)?;
+    if out.exists() && std::fs::canonicalize(out)? == dataset_dir {
+        bail!(
+            "title_queries: the output is the same directory as the dataset ({}); it would overwrite its queries.tsv and qrels.tsv and replace its corpus.jsonl",
+            dataset_dir.display()
+        );
+    }
     let script = regex::Regex::new(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Thai}]").unwrap();
     let mut by_title: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for d in &ds.docs {
@@ -238,6 +284,16 @@ pub fn title_queries(
     }
     titles.truncate(n);
     std::fs::create_dir_all(out)?;
+    let link = out.join("corpus.jsonl");
+    let stale_link = match std::fs::symlink_metadata(&link) {
+        Ok(m) if m.file_type().is_symlink() => true,
+        Ok(_) => bail!(
+            "title_queries: {} exists and is not a symlink; refusing to remove it",
+            link.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
     let (mut q, mut r) = (String::new(), String::new());
     for (i, (title, ids)) in titles.iter().enumerate() {
         q.push_str(&format!("t{i}\t{title}\n"));
@@ -247,8 +303,9 @@ pub fn title_queries(
     }
     std::fs::write(out.join("queries.tsv"), q)?;
     std::fs::write(out.join("qrels.tsv"), r)?;
-    let link = out.join("corpus.jsonl");
-    let _ = std::fs::remove_file(&link);
+    if stale_link {
+        std::fs::remove_file(&link)?;
+    }
     std::os::unix::fs::symlink(dataset_dir.join("corpus.jsonl"), link)?;
     Ok(titles.len())
 }
@@ -260,6 +317,10 @@ mod tests {
     use std::fs;
 
     fn tiny() -> (tempfile::TempDir, Dataset) {
+        tiny_with("q1\td1\t1\nq2\td2\t1\nq3\td3\t1\nq4\td4\t1\n")
+    }
+
+    fn tiny_with(qrels: &str) -> (tempfile::TempDir, Dataset) {
         let dir = tempfile::tempdir().unwrap();
         let docs = [
             ("d1", "地理", "东京是日本的首都，也是最大的城市"),
@@ -281,11 +342,7 @@ mod tests {
             "q1\t日本的首都\nq2\t法国\nq3\tuser name\nq4\t수도\n",
         )
         .unwrap();
-        fs::write(
-            dir.path().join("qrels.tsv"),
-            "q1\td1\t1\nq2\td2\t1\nq3\td3\t1\nq4\td4\t1\n",
-        )
-        .unwrap();
+        fs::write(dir.path().join("qrels.tsv"), qrels).unwrap();
         let ds = Dataset::load(dir.path()).unwrap();
         (dir, ds)
     }
@@ -351,13 +408,104 @@ mod tests {
         let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let first =
             run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path())).unwrap();
-        assert!(ckpt.path().join("S2.json").exists());
+        assert!(ckpt.path().join("tiny.S2.json").exists());
         // a poisoned checkpoint proves the second run read the file rather than recomputing
-        let poisoned = r#"{"S2":{"ndcg10":[9.0,9.0,9.0,9.0]}}"#;
-        fs::write(ckpt.path().join("S2.json"), poisoned).unwrap();
+        let poisoned = r#"{"dataset":"tiny","n_queries":4,"n_docs":4,"systems":{"S2":{"ndcg10":[9.0,9.0,9.0,9.0]}}}"#;
+        fs::write(ckpt.path().join("tiny.S2.json"), poisoned).unwrap();
         let second =
             run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path())).unwrap();
         assert_eq!(second["systems"]["S2"]["ndcg10"][0], 9.0);
         assert_ne!(first["systems"]["S2"]["ndcg10"][0], 9.0);
+    }
+
+    #[test]
+    fn a_checkpoint_directory_shared_by_two_datasets_does_not_hand_one_the_scores_of_the_other() {
+        let (_a_keep, a) = tiny();
+        // same shape, different relevance judgements, so a different score
+        let (_b_keep, b) = tiny_with("q1\td4\t1\nq2\td3\t1\nq3\td2\t1\nq4\td1\t1\n");
+        let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let on_a = run_arms_checkpointed("a", &a, work.path(), &["S2"], Some(ckpt.path())).unwrap();
+        let on_b = run_arms_checkpointed("b", &b, work.path(), &["S2"], Some(ckpt.path())).unwrap();
+        let b_fresh = run_arms("b", &b, work.path(), &["S2"]).unwrap();
+        assert_ne!(
+            on_a["systems"]["S2"]["ndcg10"], b_fresh["systems"]["S2"]["ndcg10"],
+            "the two datasets must score differently or this test proves nothing"
+        );
+        assert_eq!(
+            on_b["systems"]["S2"]["ndcg10"], b_fresh["systems"]["S2"]["ndcg10"],
+            "dataset b was handed the checkpoint of dataset a"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_differently_sized_run_of_the_same_dataset_name_is_refused() {
+        let (_keep, ds) = tiny();
+        let (_other_keep, mut smaller) = tiny();
+        smaller.docs.pop();
+        let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        run_arms_checkpointed("x", &ds, work.path(), &["S2"], Some(ckpt.path())).unwrap();
+        let err = run_arms_checkpointed("x", &smaller, work.path(), &["S2"], Some(ckpt.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n_docs") && err.contains("checkpoint"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn title_queries_refuses_to_write_into_the_dataset_it_reads_and_leaves_it_intact() {
+        let (keep, ds) = tiny();
+        let corpus = fs::read_to_string(keep.path().join("corpus.jsonl")).unwrap();
+        let queries = fs::read_to_string(keep.path().join("queries.tsv")).unwrap();
+        let qrels = fs::read_to_string(keep.path().join("qrels.tsv")).unwrap();
+        // the same directory spelled two ways
+        for out in [keep.path().to_path_buf(), keep.path().join(".")] {
+            let err = title_queries(keep.path(), &ds, &out, 100, 7).unwrap_err();
+            assert!(err.to_string().contains("same directory"), "{err}");
+        }
+        let meta = fs::symlink_metadata(keep.path().join("corpus.jsonl")).unwrap();
+        assert!(meta.file_type().is_file(), "the real corpus was replaced");
+        assert_eq!(
+            fs::read_to_string(keep.path().join("corpus.jsonl")).unwrap(),
+            corpus
+        );
+        assert_eq!(
+            fs::read_to_string(keep.path().join("queries.tsv")).unwrap(),
+            queries
+        );
+        assert_eq!(
+            fs::read_to_string(keep.path().join("qrels.tsv")).unwrap(),
+            qrels
+        );
+    }
+
+    #[test]
+    fn title_queries_never_removes_a_real_corpus_file_in_the_output_directory() {
+        let (keep, ds) = tiny();
+        let out = tempfile::tempdir().unwrap();
+        fs::write(out.path().join("corpus.jsonl"), "precious").unwrap();
+        let err = title_queries(keep.path(), &ds, out.path(), 100, 7).unwrap_err();
+        assert!(err.to_string().contains("not a symlink"), "{err}");
+        assert_eq!(
+            fs::read_to_string(out.path().join("corpus.jsonl")).unwrap(),
+            "precious"
+        );
+    }
+
+    #[test]
+    fn title_queries_can_be_rerun_over_its_own_symlink() {
+        let (keep, ds) = tiny();
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(
+            title_queries(keep.path(), &ds, out.path(), 100, 7).unwrap(),
+            2
+        );
+        assert_eq!(
+            title_queries(keep.path(), &ds, out.path(), 100, 7).unwrap(),
+            2
+        );
+        let link = fs::symlink_metadata(out.path().join("corpus.jsonl")).unwrap();
+        assert!(link.file_type().is_symlink());
     }
 }
