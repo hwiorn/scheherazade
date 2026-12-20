@@ -141,8 +141,11 @@ pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
 /// An FTS5 MATCH expression OR-ing the quoted query terms; terms of at least `prefix_min_chars`
 /// characters (when given) also match as prefixes (`"term"*`). Terms made of CJK/Thai characters
 /// are the exception: the index holds them as tokens of at most two characters, so a bigram gets
-/// no star (it would only force a range scan) and a lone character always gets one, to reach the
-/// bigrams that start with it. `None` when no term survives.
+/// no star (it selects nothing more and forces a range scan). A lone character gets one only
+/// when it is the whole query, to reach the bigrams that start with it: inside a sentence a lone
+/// character is usually a particle (Korean `의`, `이`), and a star on it matched every bigram
+/// starting with it (Korean nDCG@10 on MIRACL fell from 0.5078 to 0.5013). `None` when no term
+/// survives.
 pub fn fts_match_query(
     text: &str,
     min_chars: usize,
@@ -157,7 +160,7 @@ pub fn fts_match_query(
             .iter()
             .map(|t| {
                 let star = prefix_min_chars.is_some_and(|m| match script_units(t) {
-                    Some(units) => units == 1,
+                    Some(units) => units == 1 && terms.len() == 1,
                     None => t.chars().count() >= m,
                 });
                 format!("\"{t}\"{}", if star { "*" } else { "" })
@@ -281,14 +284,17 @@ mod tests {
     }
 
     #[test]
-    fn a_single_script_character_matches_as_a_prefix_but_a_bigram_does_not() {
-        // Index tokens of these scripts are at most two characters, so a star on a bigram only
-        // forces a range scan; a lone character must reach the bigrams that start with it.
+    fn a_lone_script_character_is_a_prefix_only_when_it_is_the_whole_query() {
         assert_eq!(fts_match_query("东", 1, Some(2)).unwrap(), "\"东\"*");
         assert_eq!(fts_match_query("ก", 1, Some(2)).unwrap(), "\"ก\"*");
+        // A particle among other words must not match every bigram that starts with it.
         assert_eq!(
             fts_match_query("a 东 indexer", 1, Some(2)).unwrap(),
-            "\"a\" OR \"东\"* OR \"indexer\"*"
+            "\"a\" OR \"东\" OR \"indexer\"*"
+        );
+        assert_eq!(
+            fts_match_query("로마 의 면적", 1, Some(2)).unwrap(),
+            "\"로마\" OR \"의\" OR \"면적\""
         );
         assert_eq!(fts_match_query("东", 1, None).unwrap(), "\"东\"");
     }
