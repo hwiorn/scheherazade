@@ -4,7 +4,7 @@
 
 use crate::arms::{Arm, Star, build_arm, match_expr};
 use crate::clock::CpuTimer;
-use crate::data::Dataset;
+use crate::data::{Dataset, Query};
 use crate::run::{Outcome, score, timed_queries};
 use crate::systems::sizes;
 use anyhow::{Result, bail};
@@ -93,25 +93,81 @@ fn checkpoint_path(dir: &Path, dataset: &str, arm: &str) -> PathBuf {
     dir.join(format!("{}.{}.json", clean(dataset), clean(arm)))
 }
 
+/// FNV-1a over bytes: a content fingerprint of a dataset, not a security hash.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn count(&mut self, n: usize) {
+        self.bytes(&(n as u64).to_le_bytes());
+    }
+
+    /// A length-prefixed field, so `ab` + `c` and `a` + `bc` hash differently.
+    fn field(&mut self, s: &str) {
+        self.count(s.len());
+        self.bytes(s.as_bytes());
+    }
+}
+
+/// What a run's scores depend on: the query ids and texts, the relevant passages of each query and
+/// the passage ids, each sorted, so a reordered copy of the same dataset has the same fingerprint
+/// and a dataset with other judgements does not, whatever its name and size.
+fn fingerprint(ds: &Dataset) -> String {
+    let mut h = Fnv::new();
+    let mut queries: Vec<&Query> = ds.queries.iter().collect();
+    queries.sort_by(|a, b| a.id.cmp(&b.id));
+    h.count(queries.len());
+    for q in queries {
+        h.field(&q.id);
+        h.field(&q.text);
+        let mut relevant = ds.relevant(&q.id);
+        relevant.sort();
+        h.count(relevant.len());
+        for id in &relevant {
+            h.field(id);
+        }
+    }
+    let mut ids: Vec<&str> = ds.docs.iter().map(|d| d.id.as_str()).collect();
+    ids.sort_unstable();
+    h.count(ids.len());
+    for id in ids {
+        h.field(id);
+    }
+    format!("{:016x}", h.0)
+}
+
 /// The scores saved in `path`, after checking they come from a run of this dataset: same name,
-/// same number of queries and passages. A checkpoint of another run is an error, never reused.
+/// same number of queries and passages, same content fingerprint. A checkpoint of another run is
+/// an error, never reused.
 fn load_checkpoint(
     path: &Path,
     dataset: &str,
     ds: &Dataset,
+    expected: &str,
 ) -> Result<serde_json::Map<String, Value>> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let (n_queries, n_docs) = (ds.queries.len() as u64, ds.docs.len() as u64);
     let same = v["dataset"].as_str() == Some(dataset)
         && v["n_queries"].as_u64() == Some(n_queries)
-        && v["n_docs"].as_u64() == Some(n_docs);
+        && v["n_docs"].as_u64() == Some(n_docs)
+        && v["fingerprint"].as_str() == Some(expected);
     if !same {
         bail!(
-            "checkpoint {} is from another run (dataset {}, n_queries {}, n_docs {}) but this run is dataset {dataset:?}, n_queries {n_queries}, n_docs {n_docs}; delete it or point SEGEVAL_CKPT elsewhere",
+            "checkpoint {} is from another run (dataset {}, n_queries {}, n_docs {}, fingerprint {}) but this run is dataset {dataset:?}, n_queries {n_queries}, n_docs {n_docs}, fingerprint {expected}; delete it or point SEGEVAL_CKPT elsewhere",
             path.display(),
             v["dataset"],
             v["n_queries"],
             v["n_docs"],
+            v["fingerprint"],
         );
     }
     match &v["systems"] {
@@ -140,10 +196,11 @@ pub fn run_arms_checkpointed(
         .collect();
     let mut systems = serde_json::Map::new();
     let mut failed = serde_json::Map::new();
+    let content = ckpt.map(|_| fingerprint(ds)).unwrap_or_default();
     for &arm_name in arm_names {
         let saved = ckpt.map(|d| checkpoint_path(d, name, arm_name));
         if let Some(p) = saved.as_ref().filter(|p| p.exists()) {
-            for (k, s) in load_checkpoint(p, name, ds)? {
+            for (k, s) in load_checkpoint(p, name, ds, &content)? {
                 systems.insert(k, s);
             }
             continue;
@@ -199,6 +256,7 @@ pub fn run_arms_checkpointed(
                     "dataset": name,
                     "n_queries": ds.queries.len(),
                     "n_docs": ds.docs.len(),
+                    "fingerprint": content,
                     "systems": mine,
                 }))?,
             )?;
@@ -412,7 +470,10 @@ mod tests {
             run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path())).unwrap();
         assert!(ckpt.path().join("tiny.S2.json").exists());
         // a poisoned checkpoint proves the second run read the file rather than recomputing
-        let poisoned = r#"{"dataset":"tiny","n_queries":4,"n_docs":4,"systems":{"S2":{"ndcg10":[9.0,9.0,9.0,9.0]}}}"#;
+        let poisoned = format!(
+            r#"{{"dataset":"tiny","n_queries":4,"n_docs":4,"fingerprint":"{}","systems":{{"S2":{{"ndcg10":[9.0,9.0,9.0,9.0]}}}}}}"#,
+            fingerprint(&ds)
+        );
         fs::write(ckpt.path().join("tiny.S2.json"), poisoned).unwrap();
         let second =
             run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path())).unwrap();
@@ -504,6 +565,49 @@ mod tests {
             fs::read_link(dir.join("corpus.jsonl")).unwrap(),
             fs::read_to_string(dir.join("corpus.jsonl")).unwrap(),
         )
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_same_named_same_sized_dataset_with_other_judgements_is_refused() {
+        let (_a_keep, a) = tiny();
+        let (_b_keep, b) = tiny_with("q1\td4\t1\nq2\td3\t1\nq3\td2\t1\nq4\td1\t1\n");
+        let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        run_arms_checkpointed("x", &a, work.path(), &["S2"], Some(ckpt.path())).unwrap();
+        let err = run_arms_checkpointed("x", &b, work.path(), &["S2"], Some(ckpt.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("fingerprint") && err.contains("checkpoint"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_order_and_sees_judgements_texts_and_passage_ids() {
+        let (_keep, mut ds) = tiny();
+        let before = fingerprint(&ds);
+        assert_eq!(before.len(), 16);
+        ds.queries.reverse();
+        ds.docs.reverse();
+        assert_eq!(fingerprint(&ds), before, "order must not matter");
+        let (_other_keep, other) = tiny_with("q1\td4\t1\nq2\td3\t1\nq3\td2\t1\nq4\td1\t1\n");
+        assert_ne!(fingerprint(&other), before, "other judgements");
+        ds.queries[0].text.push('x');
+        assert_ne!(fingerprint(&ds), before, "other query text");
+        ds.queries[0].text.pop();
+        assert_eq!(fingerprint(&ds), before);
+        ds.docs[0].id.push('x');
+        assert_ne!(fingerprint(&ds), before, "other passage ids");
+    }
+
+    #[test]
+    fn fingerprint_fields_are_length_prefixed() {
+        let (mut a, mut b) = (Fnv::new(), Fnv::new());
+        a.field("ab");
+        a.field("c");
+        b.field("a");
+        b.field("bc");
+        assert_ne!(a.0, b.0);
     }
 
     #[test]
