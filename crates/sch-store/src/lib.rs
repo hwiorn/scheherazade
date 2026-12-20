@@ -158,11 +158,19 @@ fn is_busy_error(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn retry_busy<T, F>(mut op: F) -> Result<T>
+fn retry_busy<T, F>(op: F) -> Result<T>
 where
     F: FnMut() -> std::result::Result<T, rusqlite::Error>,
 {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    retry_busy_for(Duration::from_secs(5), op)
+}
+
+/// `retry_busy` with a caller-chosen deadline, for the one wait that is known to be long.
+fn retry_busy_for<T, F>(wait: Duration, mut op: F) -> Result<T>
+where
+    F: FnMut() -> std::result::Result<T, rusqlite::Error>,
+{
+    let deadline = std::time::Instant::now() + wait;
     let mut delay_ms = 15u64;
     loop {
         match op() {
@@ -388,6 +396,9 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
+        // First, so an opener that finds another process rebuilding the document FTS waits for
+        // it here with the long deadline instead of failing on the shorter one of the steps below.
+        self.rebuild_stale_doc_fts()?;
         let ver: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))

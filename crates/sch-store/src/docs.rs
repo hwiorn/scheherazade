@@ -6,13 +6,72 @@
 //! file deletion, cascade). Mentions and links extracted from each section are kept raw so the
 //! doc-to-code resolution (`doc_refs.rs`) can be recomputed when code changes.
 
-use super::{Store, retry_busy};
+use super::{Store, retry_busy, retry_busy_for};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sch_docs::sections::DocSection;
 use sch_docs::tokens::{fts_match_query, index_text, query_terms};
+use std::time::Duration;
 
-pub(super) const DOC_SECTIONS_SCHEMA: &str = "
+/// The FTS table's tokenizer declaration, one literal for the schema, the rebuild and the check
+/// that finds a table declared differently (the rebuild would loop on every open if they drifted).
+/// Combining marks stay inside words, matching the query-side split in `sch_docs::tokens`.
+macro_rules! fts_tokenizer {
+    () => {
+        "unicode61 categories 'L* N* Co M*'"
+    };
+}
+const FTS_TOKENIZER: &str = fts_tokenizer!();
+
+/// Meta key recording that the FTS content is in the current format, and under which extraction
+/// policy that was last known to hold.
+const DOC_FTS_FORMAT_KEY: &str = "doc_fts_format";
+const DOC_FTS_FORMAT: &str = "2";
+/// The first extraction policy number whose rows are written bigrammed (`12:compact`).
+const FTS_FORMAT_MIN_POLICY: u32 = 12;
+/// How long an opener waits for another process's rebuild of a big index to finish.
+const REBUILD_WAIT: Duration = Duration::from_secs(300);
+
+/// Lets a test stop or slow `rebuild_stale_doc_fts` after a given number of refilled rows, on the
+/// calling thread only.
+#[cfg(test)]
+pub(super) mod rebuild_hook {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Action {
+        Fail,
+        Sleep(Duration),
+    }
+
+    thread_local! {
+        static AT: Cell<Option<(usize, Action)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(after_rows: usize, action: Action) {
+        AT.with(|c| c.set(Some((after_rows, action))));
+    }
+
+    pub(super) fn on_row(done: usize) -> rusqlite::Result<()> {
+        AT.with(|c| match c.get() {
+            Some((n, action)) if n == done => {
+                c.set(None);
+                match action {
+                    Action::Fail => Err(rusqlite::Error::ExecuteReturnedResults),
+                    Action::Sleep(d) => {
+                        std::thread::sleep(d);
+                        Ok(())
+                    }
+                }
+            }
+            _ => Ok(()),
+        })
+    }
+}
+
+pub(super) const DOC_SECTIONS_SCHEMA: &str = concat!(
+    "
 CREATE TABLE IF NOT EXISTS doc_sections (
     id INTEGER PRIMARY KEY,
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -29,7 +88,9 @@ CREATE TABLE IF NOT EXISTS doc_sections (
 );
 CREATE INDEX IF NOT EXISTS idx_doc_sections_file ON doc_sections(file_id, line_start);
 CREATE INDEX IF NOT EXISTS idx_doc_sections_parent ON doc_sections(parent_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_doc_sections USING fts5(content, tokenize=\"unicode61 categories 'L* N* Co M*'\");
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_doc_sections USING fts5(content, tokenize=\"",
+    fts_tokenizer!(),
+    "\");
 CREATE TRIGGER IF NOT EXISTS doc_sections_ad AFTER DELETE ON doc_sections BEGIN
     DELETE FROM fts_doc_sections WHERE rowid = OLD.id;
 END;
@@ -63,12 +124,9 @@ CREATE TABLE IF NOT EXISTS doc_refs (
     PRIMARY KEY (section_id, symbol_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_doc_refs_symbol ON doc_refs(symbol_id);
-";
+"
+);
 
-/// What the FTS table declaration must contain: combining marks stay inside words, matching the
-/// query-side split in `sch_docs::tokens`. An index whose table lacks it was built by an older
-/// binary and is rebuilt on open.
-const FTS_TOKENIZER_MARKER: &str = "categories 'L* N* Co M*'";
 const SNIPPET_CHARS: usize = 200;
 pub const DEFAULT_SECTION_CHARS: usize = 2000;
 const MENTION_SEP: char = '\n';
@@ -209,6 +267,16 @@ pub(super) fn replace_file_sections(
     Ok(())
 }
 
+/// One `sch_meta` value, read through whatever connection or transaction the caller holds.
+fn meta_in(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM sch_meta WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 pub(super) fn split_names(joined: &str) -> Vec<String> {
     if joined.is_empty() {
         return Vec::new();
@@ -244,40 +312,93 @@ impl Store {
     }
 
     /// `CREATE ... IF NOT EXISTS` never changes the tokenizer of a table that exists, so an index
-    /// built by an older binary keeps `unicode61` without combining marks. Drop the table and
-    /// refill it from `doc_sections` in one write transaction: a crash leaves the old table, a
-    /// finished run leaves the new one, and the recheck inside the transaction makes two
-    /// processes opening the index at once rebuild it once. Searches work from the moment this
-    /// returns; the extraction-policy conversion then re-extracts every file as usual.
-    fn rebuild_stale_doc_fts(&self) -> Result<()> {
-        retry_busy(|| {
+    /// built by an older binary keeps `unicode61` without combining marks, and an older binary that
+    /// converts a newer index writes its rows into the new table without bigrams. Either way the
+    /// table is dropped and refilled from `doc_sections` in one write transaction: a failure
+    /// leaves the old table untouched (all or nothing, no partial state to resume), a finished run
+    /// leaves the new one, and the recheck inside the transaction makes two processes opening the
+    /// index at once rebuild it once. Searches work from the moment this returns; the
+    /// extraction-policy conversion then re-extracts every file as usual.
+    ///
+    /// The check is a plain read first, so an up-to-date index takes no write lock. An opener that
+    /// finds a rebuild pending while another process runs it waits for the lock up to
+    /// `REBUILD_WAIT`, much longer than an ordinary migration step.
+    pub(super) fn rebuild_stale_doc_fts(&self) -> Result<()> {
+        if !self.doc_fts_is_stale(&self.conn)? {
+            return Ok(());
+        }
+        retry_busy_for(REBUILD_WAIT, || {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            let declared: String = tx.query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
-                [],
-                |r| r.get(0),
-            )?;
-            if declared.contains(FTS_TOKENIZER_MARKER) {
+            if !self.doc_fts_is_stale(&tx)? {
                 return Ok(());
             }
-            tx.execute_batch(
+            let policy = meta_in(&tx, "extraction_policy_version")?.unwrap_or_default();
+            tx.execute_batch(&format!(
                 "DROP TABLE fts_doc_sections;
-                 CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize=\"unicode61 categories 'L* N* Co M*'\");",
-            )?;
+                 CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize=\"{FTS_TOKENIZER}\");"
+            ))?;
             {
                 let mut read = tx.prepare("SELECT id, heading_path, text FROM doc_sections")?;
                 let mut write =
                     tx.prepare("INSERT INTO fts_doc_sections(rowid, content) VALUES (?1, ?2)")?;
                 let mut rows = read.query([])?;
+                #[allow(unused_mut, unused_variables)]
+                let mut done = 0usize;
                 while let Some(r) = rows.next()? {
+                    #[cfg(test)]
+                    {
+                        rebuild_hook::on_row(done)?;
+                        done += 1;
+                    }
                     let (id, heading, text): (i64, String, String) =
                         (r.get(0)?, r.get(1)?, r.get(2)?);
                     write.execute(params![id, index_text(&heading, &text)])?;
                 }
             }
+            tx.execute(
+                "INSERT OR REPLACE INTO sch_meta(key, value) VALUES (?1, ?2)",
+                params![DOC_FTS_FORMAT_KEY, format!("{DOC_FTS_FORMAT}:{policy}")],
+            )?;
             tx.commit()
         })?;
         Ok(())
+    }
+
+    /// Whether the FTS table must be rebuilt: it is declared with another tokenizer, or its rows
+    /// may have been written by another format. Rows are in the current format when the stamp is
+    /// there and the extraction policy is one this format writes (`12:*` and later, or a blank
+    /// policy while a conversion toward one runs); under an older policy they were last known good
+    /// only if the stamp names that very policy, which is how a table rebuilt under `11:*` is not
+    /// rebuilt again before the next sync converts it.
+    fn doc_fts_is_stale(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        let declared: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(declared) = declared else {
+            return Ok(false);
+        };
+        if !declared.contains(FTS_TOKENIZER) {
+            return Ok(true);
+        }
+        let Some(stamp) = meta_in(conn, DOC_FTS_FORMAT_KEY)? else {
+            return Ok(true);
+        };
+        let policy = meta_in(conn, "extraction_policy_version")?.unwrap_or_default();
+        let target = meta_in(conn, "conversion_target_policy")?.unwrap_or_default();
+        let writes_current_format = |p: &str| {
+            p.split(':')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n >= FTS_FORMAT_MIN_POLICY)
+        };
+        let trusted = writes_current_format(&policy)
+            || (policy.is_empty() && writes_current_format(&target))
+            || stamp == format!("{DOC_FTS_FORMAT}:{policy}");
+        Ok(!trusted)
     }
 
     /// Ranked search over heading sections: BM25 on the identifier-expanded text, OR-ed terms,
@@ -843,11 +964,11 @@ mod tests {
             let mut s = Store::open(&db).unwrap();
             put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
             downgrade_fts(&s);
-            assert!(!fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
+            assert!(!fts_declaration(&s).contains(FTS_TOKENIZER));
             assert!(headings(&s, "首都").is_empty());
         }
         let s = Store::open(&db).unwrap();
-        assert!(fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
+        assert!(fts_declaration(&s).contains(FTS_TOKENIZER));
         assert_eq!(
             s.doc_fts_row_count().unwrap(),
             s.doc_section_count().unwrap()
@@ -855,26 +976,6 @@ mod tests {
         assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
         assert_eq!(headings(&s, "เมืองหลวง"), ["ไทย"]);
         assert_eq!(headings(&s, "Моско\u{301}вский"), ["Русский"]);
-    }
-
-    #[test]
-    fn a_rebuild_that_stops_before_it_commits_leaves_the_old_table_and_the_next_open_finishes_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("idx.db");
-        {
-            let mut s = Store::open(&db).unwrap();
-            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
-            downgrade_fts(&s);
-            // A process killed mid-rebuild: the drop and the partial refill never commit.
-            s.conn
-                .execute_batch("BEGIN IMMEDIATE; DROP TABLE fts_doc_sections;")
-                .unwrap();
-            s.conn.execute_batch("ROLLBACK").unwrap();
-            assert!(!fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
-        }
-        let s = Store::open(&db).unwrap();
-        assert!(fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
-        assert_eq!(headings(&s, "东京"), ["世界"]);
     }
 
     #[test]
@@ -939,5 +1040,150 @@ mod tests {
             "# NFD\nこ\u{3099}みのひ\n# Other\nことのは\n",
         );
         assert_eq!(headings(&s, "こ\u{3099}み"), ["NFD"]);
+    }
+
+    fn sentinel(s: &Store) {
+        s.conn
+            .execute(
+                "INSERT INTO fts_doc_sections(rowid, content) VALUES (999999, 'sentinel')",
+                [],
+            )
+            .unwrap();
+    }
+
+    fn rows(s: &Store) -> i64 {
+        s.doc_fts_row_count().unwrap()
+    }
+
+    #[test]
+    fn a_failure_inside_the_refill_leaves_the_old_table_intact_and_the_next_open_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        let sections = {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            downgrade_fts(&s);
+            s.doc_section_count().unwrap()
+        };
+        assert!(sections > 3);
+        rebuild_hook::set(3, rebuild_hook::Action::Fail);
+        assert!(Store::open(&db).is_err());
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let declared: String = raw
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!declared.contains(FTS_TOKENIZER), "{declared}");
+        let old_rows: i64 = raw
+            .query_row("SELECT COUNT(*) FROM fts_doc_sections", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_rows, sections, "the old table still holds every row");
+        drop(raw);
+        let s = Store::open(&db).unwrap();
+        assert!(fts_declaration(&s).contains(FTS_TOKENIZER));
+        assert_eq!(rows(&s), sections);
+        assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
+    }
+
+    #[test]
+    fn a_second_open_waits_for_a_slow_rebuild_instead_of_failing_with_database_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            downgrade_fts(&s);
+        }
+        let first = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                // Holds the write lock for longer than the 5 s a migration step used to wait.
+                rebuild_hook::set(
+                    1,
+                    rebuild_hook::Action::Sleep(std::time::Duration::from_secs(7)),
+                );
+                Store::open(&db).map(|_| ())
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let second = Store::open(&db).expect("the second opener waits for the rebuild");
+        first.join().unwrap().unwrap();
+        assert!(fts_declaration(&second).contains(FTS_TOKENIZER));
+        assert_eq!(headings(&second, "首都"), ["世界", "日本語"]);
+    }
+
+    /// What a binary before 0.6.0 does to an upgraded index: converts it under its own policy
+    /// (blank while it runs, `11:compact` at the end) and writes section text into the table as it
+    /// is, without bigrams, leaving the new tokenizer declaration alone.
+    fn old_binary_converts(s: &Store) {
+        s.set_meta("extraction_policy_version", "").unwrap();
+        s.conn
+            .execute_batch(
+                "DELETE FROM fts_doc_sections;
+                 INSERT INTO fts_doc_sections(rowid, content)
+                     SELECT id, heading_path || char(10) || text FROM doc_sections;",
+            )
+            .unwrap();
+        s.set_meta("extraction_policy_version", "11:compact")
+            .unwrap();
+    }
+
+    #[test]
+    fn an_index_an_older_binary_converted_back_is_rebuilt_on_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            s.set_meta("extraction_policy_version", "12:compact")
+                .unwrap();
+        }
+        drop(Store::open(&db).unwrap());
+        {
+            let s = Store::open(&db).unwrap();
+            assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
+            old_binary_converts(&s);
+            assert!(
+                headings(&s, "首都").is_empty(),
+                "the old rows are not bigrammed"
+            );
+        }
+        let s = Store::open(&db).unwrap();
+        assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
+        // Still the old policy, nothing converted yet: opening again does not rebuild again.
+        sentinel(&s);
+        let n = rows(&s);
+        drop(s);
+        let s = Store::open(&db).unwrap();
+        assert_eq!(rows(&s), n);
+    }
+
+    #[test]
+    fn a_conversion_by_this_binary_never_triggers_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            s.set_meta("extraction_policy_version", "12:compact")
+                .unwrap();
+        }
+        drop(Store::open(&db).unwrap());
+        let s = Store::open(&db).unwrap();
+        sentinel(&s);
+        let n = rows(&s);
+        for (policy, target) in [("12:compact", ""), ("", "12:compact"), ("", "13:compact")] {
+            s.set_meta("extraction_policy_version", policy).unwrap();
+            s.set_meta("conversion_target_policy", target).unwrap();
+            drop(s_reopen(&db));
+            assert_eq!(rows(&s), n, "policy {policy:?} target {target:?}");
+        }
+    }
+
+    fn s_reopen(db: &std::path::Path) -> Store {
+        Store::open(db).unwrap()
     }
 }

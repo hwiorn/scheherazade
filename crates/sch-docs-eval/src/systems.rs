@@ -76,7 +76,7 @@ impl Index {
         } else {
             query.to_lowercase()
         };
-        let Some(m) = match_query(
+        let Some(m) = frozen_whole_word_match_query(
             &q,
             min_chars,
             self.variant
@@ -97,9 +97,16 @@ impl Index {
     }
 }
 
-/// OR-ed quoted terms of the identifier-expanded query, split at non-alphanumerics; terms of at
+/// FROZEN BASELINE, deliberately not the shipped `sch_docs::tokens::fts_match_query`: that one now
+/// bigrams CJK/Thai runs, which would turn every variant of this harness into the same system. This
+/// is the whole-word query builder of 0.5.0 and must not follow the shipped code. OR-ed quoted
+/// terms of the identifier-expanded query, split at non-alphanumerics; terms of at
 /// least `prefix_min_chars` characters also match as prefixes. `None` when no term survives.
-fn match_query(text: &str, min_chars: usize, prefix_min_chars: Option<usize>) -> Option<String> {
+fn frozen_whole_word_match_query(
+    text: &str,
+    min_chars: usize,
+    prefix_min_chars: Option<usize>,
+) -> Option<String> {
     let mut terms: Vec<String> = Vec::new();
     for raw in expand_identifiers(text).split(|c: char| !c.is_alphanumeric()) {
         let term = raw.to_lowercase();
