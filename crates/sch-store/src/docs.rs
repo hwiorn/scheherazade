@@ -1186,4 +1186,28 @@ mod tests {
     fn s_reopen(db: &std::path::Path) -> Store {
         Store::open(db).unwrap()
     }
+
+    #[test]
+    fn very_long_chinese_and_thai_queries_return_without_error_in_bounded_time() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        let han: String = (0..1000u32)
+            .map(|i| char::from_u32(0x4E00 + i * 7 % 3000).unwrap())
+            .collect();
+        let thai: String = (0..1000u32)
+            .map(|i| char::from_u32(0x0E01 + i * 13 % 58).unwrap())
+            .collect();
+        for query in [
+            han.clone(),
+            thai,
+            format!("东京是日本的首都 {han}"),
+            "东京是日本的首都".repeat(200),
+        ] {
+            let started = std::time::Instant::now();
+            s.search_doc_sections(&query, 10).unwrap();
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+        // The cap keeps the first terms, so a long query that starts with a real word still finds it.
+        assert_eq!(headings(&s, &format!("东京 {han}")), ["世界"]);
+    }
 }
