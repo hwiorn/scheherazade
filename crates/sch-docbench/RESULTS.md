@@ -599,3 +599,66 @@ carries roughly +-30% noise (English and Russian, which the change should not mo
 0.51x in index CPU time for that reason). Query latency for ja, zh, ko and th rises because a bigram query
 matches many more passages than the old query that matched almost none. hi, ar, de, es and fr were not
 re-run; their numbers rest on the first run.
+
+## Heading weight in the FTS ranking (measured, not shipped)
+
+Question: does ranking a match in the heading path above a match in the body improve `search_documents`?
+The FTS table holds one column, `content`, the identifier-expanded heading path followed by the body. The
+candidate split it into `heading` and `body` and ranked with `bm25(fts_doc_sections, w, 1.0)`. This is my own
+inference, not a port: KAG chunks carry a title field, and that is all the idea rests on; no KAG file
+was read for a weight, and this crate does not claim KAG weights its title.
+
+Method. A throwaway prototype (not committed; `index_columns` in `sch_docs::tokens`, a two-column table, `w` read
+from an environment variable at query time) ran system A, the shipped path through
+`Store::commit_file_batch` and `search_doc_sections`, over the MIRACL subsets of all 11 languages (prepared again with
+`scripts/prep_miracl.py`, seed 42; the judged-passage counts match the table under "Data") and over two
+technical-docs sets, for `w` in {1, 1.5, 2, 3, 5}. `w = 1` was run next to the unchanged 0.6.0 code on 9 of the 11
+sets and the 2 technical-docs sets (ar, en, hi, ja, ko, th, zh): the per-query nDCG@10, MRR@10, Recall@10 and
+Recall@100 are identical, so the split with `w = 1` is the shipped ranking. Differences against `w = 1` are paired,
+per query; the interval is the 95% percentile bootstrap (2000 resamples, seed 20260) of the mean difference, computed
+by a separate script that implements the same definitions as `docbench report`. `1.5` was added after seeing that
+Hindi fell at 2 and was not in the set fixed in advance; treat it as exploratory.
+
+The benchmark puts the passage title into `heading_path` (`systems.rs`, `item_for`), as the indexer does for a real
+heading, with one difference that limits what MIRACL can say: a MIRACL title is a one-level Wikipedia article name
+shared by every passage of that article, while a real `heading_path` is a chain (`Guide > Setup > Install`) whose
+last element is specific to its section. Technical-docs sets (rebuilt for this run; not committed, they contain
+private project text): 2,533 heading sections of the Scheherazade README, this file and the top-level Markdown files
+of a private docs folder (Korean and English, many identifiers). `tech-gen`: 300 verbatim sentences of random sections,
+gold = that section; these copy body text and so favour the body. `tech-title`: 300 queries equal to the last
+heading element of a section whose title is unique, gold = that section; these favour the heading, are nearly
+saturated (0.97) and are an upper bound for the benefit. Neither is a sample of real agent queries.
+
+nDCG@10 at `w = 1`, then the paired difference (95% interval) at each weight; `*` marks an interval entirely below zero.
+
+| set | n | w=1 | w=1.5 | w=2 | w=3 | w=5 |
+|---|---|---|---|---|---|---|
+| ar | 1000 | 0.6250 | +0.0014 [-0.0030,+0.0061] | +0.0028 [-0.0031,+0.0090] | +0.0047 [-0.0035,+0.0129] | +0.0003 [-0.0091,+0.0097] |
+| de | 305 | 0.4743 | +0.0004 [-0.0069,+0.0075] | -0.0010 [-0.0100,+0.0085] | +0.0007 [-0.0103,+0.0120] | +0.0010 [-0.0126,+0.0142] |
+| en | 1000 | 0.5792 | +0.0023 [-0.0015,+0.0062] | +0.0038 [-0.0020,+0.0091] | +0.0042 [-0.0033,+0.0112] | -0.0006 [-0.0101,+0.0084] |
+| es | 1000 | 0.6171 | +0.0068 [+0.0032,+0.0106] | +0.0076 [+0.0027,+0.0124] | +0.0089 [+0.0023,+0.0151] | +0.0076 [-0.0006,+0.0158] |
+| fr | 1000 | 0.4430 | +0.0000 [-0.0048,+0.0051] | +0.0009 [-0.0053,+0.0077] | +0.0002 [-0.0083,+0.0087] | -0.0053 [-0.0151,+0.0049] |
+| hi | 1000 | 0.5348 | -0.0040 [-0.0076,-0.0006] * | -0.0071 [-0.0123,-0.0021] * | -0.0110 [-0.0174,-0.0044] * | -0.0168 [-0.0245,-0.0090] * |
+| ja | 1000 | 0.5716 | +0.0144 [+0.0090,+0.0197] | +0.0189 [+0.0117,+0.0260] | +0.0253 [+0.0161,+0.0342] | +0.0299 [+0.0195,+0.0396] |
+| ko | 1000 | 0.5086 | -0.0009 [-0.0046,+0.0028] | -0.0046 [-0.0094,+0.0002] | -0.0060 [-0.0119,+0.0006] | -0.0149 [-0.0227,-0.0068] * |
+| ru | 1000 | 0.5731 | +0.0094 [+0.0047,+0.0146] | +0.0154 [+0.0093,+0.0218] | +0.0145 [+0.0066,+0.0223] | +0.0170 [+0.0072,+0.0265] |
+| th | 1000 | 0.5770 | +0.0121 [+0.0076,+0.0167] | +0.0144 [+0.0079,+0.0210] | +0.0211 [+0.0123,+0.0297] | +0.0188 [+0.0083,+0.0298] |
+| zh | 1000 | 0.3918 | +0.0023 [-0.0015,+0.0063] | +0.0050 [+0.0001,+0.0102] | +0.0073 [+0.0004,+0.0146] | +0.0095 [+0.0009,+0.0183] |
+| tech-gen | 300 | 0.9426 | -0.0037 [-0.0077,-0.0007] * | -0.0066 [-0.0134,-0.0014] * | -0.0100 [-0.0191,-0.0030] * | -0.0132 [-0.0232,-0.0050] * |
+| tech-title | 300 | 0.9695 | +0.0050 [-0.0009,+0.0120] | +0.0077 [-0.0004,+0.0167] | +0.0084 [-0.0026,+0.0202] | +0.0089 [-0.0025,+0.0215] |
+
+Mean difference over the 11 MIRACL languages (nDCG@10 / MRR@10 / Recall@10 / Recall@100): `w = 1.5` +0.0040 / +0.0016 /
++0.0080 / +0.0026; `w = 2` +0.0051 / +0.0011 / +0.0109 / +0.0039; `w = 3` +0.0064 / +0.0017 / +0.0142 / +0.0049;
+`w = 5` +0.0042 / 0.0000 / +0.0115 / +0.0050. nDCG@10 and MRR@10 fall beyond noise for Hindi and `tech-gen` at every
+weight above 1, and for Korean at `w = 5`; Recall@10 and Recall@100 have no such set.
+
+Decision: not shipped. The rule fixed in advance was to adopt a weight only if no language regresses beyond noise and
+the mean improves. The mean improves at every weight, but every weight above 1 loses beyond noise on Hindi and on the
+lexical-copy technical queries, and the split with `w = 1` ranks exactly as the single column does while costing a
+schema change that an older 0.6.0 binary cannot write into (it inserts into `content`). The gain concentrates in
+Japanese, Thai, Russian and Spanish (up to +0.030 at `w = 5` in Japanese), where the Wikipedia title is the best
+single signal; whether real project docs behave like that is not shown: `tech-title`, the set built to favour
+headings, gains +0.005 to +0.009 and its intervals contain zero. A per-script weight would be fitted to these sets
+and was not tried. Not measured: real agent queries over project docs (no such set exists here), the effect of a
+weight below 1, latency (the host was at load average 45 to 95 during the runs).
+
