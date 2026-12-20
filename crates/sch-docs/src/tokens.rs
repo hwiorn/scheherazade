@@ -1,16 +1,43 @@
-//! Identifier-aware tokenization for document search: applied identically at index and query time
-//! so `getUserName`, `read_file_sync` and `crates/sch-store/src/lib.rs` match their words while
-//! the original token stays searchable.
+//! Identifier- and script-aware tokenization for document search, applied identically at index
+//! and query time: `getUserName`, `read_file_sync` and `crates/sch-store/src/lib.rs` match their
+//! words while the original token stays searchable, and Han, Kana, Hangul and Thai runs become
+//! overlapping character bigrams (Lucene `CJKBigramFilter` style) because the FTS5 `unicode61`
+//! tokenizer cannot find a word inside a run of text written without spaces.
+//!
+//! The FTS table must be declared `unicode61 categories 'L* N* Co M*'` so combining marks (Thai
+//! vowel signs, Devanagari matras, Russian stress marks) stay inside their word; the query-side
+//! split here ([`crate::scripts::split_terms`] with marks kept) must agree with it.
+
+use crate::scripts::{Scripts, bigram_runs, split_terms};
+
+/// Scripts turned into bigrams, for index text and queries alike.
+const BIGRAM_SCRIPTS: Scripts = Scripts::CjkThai;
+
+/// Index text is cut here (before the bigram transform) so one huge section stays bounded.
+const MAX_INDEX_TEXT_BYTES: usize = crate::sections::MAX_SECTION_CHARS * 2;
 
 /// Return `text` with each identifier-like token followed by its lowercase component words.
-/// Plain prose and Korean tokens are unchanged; whitespace runs collapse to one space.
+/// Only tokens that are entirely ASCII are split: camelCase and snake_case are code conventions,
+/// and applying them to other scripts splits words that are not identifiers (Cyrillic `КакДела`,
+/// Latin with diacritics) at positions the benchmark measured as noise. Whitespace runs collapse
+/// to one space.
 pub fn expand_identifiers(text: &str) -> String {
+    expand_tokens(text, true)
+}
+
+/// [`expand_identifiers`] with the ASCII-only guard optional: `ascii_only = false` expands every
+/// token, as the shipped code did before the guard. The benchmark keeps that variant to measure
+/// what the guard buys; the index and query paths always use the guarded form.
+pub fn expand_tokens(text: &str, ascii_only: bool) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 2);
     for token in text.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
         out.push_str(token);
+        if ascii_only && !token.is_ascii() {
+            continue;
+        }
         let words = split_words(token);
         if words.len() >= 2 {
             for word in words {
@@ -20,6 +47,22 @@ pub fn expand_identifiers(text: &str) -> String {
         }
     }
     out
+}
+
+/// The text stored in the FTS table for a section: heading path and body, identifier-expanded,
+/// then CJK/Thai runs turned into bigrams.
+pub fn index_text(heading_path: &str, text: &str) -> String {
+    let mut raw = expand_identifiers(heading_path);
+    raw.push('\n');
+    raw.push_str(&expand_identifiers(text));
+    if raw.len() > MAX_INDEX_TEXT_BYTES {
+        let mut cut = MAX_INDEX_TEXT_BYTES;
+        while !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        raw.truncate(cut);
+    }
+    bigram_runs(&raw, BIGRAM_SCRIPTS)
 }
 
 fn is_word_char(c: char) -> bool {
@@ -56,12 +99,13 @@ fn split_segment(segment: &str, words: &mut Vec<String>) {
     words.push(chars[start..].iter().collect::<String>().to_lowercase());
 }
 
-/// The terms of a free-text query: expanded, split on non-alphanumerics, lowercased, deduplicated,
-/// keeping only terms of at least `min_chars` characters.
+/// The terms of a free-text query: expanded, bigrammed where the text is Han/Kana/Hangul/Thai,
+/// split where the index tokenizer splits (combining marks stay inside words), lowercased,
+/// deduplicated, keeping only terms of at least `min_chars` characters.
 pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
-    for raw in expand_identifiers(text).split(|c: char| !c.is_alphanumeric()) {
-        let term = raw.to_lowercase();
+    let prepared = bigram_runs(&expand_identifiers(text), BIGRAM_SCRIPTS);
+    for term in split_terms(&prepared, true) {
         if term.chars().count() >= min_chars && !terms.contains(&term) {
             terms.push(term);
         }
@@ -146,5 +190,63 @@ mod tests {
             fts_match_query("a 검색", 1, Some(2)).unwrap(),
             "\"a\" OR \"검색\"*"
         );
+    }
+
+    #[test]
+    fn only_tokens_that_are_entirely_ascii_are_expanded() {
+        assert_eq!(expand_identifiers("КакДела"), "КакДела");
+        assert_eq!(expand_identifiers("Привет_мир"), "Привет_мир");
+        assert_eq!(expand_identifiers("naïveBayes"), "naïveBayes");
+        assert_eq!(
+            expand_identifiers("getUserName КакДела"),
+            "getUserName get user name КакДела"
+        );
+    }
+
+    #[test]
+    fn cjk_runs_in_a_query_become_overlapping_bigram_terms() {
+        assert_eq!(
+            fts_match_query("东京是日本", 1, Some(2)).unwrap(),
+            "\"东京\"* OR \"京是\"* OR \"是日\"* OR \"日本\"*"
+        );
+        assert_eq!(fts_match_query("东", 1, Some(2)).unwrap(), "\"东\"");
+        assert_eq!(
+            fts_match_query("수도입니다", 1, Some(2)).unwrap(),
+            "\"수도\"* OR \"도입\"* OR \"입니\"* OR \"니다\"*"
+        );
+        assert_eq!(
+            fts_match_query("日本のテキスト", 1, None).unwrap(),
+            "\"日本\" OR \"本の\" OR \"のテ\" OR \"テキ\" OR \"キス\" OR \"スト\""
+        );
+    }
+
+    #[test]
+    fn combining_marks_stay_inside_a_query_term() {
+        assert_eq!(
+            fts_match_query("Моско\u{301}вский", 1, Some(2)).unwrap(),
+            "\"моско\u{301}вский\"*"
+        );
+        assert_eq!(
+            query_terms("है नमस्ते", 1),
+            vec!["है".to_string(), "नमस्ते".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_latin_word_beside_cjk_keeps_its_identifier_words() {
+        assert_eq!(
+            fts_match_query("getUserName 东京", 1, None).unwrap(),
+            "\"getusername\" OR \"get\" OR \"user\" OR \"name\" OR \"东京\""
+        );
+    }
+
+    #[test]
+    fn index_text_joins_heading_and_body_expanded_with_bigrams() {
+        assert_eq!(
+            index_text("Guide > getUserName", "东京是日本 and ไทย"),
+            "Guide > getUserName get user name 东京 京是 是日 日本 and ไท ทย"
+        );
+        let huge = "word ".repeat(crate::sections::MAX_SECTION_CHARS);
+        assert!(index_text("h", &huge).len() <= crate::sections::MAX_SECTION_CHARS * 2);
     }
 }

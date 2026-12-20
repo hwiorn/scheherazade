@@ -1,8 +1,11 @@
 //! In-memory FTS5 retrieval systems over document sections: the lexical variants being compared.
+//! These are the whole-word baselines (plain `unicode61` or `trigram`, identifier expansion, optional
+//! prefix matching) the shipped CJK/Thai bigram path was measured against; the shipped path itself
+//! is `sch_docs::tokens` and is benchmarked by `sch-docbench`.
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use sch_docs::tokens::{expand_identifiers, fts_match_query};
+use sch_docs::tokens::expand_identifiers;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tok {
@@ -73,7 +76,7 @@ impl Index {
         } else {
             query.to_lowercase()
         };
-        let Some(m) = fts_match_query(
+        let Some(m) = match_query(
             &q,
             min_chars,
             self.variant
@@ -92,6 +95,31 @@ impl Index {
         let rows = stmt.query_map(params![m, depth as i64], |r| r.get::<_, i64>(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
+}
+
+/// OR-ed quoted terms of the identifier-expanded query, split at non-alphanumerics; terms of at
+/// least `prefix_min_chars` characters also match as prefixes. `None` when no term survives.
+fn match_query(text: &str, min_chars: usize, prefix_min_chars: Option<usize>) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for raw in expand_identifiers(text).split(|c: char| !c.is_alphanumeric()) {
+        let term = raw.to_lowercase();
+        if term.chars().count() >= min_chars && !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    Some(
+        terms
+            .iter()
+            .map(|t| {
+                let star = prefix_min_chars.is_some_and(|m| t.chars().count() >= m);
+                format!("\"{t}\"{}", if star { "*" } else { "" })
+            })
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
 }
 
 #[cfg(test)]

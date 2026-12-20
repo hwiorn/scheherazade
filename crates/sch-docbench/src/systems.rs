@@ -11,7 +11,7 @@ use rusqlite::{Connection, params};
 use sch_core::{DocLine, FileKind, FileStat};
 use sch_docs::scripts::{Scripts, bigram_runs, char_ngrams, split_terms};
 use sch_docs::sections::DocSection;
-use sch_docs::tokens::expand_identifiers;
+use sch_docs::tokens::expand_tokens;
 use sch_store::{DocFileBatchItem, Store};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -284,22 +284,10 @@ fn match_expr(query: &str, xf: QueryXf) -> Option<String> {
     }
 }
 
-/// The shipped `expand_identifiers`, optionally only for tokens that are entirely ASCII (code
-/// identifiers and paths), leaving every other token untouched.
+/// The shipped identifier expansion, optionally for every token (`ascii_only = false`, the
+/// behaviour before the guard) instead of only tokens that are entirely ASCII.
 fn expand(text: &str, ascii_only: bool) -> String {
-    if !ascii_only {
-        return expand_identifiers(text);
-    }
-    text.split_whitespace()
-        .map(|t| {
-            if t.is_ascii() {
-                expand_identifiers(t)
-            } else {
-                t.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    expand_tokens(text, ascii_only)
 }
 
 fn index_text(doc_title: &str, text: &str, xf: IndexXf) -> String {
@@ -604,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_system_cannot_find_cjk_words_inside_running_text() {
+    fn the_shipped_system_finds_cjk_and_thai_words_inside_running_text() {
         let docs = [
             doc("zh1", "地理", "东京是日本的首都"),
             doc("ja1", "地理", "東京は日本の首都です"),
@@ -612,18 +600,12 @@ mod tests {
         ];
         let dir = tempfile::tempdir().unwrap();
         let idx = StoreIndex::build(dir.path(), &docs).unwrap();
-        for q in ["首都", "日本", "เมืองหลวง", "ประเทศไทย"]
-        {
-            assert!(
-                idx.search(q, 10).unwrap().is_empty(),
-                "A unexpectedly found {q}"
-            );
-        }
-        // Prefix matching rescues only a word that starts the run.
+        assert_eq!(idx.search("首都", 10).unwrap().len(), 2);
+        assert_eq!(idx.search("日本", 10).unwrap().len(), 2);
         assert_eq!(idx.search("东京", 10).unwrap(), vec![0]);
         assert_eq!(idx.search("東京", 10).unwrap(), vec![1]);
-        // The whole unsegmented run is the only thing that matches.
-        assert_eq!(idx.search("东京是日本的首都", 10).unwrap(), vec![0]);
+        assert_eq!(idx.search("เมืองหลวง", 10).unwrap(), vec![2]);
+        assert_eq!(idx.search("ประเทศไทย", 10).unwrap(), vec![2]);
     }
 
     #[test]
@@ -679,7 +661,7 @@ mod tests {
             ids(&spec("B"), &docs, "Моско\u{301}вский"),
             Vec::<String>::new()
         );
-        // the shipped query path splits at the mark too, but its prefix match on the first fragment rescues this case
+        // the shipped query path keeps the mark inside the word, as the table's tokenizer does
         let dir = tempfile::tempdir().unwrap();
         let idx = StoreIndex::build(dir.path(), &docs).unwrap();
         assert_eq!(idx.search("Моско\u{301}вский", 10).unwrap(), vec![0]);

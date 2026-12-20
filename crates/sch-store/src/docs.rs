@@ -8,9 +8,9 @@
 
 use super::{Store, retry_busy};
 use anyhow::Result;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sch_docs::sections::DocSection;
-use sch_docs::tokens::{expand_identifiers, fts_match_query, query_terms};
+use sch_docs::tokens::{fts_match_query, index_text, query_terms};
 
 pub(super) const DOC_SECTIONS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS doc_sections (
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS doc_sections (
 );
 CREATE INDEX IF NOT EXISTS idx_doc_sections_file ON doc_sections(file_id, line_start);
 CREATE INDEX IF NOT EXISTS idx_doc_sections_parent ON doc_sections(parent_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_doc_sections USING fts5(content, tokenize='unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_doc_sections USING fts5(content, tokenize=\"unicode61 categories 'L* N* Co M*'\");
 CREATE TRIGGER IF NOT EXISTS doc_sections_ad AFTER DELETE ON doc_sections BEGIN
     DELETE FROM fts_doc_sections WHERE rowid = OLD.id;
 END;
@@ -65,8 +65,10 @@ CREATE TABLE IF NOT EXISTS doc_refs (
 CREATE INDEX IF NOT EXISTS idx_doc_refs_symbol ON doc_refs(symbol_id);
 ";
 
-/// Sections bigger than this are cut in the FTS copy only (the stored text is already capped).
-const MAX_FTS_CHARS: usize = sch_docs::sections::MAX_SECTION_CHARS;
+/// What the FTS table declaration must contain: combining marks stay inside words, matching the
+/// query-side split in `sch_docs::tokens`. An index whose table lacks it was built by an older
+/// binary and is rebuilt on open.
+const FTS_TOKENIZER_MARKER: &str = "categories 'L* N* Co M*'";
 const SNIPPET_CHARS: usize = 200;
 pub const DEFAULT_SECTION_CHARS: usize = 2000;
 const MENTION_SEP: char = '\n';
@@ -189,16 +191,7 @@ pub(super) fn replace_file_sections(
         ])?;
         let id = tx.last_insert_rowid();
         ids.push(id);
-        let mut content = expand_identifiers(&s.heading_path);
-        content.push('\n');
-        content.push_str(&expand_identifiers(&s.text));
-        if content.len() > MAX_FTS_CHARS * 2 {
-            let mut cut = MAX_FTS_CHARS * 2;
-            while !content.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            content.truncate(cut);
-        }
+        let content = index_text(&s.heading_path, &s.text);
         ins_fts.execute(params![id, content])?;
         for m in &s.mentions {
             ins_mention.execute(params![
@@ -246,7 +239,45 @@ fn best_line<'a>(text: &'a str, terms: &[String]) -> (usize, &'a str) {
 
 impl Store {
     pub(super) fn migrate_doc_sections(&self) -> Result<()> {
-        retry_busy(|| self.conn.execute_batch(DOC_SECTIONS_SCHEMA))
+        retry_busy(|| self.conn.execute_batch(DOC_SECTIONS_SCHEMA))?;
+        self.rebuild_stale_doc_fts()
+    }
+
+    /// `CREATE ... IF NOT EXISTS` never changes the tokenizer of a table that exists, so an index
+    /// built by an older binary keeps `unicode61` without combining marks. Drop the table and
+    /// refill it from `doc_sections` in one write transaction: a crash leaves the old table, a
+    /// finished run leaves the new one, and the recheck inside the transaction makes two
+    /// processes opening the index at once rebuild it once. Searches work from the moment this
+    /// returns; the extraction-policy conversion then re-extracts every file as usual.
+    fn rebuild_stale_doc_fts(&self) -> Result<()> {
+        retry_busy(|| {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let declared: String = tx.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
+                [],
+                |r| r.get(0),
+            )?;
+            if declared.contains(FTS_TOKENIZER_MARKER) {
+                return Ok(());
+            }
+            tx.execute_batch(
+                "DROP TABLE fts_doc_sections;
+                 CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize=\"unicode61 categories 'L* N* Co M*'\");",
+            )?;
+            {
+                let mut read = tx.prepare("SELECT id, heading_path, text FROM doc_sections")?;
+                let mut write =
+                    tx.prepare("INSERT INTO fts_doc_sections(rowid, content) VALUES (?1, ?2)")?;
+                let mut rows = read.query([])?;
+                while let Some(r) = rows.next()? {
+                    let (id, heading, text): (i64, String, String) =
+                        (r.get(0)?, r.get(1)?, r.get(2)?);
+                    write.execute(params![id, index_text(&heading, &text)])?;
+                }
+            }
+            tx.commit()
+        })?;
+        Ok(())
     }
 
     /// Ranked search over heading sections: BM25 on the identifier-expanded text, OR-ed terms,
@@ -712,5 +743,159 @@ mod tests {
             panic!("not found")
         };
         assert_eq!(f.section.heading_path, "Setup");
+    }
+
+    const MULTILINGUAL: &str = "# 世界\n东京是日本的首都。\n# 日本語\n日本の首都は東京です。\n# 한국\n서울은 대한민국의 수도입니다\n# ไทย\nกรุงเทพมหานครเป็นเมืองหลวงของประเทศไทย\n# Русский\nМоско\u{301}вский университет\n# Decoy\nмоско вский\n# Code\n调用getUserName获取用户\n";
+
+    fn headings(s: &Store, query: &str) -> Vec<String> {
+        let mut h: Vec<String> = s
+            .search_doc_sections(query, 10)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.heading_path)
+            .collect();
+        h.sort();
+        h
+    }
+
+    #[test]
+    fn han_and_kana_words_are_found_inside_running_text() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        assert_eq!(headings(&s, "东京"), ["世界"]);
+        assert_eq!(headings(&s, "東京"), ["日本語"]);
+        assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
+        assert_eq!(headings(&s, "日本"), ["世界", "日本語"]);
+        assert_eq!(headings(&s, "テキスト"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_korean_stem_finds_the_inflected_word() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        assert_eq!(headings(&s, "수도"), ["한국"]);
+    }
+
+    #[test]
+    fn thai_words_with_combining_marks_stay_whole_and_are_found() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        assert_eq!(headings(&s, "เมืองหลวง"), ["ไทย"]);
+        assert_eq!(headings(&s, "ประเทศไทย"), ["ไทย"]);
+    }
+
+    #[test]
+    fn a_stress_marked_russian_query_is_not_split_at_the_mark() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        // The decoy holds the fragments "моско" and "вский" but not the marked word.
+        assert_eq!(headings(&s, "Моско\u{301}вский"), ["Русский"]);
+    }
+
+    #[test]
+    fn identifiers_beside_cjk_text_are_still_found() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        assert_eq!(headings(&s, "getUserName"), ["Code"]);
+        assert_eq!(headings(&s, "获取"), ["Code"]);
+        assert_eq!(headings(&s, "用户"), ["Code"]);
+    }
+
+    #[test]
+    fn identifier_lookups_keep_working_for_camel_and_snake_case() {
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "docs/ids.md",
+            "# A\ncall getUserName here\n# B\nthe user_name field\n",
+        );
+        assert_eq!(headings(&s, "getUserName"), ["A", "B"]);
+        assert_eq!(headings(&s, "user_name"), ["A", "B"]);
+    }
+
+    /// The FTS table as a binary without the bigram/marks change leaves it.
+    fn downgrade_fts(s: &Store) {
+        s.conn
+            .execute_batch(
+                "DROP TABLE fts_doc_sections;
+                 CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize='unicode61');
+                 INSERT INTO fts_doc_sections(rowid, content)
+                     SELECT id, heading_path || char(10) || text FROM doc_sections;",
+            )
+            .unwrap();
+    }
+
+    fn fts_declaration(s: &Store) -> String {
+        s.conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn an_old_tokenizer_table_is_dropped_and_rebuilt_from_the_sections_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            downgrade_fts(&s);
+            assert!(!fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
+            assert!(headings(&s, "首都").is_empty());
+        }
+        let s = Store::open(&db).unwrap();
+        assert!(fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
+        assert_eq!(
+            s.doc_fts_row_count().unwrap(),
+            s.doc_section_count().unwrap()
+        );
+        assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
+        assert_eq!(headings(&s, "เมืองหลวง"), ["ไทย"]);
+        assert_eq!(headings(&s, "Моско\u{301}вский"), ["Русский"]);
+    }
+
+    #[test]
+    fn a_rebuild_that_stops_before_it_commits_leaves_the_old_table_and_the_next_open_finishes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            downgrade_fts(&s);
+            // A process killed mid-rebuild: the drop and the partial refill never commit.
+            s.conn
+                .execute_batch("BEGIN IMMEDIATE; DROP TABLE fts_doc_sections;")
+                .unwrap();
+            s.conn.execute_batch("ROLLBACK").unwrap();
+            assert!(!fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
+        }
+        let s = Store::open(&db).unwrap();
+        assert!(fts_declaration(&s).contains(FTS_TOKENIZER_MARKER));
+        assert_eq!(headings(&s, "东京"), ["世界"]);
+    }
+
+    #[test]
+    fn opening_an_up_to_date_index_does_not_rebuild_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            // A row only a rebuild would remove: it has no section.
+            s.conn
+                .execute(
+                    "INSERT INTO fts_doc_sections(rowid, content) VALUES (999999, 'sentinel')",
+                    [],
+                )
+                .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            s.doc_fts_row_count().unwrap(),
+            s.doc_section_count().unwrap() + 1
+        );
     }
 }

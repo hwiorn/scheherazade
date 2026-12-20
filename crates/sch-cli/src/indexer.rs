@@ -32,9 +32,9 @@ pub(crate) fn current_extraction_policy_version() -> &'static str {
         return policy;
     }
     if is_doc_full_mode() {
-        "11:full"
+        "12:full"
     } else {
-        "11:compact"
+        "12:compact"
     }
 }
 
@@ -1232,6 +1232,55 @@ mod tests {
             Some(""),
             "a finished conversion clears its target"
         );
+    }
+
+    /// What a binary before the CJK/Thai bigram change leaves behind: the FTS table declared with
+    /// plain `unicode61` and filled with the section text as it is.
+    fn downgrade_doc_fts_to_the_old_tokenizer(store: &Store) {
+        store
+            .connection()
+            .execute_batch(
+                "DROP TABLE fts_doc_sections;
+                 CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize='unicode61');
+                 INSERT INTO fts_doc_sections(rowid, content)
+                     SELECT id, heading_path || char(10) || text FROM doc_sections;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_index_with_the_old_doc_tokenizer_is_rebuilt_on_open_and_an_interrupted_upgrade_resumes() {
+        let mut files = resume_fixture();
+        files.push((
+            "docs/cjk.md".to_string(),
+            "# 世界\n东京是日本的首都。\n".to_string(),
+        ));
+        let (_dir, cfg, mut store) = project_of(&files);
+        test_hooks::set_batch_size(10);
+        test_hooks::set_policy("old");
+        sync_index_force(&cfg, &mut store).unwrap();
+        downgrade_doc_fts_to_the_old_tokenizer(&store);
+        assert!(store.search_doc_sections("首都", 5).unwrap().is_empty());
+        drop(store);
+
+        let mut store = Store::open(&cfg.db_path).unwrap();
+        let sections = store.doc_section_count().unwrap();
+        assert_eq!(store.doc_fts_row_count().unwrap(), sections);
+        assert_eq!(
+            store.search_doc_sections("首都", 5).unwrap()[0].file_path,
+            "docs/cjk.md",
+            "search works as soon as the index is opened, before any file is re-extracted"
+        );
+
+        test_hooks::set_policy("new");
+        test_hooks::interrupt_after(Some(3));
+        assert!(sync_index_force(&cfg, &mut store).is_err());
+        assert_eq!(store.search_doc_sections("首都", 5).unwrap().len(), 1);
+        let resumed = sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(resumed.synced_files, files.len() - 30);
+        assert_eq!(store.doc_fts_row_count().unwrap(), sections);
+        assert_eq!(store.search_doc_sections("日本", 5).unwrap().len(), 1);
+        assert_eq!(sync_index_force(&cfg, &mut store).unwrap().synced_files, 0);
     }
 
     #[test]
