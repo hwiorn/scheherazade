@@ -208,3 +208,21 @@ fn a_query_that_looks_like_an_option_is_taken_as_the_query_after_a_double_dash()
         stdout(&o)
     );
 }
+
+#[test]
+fn a_no_symbol_answer_that_carries_the_docs_fallback_still_exits_4() {
+    let d = project();
+    std::fs::write(
+        d.path().join("notes.md"),
+        "# Pricing\nThe zebraquux tariff is described here.\n",
+    )
+    .unwrap();
+    let idx = sch(d.path(), &["index"]);
+    assert!(idx.status.success());
+    let o = sch(d.path(), &["explore", "zebraquux tariff"]);
+    let text = stdout(&o);
+    assert!(text.starts_with("no symbols match"), "{text}");
+    assert!(text.contains("docs fallback"), "{text}");
+    assert!(text.contains("notes.md:2 (Pricing)"), "{text}");
+    assert_eq!(o.status.code(), Some(4), "{text}");
+}
