@@ -92,6 +92,23 @@ pub fn render(results: &[Value], iters: usize, seed: u64) -> String {
         }
     }
 
+    out.push_str("\n## Ship candidate S2 and its fusion with trigrams\n\nPaired differences in nDCG@10 and Recall@100; `*` = interval excludes zero.\n\n| language | comparison | Δ nDCG@10 | Δ Recall@100 |\n|---|---|---|---|\n");
+    for r in results {
+        let name = r["name"].as_str().unwrap_or("?");
+        for (label, base, other) in [("S2 vs A", "A", "S2"), ("E_S2+C3 vs S2", "S2", "E_S2+C3"), ("E_S2+C3 vs A", "A", "E_S2+C3")] {
+            if r["systems"].get(base).is_none() || r["systems"].get(other).is_none() {
+                continue;
+            }
+            let (b, o) = (&r["systems"][base], &r["systems"][other]);
+            let _ = writeln!(
+                out,
+                "| {name} | {label} | {} | {} |",
+                delta(&series(b, "ndcg10"), &series(o, "ndcg10"), iters, seed),
+                delta(&series(b, "recall100"), &series(o, "recall100"), iters, seed),
+            );
+        }
+    }
+
     out.push_str("\n## Cost per language\n\nBuild time, database file, FTS5 tables only, and query latency (top-100 retrieval, one query at a time). Fusion rows sum their components.\n\n");
     for r in results {
         let _ = writeln!(out, "### {}\n", r["name"].as_str().unwrap_or("?"));
@@ -185,6 +202,19 @@ mod tests {
         let part = md.split("## Ablations against plain unicode61 (B)").nth(1).unwrap();
         let row = part.lines().find(|l| l.starts_with("| fr | B_rd0 ")).unwrap();
         assert!(row.contains("-0.100") && row.contains('*'), "{row}");
+    }
+
+    #[test]
+    fn candidate_section_compares_s2_with_a_and_the_fusion_with_s2() {
+        let mut r = result("ko", 40, 0.2, 0.2);
+        r["systems"]["S2"] = system(&vec![0.5; 40], 10.0, &vec![1; 40]);
+        r["systems"]["E_S2+C3"] = system(&vec![0.4; 40], 10.0, &vec![1; 40]);
+        let md = render(&[r], 1000, 1);
+        let part = md.split("## Ship candidate S2").nth(1).unwrap();
+        let s2 = part.lines().find(|l| l.starts_with("| ko | S2 vs A ")).unwrap();
+        assert!(s2.contains("+0.300") && s2.contains('*'), "{s2}");
+        let e = part.lines().find(|l| l.starts_with("| ko | E_S2+C3 vs S2 ")).unwrap();
+        assert!(e.contains("-0.100") && e.contains('*'), "{e}");
     }
 
     #[test]
