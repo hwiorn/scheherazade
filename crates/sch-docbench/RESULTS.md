@@ -583,16 +583,15 @@ functions (`expand_tokens`, `bigram_runs`), so A (shipped) and S2 (frozen) are n
 agree query by query. To check the production path rather than the benchmark's own FTS table, the MIRACL
 subsets for en, ru, ja, zh, ko and th were downloaded again with `scripts/prep_miracl.py` (seed 42, 35,000
 passages and 1000 queries per language) and `docbench run <dir> <out.json> <lang> <work> A` was run on the
-final code. Means match the first-run S2 numbers within 0.001 in every language (largest difference ja
--0.0008, ko +0.0002, th -0.0003, zh +0.0002, ru and en 0.0000).
+final code. Means match the first-run S2 numbers within 0.001 in every language (ja +0.0002, ko +0.0008, th -0.0006, zh +0.0005, en -0.0006; ru, not re-run after the last change, 0.0000). The last change, applying the ASCII guard per word segment so identifiers next to full-width or typographic punctuation are expanded, moved nDCG@10 by +0.0006 ko, -0.0004 th, +0.0009 ja, +0.0003 zh, -0.0007 en (2 to 74 queries changed per language).
 
 | lang | nDCG@10 0.5.0 | S2 in this file | shipped 0.6.0 | index CPU s 0.5.0 -> now | FTS MB 0.5.0 -> now | p50 ms 0.5.0 -> now | p95 ms 0.5.0 -> now |
 |---|---|---|---|---|---|---|---|
-| en | 0.579 | 0.580 | 0.580 | 4.4 -> 3.5 (0.79x) | 30 -> 30 | 58.1 -> 50.1 | 93.6 -> 78.7 |
+| en | 0.579 | 0.580 | 0.579 | 4.4 -> 3.5 (0.79x) | 30 -> 30 | 58.1 -> 50.1 | 93.6 -> 78.7 |
 | ru | 0.559 | 0.573 | 0.573 | 6.3 -> 3.5 (0.56x) | 43 -> 42 | 46.2 -> 28.8 | 94.1 -> 58.4 |
-| ja | 0.134 | 0.571 | 0.571 | 3.7 -> 6.8 (1.86x) | 60 -> 65 | 0.1 -> 25.2 | 2.0 -> 41.8 |
+| ja | 0.134 | 0.571 | 0.572 | 3.7 -> 6.8 (1.86x) | 60 -> 65 | 0.1 -> 25.2 | 2.0 -> 41.8 |
 | zh | 0.014 | 0.391 | 0.392 | 2.6 -> 4.7 (1.76x) | 42 -> 47 | 0.0 -> 4.5 | 0.1 -> 9.9 |
-| ko | 0.381 | 0.508 | 0.508 | 4.9 -> 5.0 (1.00x) | 32 -> 43 | 3.2 -> 11.0 | 14.2 -> 32.2 |
+| ko | 0.381 | 0.508 | 0.509 | 4.9 -> 5.0 (1.00x) | 32 -> 43 | 3.2 -> 11.0 | 14.2 -> 32.2 |
 | th | 0.451 | 0.578 | 0.577 | 9.1 -> 8.8 (0.96x) | 106 -> 138 | 43.7 -> 166.8 | 153.2 -> 317.6 |
 
 The 0.5.0 and the 0.6.0 columns were measured hours apart on a shared host (load average 17 to 22), so cost
