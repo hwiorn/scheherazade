@@ -1,10 +1,10 @@
 //! The one-time document-FTS rebuild run beside the opener: `Store::open_deferred`.
 
+use super::Store;
 use super::doc_rebuild::{
     DocIndexUnavailable, DocRebuild, DocRebuildState, RebuildOptions, RowHook, Throttle,
 };
 use super::doc_test_support::put_doc;
-use super::Store;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -88,7 +88,10 @@ fn a_deferred_open_returns_while_the_rebuild_is_paused_and_serves_no_search_from
         "the opener waited for the rebuild"
     );
     reached.recv_timeout(Duration::from_secs(10)).unwrap();
-    let rebuild = store.doc_rebuild().expect("a deferred store has a handle").clone();
+    let rebuild = store
+        .doc_rebuild()
+        .expect("a deferred store has a handle")
+        .clone();
     match rebuild.state() {
         DocRebuildState::Running { sections: n, .. } => assert_eq!(n as i64, sections),
         other => panic!("expected Running, got {other:?}"),
@@ -192,7 +195,10 @@ fn a_failed_rebuild_reports_why_keeps_the_old_table_and_the_next_open_rebuilds_a
         )
         .unwrap();
     assert_eq!(rows, sections);
-    assert!(!declared.contains("categories"), "the old declaration stays: {declared}");
+    assert!(
+        !declared.contains("categories"),
+        "the old declaration stays: {declared}"
+    );
     drop(raw);
     let err = store.search_doc_sections("首都", 10).unwrap_err();
     assert!(is_unavailable(&err), "{err:#}");
@@ -233,7 +239,11 @@ fn a_failed_rebuild_retries_after_the_backoff_and_stops_after_the_last_delay() {
     }
     std::thread::sleep(Duration::from_millis(1200));
     let seen = attempts.lock().unwrap().clone();
-    assert_eq!(seen.len(), 3, "one attempt and one per delay, then it stops");
+    assert_eq!(
+        seen.len(),
+        3,
+        "one attempt and one per delay, then it stops"
+    );
     for pair in seen.windows(2) {
         assert!(
             pair[1].duration_since(pair[0]) >= Duration::from_millis(380),
@@ -253,7 +263,10 @@ fn a_deferred_open_returns_at_once_while_another_process_holds_the_rebuild_lock(
         let db = db.clone();
         std::thread::spawn(move || {
             let hook = super::docs::rebuild_hook::set;
-            hook(1, super::docs::rebuild_hook::Action::Sleep(Duration::from_secs(4)));
+            hook(
+                1,
+                super::docs::rebuild_hook::Action::Sleep(Duration::from_secs(4)),
+            );
             locked_tx.send(()).unwrap();
             Store::open(&db).map(|_| ())
         })
@@ -369,8 +382,152 @@ fn an_fts5_table_renames_but_a_swap_loses_what_was_written_during_the_shadow_bui
         .query_row("SELECT COUNT(*) FROM live", [], |r| r.get(0))
         .unwrap();
     let hits: i64 = conn
-        .query_row("SELECT COUNT(*) FROM live WHERE live MATCH 'alpha'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM live WHERE live MATCH 'alpha'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(hits, 1, "the renamed table answers queries");
-    assert_eq!(rows, 1, "row 2, written during the build, is gone after the swap");
+    assert_eq!(
+        rows, 1,
+        "row 2, written during the build, is gone after the swap"
+    );
+}
+
+#[test]
+fn a_finished_rebuild_announces_itself_once_and_the_report_says_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    let sections = old_index(&db);
+    let (hook, release, reached) = barrier_at(3);
+    let store = Store::open_deferred(&db, options_with(hook)).unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    reached.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        rebuild.take_finished_line(),
+        None,
+        "nothing to announce while it runs"
+    );
+    let running = rebuild.report();
+    assert_eq!(running.state, "running");
+    assert_eq!((running.done as i64, running.total as i64), (3, sections));
+    assert!(running.started_at.is_some() && running.error.is_none());
+    release.send(()).unwrap();
+    settle(&rebuild);
+    let line = rebuild
+        .take_finished_line()
+        .expect("announced after the finish");
+    assert!(
+        line.starts_with("status: document index rebuilt (") && line.contains(" sections in "),
+        "{line}"
+    );
+    assert_eq!(rebuild.take_finished_line(), None, "announced once");
+    assert_eq!(rebuild.report().state, "done");
+}
+
+#[test]
+fn a_failed_report_carries_the_reason_and_the_status_line_says_what_to_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    old_index(&db);
+    let hook: RowHook = Arc::new(|_| Err("disk full".to_string()));
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: Vec::new(),
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    settle(store.doc_rebuild().unwrap());
+    let report = store.doc_rebuild().unwrap().report();
+    assert_eq!(report.state, "failed");
+    assert!(report.error.unwrap().contains("disk full"));
+    let why = store
+        .doc_index_unavailable()
+        .expect("unavailable after a failure");
+    let line = why.status_line();
+    assert!(
+        line.starts_with("status: document index rebuild failed: ")
+            && line.ends_with("; run scheherazade index"),
+        "{line}"
+    );
+}
+
+#[test]
+fn an_inline_rebuild_reports_its_end_to_the_progress_sink() {
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let lines = lines.clone();
+        super::doc_rebuild::set_progress_sink(
+            Duration::ZERO,
+            Arc::new(move |line| lines.lock().unwrap().push(line.to_string())),
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    let sections = old_index(&db);
+    drop(Store::open(&db).unwrap());
+    let seen = lines.lock().unwrap().clone();
+    let want = format!("status: document index rebuilt ({sections} sections in ");
+    assert!(seen.iter().any(|l| l.starts_with(&want)), "{seen:?}");
+}
+
+#[test]
+fn a_rebuild_waiting_to_retry_is_failed_to_readers_and_is_not_started_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    old_index(&db);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hook: RowHook = {
+        let attempts = attempts.clone();
+        Arc::new(move |done| {
+            if done == 0 {
+                attempts.fetch_add(1, Ordering::SeqCst);
+            }
+            Err("always failing".to_string())
+        })
+    };
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: vec![Duration::from_millis(1500)],
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(rebuild.state(), DocRebuildState::Failed { .. }) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match rebuild.state() {
+        DocRebuildState::Failed { reason } => {
+            assert!(reason.contains("trying again in"), "{reason}")
+        }
+        other => panic!("expected Failed while waiting, got {other:?}"),
+    }
+    assert!(!store.rebuild_running(), "no lock is held while it waits");
+    let again = Store::open_deferred(&db, RebuildOptions::default()).unwrap();
+    assert!(!matches!(
+        again.doc_rebuild().unwrap().state(),
+        DocRebuildState::Idle
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while attempts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "one worker: the attempt and one retry"
+    );
+    match rebuild.state() {
+        DocRebuildState::Failed { reason } => assert!(!reason.contains("trying again"), "{reason}"),
+        other => panic!("expected the final Failed, got {other:?}"),
+    }
 }

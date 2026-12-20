@@ -11,7 +11,7 @@ use sch_graph::GraphEngine;
 use sch_lsp::LspPool;
 use sch_mason::MasonManager;
 use sch_render::{RenderEdge, RenderNode, render_graph_svg, render_org_report};
-use sch_store::Store;
+use sch_store::{DocIndexUnavailable, DocRebuild, RebuildOptions, Store};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +22,8 @@ mod answers;
 mod callsites;
 mod docs;
 mod explore;
+#[cfg(test)]
+mod rebuild_status_tests;
 mod references;
 mod routes;
 mod structural;
@@ -30,6 +32,8 @@ pub struct McpServer {
     config: Config,
     session_id: String,
     store: Mutex<Store>,
+    /// The document-FTS rebuild running beside this server, when the index needed one.
+    rebuild: Option<DocRebuild>,
     lsp_pool: Arc<LspPool>,
     bridge: Arc<EmacsBridge>,
     locate_cache: Mutex<HashMap<String, (String, usize)>>, // handle -> (file_path, line)
@@ -51,7 +55,23 @@ impl McpServer {
     }
 
     async fn open(config: Config, long_lived: bool) -> Result<Arc<Self>> {
-        let store = Store::open(&config.db_path)?;
+        Self::open_with(config, long_lived, RebuildOptions::default()).await
+    }
+
+    /// A long-lived server answers `initialize` at once even when the document index needs its
+    /// one-time rebuild: the rebuild runs on a thread of its own and the tools that depend on
+    /// documents report it. A one-shot call waits for it.
+    pub(crate) async fn open_with(
+        config: Config,
+        long_lived: bool,
+        rebuild: RebuildOptions,
+    ) -> Result<Arc<Self>> {
+        let store = if long_lived {
+            Store::open_deferred(&config.db_path, rebuild)?
+        } else {
+            Store::open(&config.db_path)?
+        };
+        let rebuild = store.doc_rebuild().cloned();
         let lsp_pool = Arc::new(LspPool::new(
             config.project_root.clone(),
             config.mason_root.clone(),
@@ -77,11 +97,21 @@ impl McpServer {
             config,
             session_id: uuid::Uuid::new_v4().to_string(),
             store: Mutex::new(store),
+            rebuild,
             lsp_pool,
             bridge,
             locate_cache: Mutex::new(HashMap::new()),
             dashboard_url: Mutex::new(None),
         }))
+    }
+
+    /// The one line that tells a waiting client its rebuild is over, for the first document
+    /// answer after it; empty when there is nothing to announce.
+    fn rebuilt_line(&self) -> String {
+        self.rebuild
+            .as_ref()
+            .and_then(DocRebuild::take_finished_line)
+            .map_or_else(String::new, |line| format!("{line}\n"))
     }
 
     pub async fn serve_stdio(self: Arc<Self>) -> Result<()> {
@@ -145,10 +175,16 @@ impl McpServer {
                     Ok(val) => Ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string(&shape_response(val)).unwrap_or_default() }]
                     })),
-                    Err(e) => Ok(json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("error: {e}") }]
-                    })),
+                    Err(e) => match e.downcast_ref::<DocIndexUnavailable>() {
+                        // The state changed between the check and the read: the same answer.
+                        Some(why) => Ok(json!({
+                            "content": [{ "type": "text", "text": unavailable_answer(why) }]
+                        })),
+                        None => Ok(json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("error: {e}") }]
+                        })),
+                    },
                 }
             }
             _ => Err(anyhow::anyhow!("unknown method: {method}")),
@@ -471,14 +507,20 @@ impl McpServer {
             "search_documents" => {
                 let limit = max_results_or(&args, text::DEFAULT_DOC_RESULTS);
                 let mut store = self.store.lock().await;
+                let by_section = args["section"]
+                    .as_str()
+                    .is_some_and(|k| !k.trim().is_empty());
+                if !by_section && let Some(why) = store.doc_index_unavailable() {
+                    return Ok(Value::String(unavailable_answer(&why)));
+                }
                 let mut freshness = sync_index(&self.config, &mut store)?;
                 let (answer, snap_stale) =
                     store.with_read_snapshot(|s| docs::search_documents(s, &args, limit))?;
                 note_snapshot_stale(&mut freshness, snap_stale);
-                Ok(Value::String(with_banners(
-                    answer.body,
-                    answer.truncated,
-                    &freshness,
+                Ok(Value::String(format!(
+                    "{}{}",
+                    self.rebuilt_line(),
+                    with_banners(answer.body, answer.truncated, &freshness)
                 )))
             }
             "read_ranges" => {
@@ -670,6 +712,13 @@ impl McpServer {
                 let tmp_file = std::env::temp_dir().join(format!("sch-ediff-{review_id}.tmp"));
                 std::fs::write(&tmp_file, proposed)?;
 
+                if let Some(view) = self.rebuild.as_ref().and_then(DocRebuild::progress) {
+                    anyhow::bail!(
+                        "the index is being rebuilt and cannot record a review yet; try again \
+                         when it is done ({})",
+                        view.text()
+                    );
+                }
                 {
                     let store = self.store.lock().await;
                     store.create_ediff_review(&EdiffReview {
@@ -823,6 +872,9 @@ impl McpServer {
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default();
                 let mut out = json!({ "freshness": freshness, "stats": stats, "savings": savings });
+                if let Some(rebuild) = &self.rebuild {
+                    out["rebuild"] = json!(rebuild.report());
+                }
                 if !skipped.is_empty() {
                     out["skipped_oversize_count"] = json!(skipped.len());
                     out["skipped_oversize"] =
@@ -844,6 +896,16 @@ impl McpServer {
 }
 
 const MAX_STALE_FILES_IN_RESPONSE: usize = 10;
+
+/// The answer of a document search while the index cannot serve one: the status first, and a line
+/// that keeps it from reading as an empty result.
+fn unavailable_answer(why: &DocIndexUnavailable) -> String {
+    format!(
+        "{}\nno document results: the index cannot be searched yet, which is not the same as \
+         nothing matching\n",
+        why.status_line()
+    )
+}
 
 /// Trim a tool result before it reaches the model: a clean freshness envelope carries no
 /// information, and a stale one is capped so a cold index cannot return the whole file list.

@@ -1,8 +1,8 @@
 mod doc_rebuild;
 #[cfg(test)]
-mod doc_rebuild_tests;
-#[cfg(test)]
 mod doc_rebuild_eta_tests;
+#[cfg(test)]
+mod doc_rebuild_tests;
 mod doc_refs;
 #[cfg(test)]
 mod doc_test_support;

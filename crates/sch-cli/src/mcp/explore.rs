@@ -277,6 +277,7 @@ impl McpServer {
             return Ok(Value::String(with_pending(route_text, &freshness)));
         }
         if matches.is_empty() {
+            let mut doc_status = String::new();
             let mut out = if missing.is_empty() {
                 format!(
                     "{NO_MATCH_PREFIX}{query:?}; try a shorter name, a file path, or search_documents\n"
@@ -288,14 +289,24 @@ impl McpServer {
                 if let Some(hint) = suggestion_line(&eng, query) {
                     out.push_str(&hint);
                 }
-                let rows = fallback_rows(&store, query).unwrap_or_else(|e| {
-                    tracing::warn!("explore: the document fallback failed: {e:#}");
-                    Vec::new()
-                });
-                let banner_len = text::pending_banner(&freshness).map_or(0, |b| b.len());
-                append_fallback(&mut out, &rows, opts.budget, banner_len);
+                match store.doc_index_unavailable() {
+                    // Not an answer that no section matched: say the documents were not searched.
+                    Some(why) => doc_status = format!("{}\n", why.status_line()),
+                    None => {
+                        let rows = fallback_rows(&store, query).unwrap_or_else(|e| {
+                            tracing::warn!("explore: the document fallback failed: {e:#}");
+                            Vec::new()
+                        });
+                        let banner_len = text::pending_banner(&freshness).map_or(0, |b| b.len());
+                        append_fallback(&mut out, &rows, opts.budget, banner_len);
+                        doc_status = self.rebuilt_line();
+                    }
+                }
             }
-            return Ok(Value::String(with_pending(out, &freshness)));
+            return Ok(Value::String(format!(
+                "{doc_status}{}",
+                with_pending(out, &freshness)
+            )));
         }
 
         if opts.terse {

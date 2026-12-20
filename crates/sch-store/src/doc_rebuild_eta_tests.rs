@@ -1,6 +1,6 @@
 //! Progress and ETA of the document-FTS rebuild, with the clock passed in: no test sleeps.
 
-use super::doc_rebuild::{Eta, ProgressTracker, failed_line, rebuilt_line};
+use super::doc_rebuild::{DocIndexUnavailable, Eta, ProgressTracker, rebuilt_line};
 use std::time::{Duration, Instant};
 
 fn secs(n: u64) -> Duration {
@@ -21,7 +21,11 @@ fn nothing_is_estimated_before_two_seconds_and_two_percent() {
     tracker.record(t0 + secs(1), 100, 100);
     let early = tracker.view(t0 + secs(1));
     assert_eq!(early.eta(), &Eta::Estimating, "10% but only 1 s");
-    assert!(early.status_line().contains("estimating..."), "{}", early.status_line());
+    assert!(
+        early.status_line().contains("estimating..."),
+        "{}",
+        early.status_line()
+    );
 
     tracker.record(t0 + secs(3), 10, 10);
     let few = tracker.view(t0 + secs(3));
@@ -133,7 +137,7 @@ fn the_time_left_is_rounded_to_a_human_unit_and_labelled_an_estimate() {
 #[test]
 fn a_failure_and_a_finish_have_their_own_one_line_texts() {
     assert_eq!(
-        failed_line("disk full"),
+        DocIndexUnavailable::Failed("disk full".to_string()).status_line(),
         "status: document index rebuild failed: disk full; run scheherazade index"
     );
     assert_eq!(

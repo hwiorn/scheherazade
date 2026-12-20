@@ -338,6 +338,8 @@ const STAT_TRUST_GRANULARITY_NS: i64 = 2_000_000_000;
 const SHRINK_GUARD_MIN_FILES: usize = 8;
 const IN_PROGRESS: &str = "<indexing_in_progress>";
 const NOT_REFRESHED: &str = "<index not refreshed>";
+/// The sync is held back while the document index is rebuilt (`Store::open_deferred`).
+const DOC_REBUILDING: &str = "<document index rebuilding>";
 
 fn stat_signature_trusted(indexed_at_secs: i64, mtime_ns: i64) -> bool {
     mtime_ns.saturating_add(STAT_TRUST_GRANULARITY_NS)
@@ -525,6 +527,19 @@ fn run_sync(
         return Ok(FreshnessEnvelope {
             stale: true,
             stale_files: vec![NOT_REFRESHED.to_string()],
+            ..Default::default()
+        });
+    }
+    // The rebuild of the document index holds the write lock, and a sync would wait for it until
+    // its deadline: answer from the indexed snapshot and say so. The watcher catches up when it
+    // is over.
+    if store.rebuild_running() {
+        let (pending_edits, pending_count) = crate::watcher::pending_edits(&config.project_root);
+        return Ok(FreshnessEnvelope {
+            stale: true,
+            stale_files: vec![DOC_REBUILDING.to_string()],
+            pending_edits,
+            pending_count,
             ..Default::default()
         });
     }

@@ -280,6 +280,7 @@ async fn main() -> Result<()> {
             srv.serve_stdio().await?;
         }
         Commands::Index { allow_mass_delete } => {
+            report_rebuild_progress_on_stderr();
             let mut store = Store::open(&config.db_path)?;
             let freshness = if allow_mass_delete {
                 indexer::sync_index_allow_mass_delete(&config, &mut store)?
@@ -763,4 +764,16 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The one-time rebuild of the document index prints the same status line an MCP client sees, at
+/// most every 2 s, unless stderr is a file (a log would fill with them).
+fn report_rebuild_progress_on_stderr() {
+    let to_file = std::fs::metadata("/dev/stderr").is_ok_and(|m| m.is_file());
+    if !to_file {
+        sch_store::set_progress_sink(
+            std::time::Duration::from_secs(2),
+            std::sync::Arc::new(|line| eprintln!("{line}")),
+        );
+    }
 }

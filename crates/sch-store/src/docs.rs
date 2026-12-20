@@ -728,7 +728,9 @@ pub(super) enum FtsFormat {
     NoTable,
     /// Declared with another tokenizer, or stamped by another format: its rows have other tokens.
     Outdated,
-    Current { stamped_policy: String },
+    Current {
+        stamped_policy: String,
+    },
 }
 
 pub(super) fn fts_format(conn: &rusqlite::Connection) -> rusqlite::Result<FtsFormat> {

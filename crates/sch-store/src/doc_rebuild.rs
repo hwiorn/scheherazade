@@ -15,7 +15,7 @@
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -119,7 +119,9 @@ impl ProgressTracker {
     }
 
     pub fn record(&mut self, now: Instant, done_sections: usize, done_weight: u64) {
-        let dt = now.saturating_duration_since(self.last_sample).as_secs_f64();
+        let dt = now
+            .saturating_duration_since(self.last_sample)
+            .as_secs_f64();
         if dt > 0.0 {
             let gained = done_weight.saturating_sub(self.done_weight) as f64;
             let instant = gained / dt;
@@ -262,10 +264,6 @@ fn failed_text(reason: &str) -> String {
     format!("document index rebuild failed: {reason}; run scheherazade index")
 }
 
-pub fn failed_line(reason: &str) -> String {
-    format!("status: {}", failed_text(reason))
-}
-
 pub fn rebuilt_line(sections: usize, took: Duration) -> String {
     format!(
         "status: document index rebuilt ({} sections in {:.1} s)",
@@ -304,6 +302,10 @@ struct Inner {
     state: Mutex<DocRebuildState>,
     done: AtomicUsize,
     started_unix: AtomicU64,
+    /// A worker thread exists (running, or waiting to retry): no second one is started.
+    worker: AtomicBool,
+    /// When the work was claimed and how many sections it covers, for the state between attempts.
+    claimed: Mutex<(Instant, usize)>,
     tracker: Arc<Mutex<ProgressTracker>>,
     /// The line that says a rebuild of this process finished, until a response has carried it.
     finished: Mutex<Option<(usize, Duration, bool)>>,
@@ -324,6 +326,8 @@ impl DocRebuild {
             state: Mutex::new(DocRebuildState::Idle),
             done: AtomicUsize::new(0),
             started_unix: AtomicU64::new(0),
+            worker: AtomicBool::new(false),
+            claimed: Mutex::new((Instant::now(), 0)),
             tracker: Arc::new(Mutex::new(ProgressTracker::new(Instant::now()))),
             finished: Mutex::new(None),
             changed: Condvar::new(),
@@ -349,15 +353,21 @@ impl DocRebuild {
         let (state, _) = self
             .0
             .changed
-            .wait_timeout_while(state, wait, |s| matches!(s, DocRebuildState::Running { .. }))
+            .wait_timeout_while(state, wait, |s| {
+                matches!(s, DocRebuildState::Running { .. })
+            })
             .unwrap_or_else(PoisonError::into_inner);
         !matches!(*state, DocRebuildState::Running { .. })
     }
 
     /// How far a running rebuild is.
     pub fn progress(&self) -> Option<ProgressView> {
-        self.is_running()
-            .then(|| guard(&self.0.tracker).view(Instant::now()))
+        self.is_running().then(|| {
+            let mut view = guard(&self.0.tracker).view(Instant::now());
+            // The tracker is fed in batches; the row count behind it is current.
+            view.done_sections = view.done_sections.max(self.0.done.load(Ordering::Relaxed));
+            view
+        })
     }
 
     /// The line announcing a finished rebuild, once: the next caller gets `None`.
@@ -413,10 +423,13 @@ impl DocRebuild {
     /// Becomes `Running` unless it already is; `false` then, and the caller starts nothing.
     fn claim(&self, sections: usize) -> bool {
         let mut state = guard(&self.0.state);
-        if matches!(*state, DocRebuildState::Running { .. }) {
+        if matches!(*state, DocRebuildState::Running { .. }) || self.0.worker.load(Ordering::SeqCst)
+        {
             return false;
         }
+        self.0.worker.store(true, Ordering::SeqCst);
         let now = Instant::now();
+        *guard(&self.0.claimed) = (now, sections);
         self.0.done.store(0, Ordering::Relaxed);
         self.0.started_unix.store(
             SystemTime::now()
@@ -439,6 +452,22 @@ impl DocRebuild {
     fn settle(&self, next: DocRebuildState) {
         *guard(&self.0.state) = next;
         self.0.changed.notify_all();
+    }
+
+    /// The worker is done for good (finished, or out of retries).
+    fn retire(&self, last: DocRebuildState) {
+        self.0.worker.store(false, Ordering::SeqCst);
+        self.settle(last);
+    }
+
+    /// Running again after the wait for a retry.
+    fn resume(&self) {
+        let (started, sections) = *guard(&self.0.claimed);
+        self.settle(DocRebuildState::Running {
+            started,
+            sections,
+            done: 0,
+        });
     }
 
     /// A failure left in the state is forgotten once the table is in the current format again
@@ -658,7 +687,7 @@ impl super::Store {
 
     /// `true` while this process's rebuild holds the write lock: a bookkeeping write would wait
     /// behind it for nothing.
-    pub(crate) fn rebuild_running(&self) -> bool {
+    pub fn rebuild_running(&self) -> bool {
         self.rebuild.as_ref().is_some_and(DocRebuild::is_running)
     }
 
@@ -707,7 +736,7 @@ impl super::Store {
             .name("sch-doc-rebuild".into())
             .spawn(move || run_background(&path, &worker, &options));
         if let Err(e) = spawned {
-            handle.settle(DocRebuildState::Failed {
+            handle.retire(DocRebuildState::Failed {
                 reason: format!("cannot start the rebuild thread: {e}"),
             });
         }
@@ -728,7 +757,13 @@ fn run_background(path: &Path, handle: &DocRebuild, options: &RebuildOptions) {
                             "document index rebuild failed ({e:#}); trying again in {} s",
                             delay.as_secs()
                         );
+                        // Failed to readers while it waits: no lock is held then, so the sync
+                        // and the bookkeeping writes may go on.
+                        handle.settle(DocRebuildState::Failed {
+                            reason: format!("{e:#}; trying again in {} s", delay.as_secs()),
+                        });
                         std::thread::sleep(*delay);
+                        handle.resume();
                     }
                     None => return Err(format!("{e:#}")),
                 },
@@ -743,11 +778,11 @@ fn run_background(path: &Path, handle: &DocRebuild, options: &RebuildOptions) {
                 _ => 0,
             };
             *guard(&handle.0.finished) = Some((sections, began.elapsed(), false));
-            handle.settle(DocRebuildState::Idle);
+            handle.retire(DocRebuildState::Idle);
         }
         Err(reason) => {
             tracing::warn!("document index rebuild failed: {reason}");
-            handle.settle(DocRebuildState::Failed { reason });
+            handle.retire(DocRebuildState::Failed { reason });
         }
     }
 }

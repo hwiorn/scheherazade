@@ -25,7 +25,7 @@ use anyhow::Result;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sch_core::{Config, PendingEdit, detect_language};
-use sch_store::Store;
+use sch_store::{RebuildOptions, Store};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -771,7 +771,7 @@ fn run_worker(
         watch_started.elapsed().as_millis()
     );
 
-    let mut store = match Store::open(&config.db_path) {
+    let mut store = match Store::open_deferred(&config.db_path, RebuildOptions::default()) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(
@@ -781,6 +781,21 @@ fn run_worker(
             return;
         }
     };
+
+    // The one-time rebuild of the document index holds the write lock: a sync now would wait for
+    // it. Edits are still recorded as pending meanwhile; the catch-up below reconciles them all.
+    while store.rebuild_running() {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Msg::Fs(Ok(event))) => {
+                handle_event(config, shared, &mut watcher, &mut dir_watches, &event)
+            }
+            Ok(Msg::Fs(Err(_))) => {
+                lock(&shared.state).require_full_scan(Instant::now(), shared.debounce);
+            }
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 
     // Listening first, reconciling second: an edit made during the catch-up is queued in the
     // channel and handled right after it. (codegraph `src/mcp/engine.ts:372-378`.)

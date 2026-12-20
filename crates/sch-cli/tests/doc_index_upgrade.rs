@@ -59,6 +59,10 @@ fn the_cli_rebuilds_an_index_of_the_previous_format_once_and_logs_it() {
     assert!(log.contains("rebuilding the document index"), "{log}");
     assert!(log.contains("2 sections"), "{log}");
     assert!(log.contains("document index rebuilt"), "{log}");
+    assert!(
+        log.contains("status: document index rebuilt (2 sections in "),
+        "the same status line an MCP client sees: {log}"
+    );
     let format = current.split(':').next().unwrap();
     assert!(
         stamp(&db).starts_with(&format!("{format}:")),
