@@ -12,7 +12,7 @@ use super::answers::{
     parse_edge_filter, related_rows, suggestion_line, test_rows, unlinked_rows,
 };
 use super::callsites;
-use super::docs::{documented_in, fallback_rows};
+use super::docs::{append_fallback, documented_in, fallback_rows};
 use super::routes::{handler_ids, handler_routes, route_lines, routes_for_query};
 use super::{McpServer, NO_MATCH_PREFIX, note_snapshot_stale};
 use crate::indexer::sync_index;
@@ -288,15 +288,12 @@ impl McpServer {
                 if let Some(hint) = suggestion_line(&eng, query) {
                     out.push_str(&hint);
                 }
-                let room = opts.budget.saturating_sub(out.len());
-                let docs = fallback_rows(&store, query)?;
-                let clipped = text::clip_to_lines(&docs, room);
-                if !clipped.is_empty() {
-                    out.push_str(clipped);
-                    if !clipped.ends_with('\n') {
-                        out.push('\n');
-                    }
-                }
+                let rows = fallback_rows(&store, query).unwrap_or_else(|e| {
+                    tracing::warn!("explore: the document fallback failed: {e:#}");
+                    Vec::new()
+                });
+                let banner_len = text::pending_banner(&freshness).map_or(0, |b| b.len());
+                append_fallback(&mut out, &rows, opts.budget, banner_len);
             }
             return Ok(Value::String(with_pending(out, &freshness)));
         }

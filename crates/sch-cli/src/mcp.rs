@@ -2263,8 +2263,60 @@ mod tests {
         )
         .await;
         assert!(tight.len() <= 300, "{} chars: {tight}", tight.len());
-        assert!(tight.starts_with("no symbols match \"needle\""), "{tight}");
-        assert!(!tight.contains("long.md"), "{tight}");
+        assert_eq!(
+            tight,
+            "no symbols match \"needle\"; try a shorter name, a file path, or search_documents\n",
+            "the only row is longer than what is left, so no label either"
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_fallback_holds_the_hard_budget_at_every_size_with_multibyte_rows() {
+        let (_dir, srv) = project_with_docs(&[(
+            "ko.md",
+            "# 렌더링 🎨 needle\nThe needle `src/lib.rs::alpha` 한국의 수도 e\u{301}tude 🎨.\n",
+        )])
+        .await;
+        let mut shown = 0;
+        for budget in 300..=1200usize {
+            let out = call_text(
+                &srv,
+                "explore",
+                json!({"query":"needle","budget_chars":budget}),
+            )
+            .await;
+            assert!(
+                out.len() <= budget,
+                "budget {budget}: {} chars: {out}",
+                out.len()
+            );
+            if let Some(at) = out.find("docs fallback") {
+                shown += 1;
+                assert!(
+                    out[at..].lines().count() > 1,
+                    "label without a row at {budget}: {out}"
+                );
+            }
+        }
+        assert!(shown > 0, "some budget has room for the fallback");
+    }
+
+    #[tokio::test]
+    async fn explore_without_a_working_doc_index_still_answers_no_match() {
+        let (_dir, srv) = project_with_docs(&[("ko.md", "# Notes\nThe needle is here.\n")]).await;
+        let with_docs = call_text(&srv, "explore", json!({"query":"needle"})).await;
+        assert!(with_docs.contains("docs fallback"), "{with_docs}");
+        srv.store
+            .lock()
+            .await
+            .connection()
+            .execute_batch("DROP TABLE fts_doc_sections")
+            .unwrap();
+        let degraded = call_text(&srv, "explore", json!({"query":"needle"})).await;
+        assert_eq!(
+            degraded,
+            "no symbols match \"needle\"; try a shorter name, a file path, or search_documents\n"
+        );
     }
 
     #[tokio::test]

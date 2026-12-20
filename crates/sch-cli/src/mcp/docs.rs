@@ -300,30 +300,62 @@ fn covers_query(terms: &[String], heading_path: &str, text: &str) -> bool {
     counted > 0 && found * 2 > counted
 }
 
-/// The `explore` fallback: the best section or two for `query` with their linked symbols, labelled
-/// as documentation and not as a symbol match, and only sections that `covers_query`. Empty when
-/// no section qualifies.
-pub(super) fn fallback_rows(store: &Store, query: &str) -> Result<String> {
+/// The `explore` fallback rows: one block per section (its hit line and linked `->` lines), best
+/// first, for the sections of `query` that `covers_query`. Empty when none qualifies.
+pub(super) fn fallback_rows(store: &Store, query: &str) -> Result<Vec<String>> {
     let terms = query_terms(query, 1);
     if terms.is_empty() {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
-    let mut chosen: Vec<DocSectionHit> = Vec::new();
+    let mut rows = Vec::new();
     for hit in store.search_doc_sections(query, FALLBACK_PROBE)? {
-        if chosen.len() == FALLBACK_SECTIONS {
+        if rows.len() == FALLBACK_SECTIONS {
             break;
         }
         let Some(text) = store.doc_section_text(hit.section_id)? else {
             continue;
         };
         if covers_query(&terms, &hit.heading_path, &text) {
-            chosen.push(hit);
+            rows.push(hit_rows(store, std::slice::from_ref(&hit))?);
         }
     }
-    if chosen.is_empty() {
-        return Ok(String::new());
+    Ok(rows)
+}
+
+/// The longest prefix of `text` made of whole lines that fits `max_bytes`.
+fn whole_lines(text: &str, max_bytes: usize) -> &str {
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        if end + line.len() > max_bytes {
+            break;
+        }
+        end += line.len();
     }
-    Ok(format!("{FALLBACK_LABEL}{}", hit_rows(store, &chosen)?))
+    &text[..end]
+}
+
+/// Append the fallback `rows` to a no-match `answer` under `FALLBACK_LABEL`, in whole lines. The
+/// answer and the `banner_len` characters the caller prepends together stay within `budget`; the
+/// label is written only when at least one row line fits after it, and nothing is written when
+/// the answer already uses the budget up.
+pub(super) fn append_fallback(
+    answer: &mut String,
+    rows: &[String],
+    budget: usize,
+    banner_len: usize,
+) {
+    let Some(room) = budget
+        .checked_sub(answer.len() + banner_len)
+        .and_then(|left| left.checked_sub(FALLBACK_LABEL.len()))
+    else {
+        return;
+    };
+    let fitted = whole_lines(&rows.concat(), room).to_string();
+    if fitted.is_empty() {
+        return;
+    }
+    answer.push_str(FALLBACK_LABEL);
+    answer.push_str(&fitted);
 }
 
 /// `expand` from the arguments: absent or 0 is off, a larger value is capped at `MAX_EXPAND`.
@@ -697,7 +729,7 @@ mod tests {
     fn fallback(md: &str, query: &str) -> String {
         let mut s = Store::open_in_memory().unwrap();
         s.commit_file_batch(&[], &[doc("d.md", md)], "").unwrap();
-        fallback_rows(&s, query).unwrap()
+        fallback_rows(&s, query).unwrap().concat()
     }
 
     #[test]
@@ -773,6 +805,71 @@ mod tests {
         let filler = "lorem ipsum dolor sit amet ".repeat(2_000);
         let md = format!("# Long\n{filler}\nzebraquux kangarooflux at the very end\n");
         assert!(!fallback(&md, "zebraquux kangarooflux").is_empty());
+    }
+
+    const NO_MATCH_LINE: &str =
+        "no symbols match \"x\"; try a shorter name, a file path, or search_documents\n";
+
+    fn multibyte_rows() -> Vec<String> {
+        vec![
+            "d.md:2 (렌더링 🎨 e\u{301}tude) 서울은 한국의 수도입니다.\n  -> Widget src/widget.rs:7\n"
+                .to_string(),
+            "e.md:9 (Two) second 🎨\n".to_string(),
+        ]
+    }
+
+    #[test]
+    fn the_fallback_never_pushes_an_answer_over_its_budget_and_never_shows_a_label_alone() {
+        let rows = multibyte_rows();
+        for banner in [0usize, 7, 130] {
+            for budget in 0..1500 {
+                let mut answer = NO_MATCH_LINE.to_string();
+                append_fallback(&mut answer, &rows, budget, banner);
+                if banner + NO_MATCH_LINE.len() > budget {
+                    assert_eq!(answer, NO_MATCH_LINE, "budget {budget} banner {banner}");
+                    continue;
+                }
+                assert!(
+                    banner + answer.len() <= budget,
+                    "budget {budget} banner {banner}: {} chars",
+                    banner + answer.len()
+                );
+                let extra = &answer[NO_MATCH_LINE.len()..];
+                if !extra.is_empty() {
+                    assert!(extra.starts_with(FALLBACK_LABEL), "{extra:?}");
+                    assert!(
+                        extra.len() > FALLBACK_LABEL.len(),
+                        "label without a row: {extra:?}"
+                    );
+                    assert!(extra.ends_with('\n'), "{extra:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_fallback_appears_exactly_when_label_and_first_row_fit() {
+        let rows = multibyte_rows();
+        let first = rows[0].lines().next().unwrap().len() + 1;
+        let fits = NO_MATCH_LINE.len() + FALLBACK_LABEL.len() + first;
+        let mut short = NO_MATCH_LINE.to_string();
+        append_fallback(&mut short, &rows, fits - 1, 0);
+        assert_eq!(short, NO_MATCH_LINE);
+        let mut exact = NO_MATCH_LINE.to_string();
+        append_fallback(&mut exact, &rows, fits, 0);
+        assert_eq!(
+            exact,
+            format!(
+                "{NO_MATCH_LINE}{FALLBACK_LABEL}{}\n",
+                rows[0].lines().next().unwrap()
+            )
+        );
+        let mut banner = NO_MATCH_LINE.to_string();
+        append_fallback(&mut banner, &rows, fits, 1);
+        assert_eq!(
+            banner, NO_MATCH_LINE,
+            "the pending banner counts against the budget"
+        );
     }
 
     #[test]
