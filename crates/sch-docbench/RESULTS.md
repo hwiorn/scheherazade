@@ -1795,13 +1795,13 @@ workload (or where the loss on one is covered by the union form), and the cost i
   (jumandic) of binary and a network build, and their union and lookup behaviour was only measured for `lindera-unidic+bi`
   (+0.004 over ICU+bi, interval includes 0). `ipadic-neologd` and `sudachidict` are worse than S2 in Recall@100.
   Keep ICU unless a 190 MiB dictionary is acceptable (or compressed and loaded at run time).
-- **th: adopt `icu-dict+bi`.** +0.063 [+0.053, +0.074] on questions and Recall@100 +0.029 [+0.018, +0.040]; the
+- **th: adopt `icu-dict+bi` (superseded in 0.7.0: ships the Thai LSTM).** +0.063 [+0.053, +0.074] on questions and Recall@100 +0.029 [+0.018, +0.040]; the
   dictionary segmenter beats the LSTM (`icu-auto+bi` +0.056, `icu-dict` words-only +0.064 vs `icu-auto` +0.033) and costs a
   sixth (with bigrams) to a tenth (words only) of the Thai LSTM passage CPU. On short Thai lookups the LSTM arms were measured (`icu-auto` +0.144 [+0.107, +0.181],
   `icu-auto+bi` +0.175 [+0.141, +0.208], `icu-dict` +0.108 [+0.072, +0.145]); `icu-dict+bi` on lookups was NOT run, so
-  whether the LSTM's lookup advantage over the dictionary justifies its 10x index CPU is open. `charabia` is +0.045
+  whether the LSTM's lookup advantage over the dictionary justifies its 10x index CPU is open (answered in 0.7.0, see README). `charabia` is +0.045
   on questions and -0.049 [-0.093, -0.011] on lookups, and strips Thai marks: not adopted.
-- **ko: adopt `lindera-ko-nori+bi`**; use `lindera-ko-nori` words-only only if the workload is sentence questions. nori
+- **ko: adopt `lindera-ko-nori+bi` (superseded in 0.7.0: not adopted)**; use `lindera-ko-nori` words-only only if the workload is sentence questions. nori
   morphemes are the largest gain in the study: +0.067 [+0.051, +0.083] on questions (Recall@10 0.717 vs 0.634). With
   bigrams the gain is +0.027 [+0.019, +0.034] on questions and positive on short lookups (+0.015 [+0.010, +0.021]);
   words-only nori loses 0.021 on lookups. Plain surface morphemes (`lindera-ko-dic`) gain little (+0.016 [+0.000,
@@ -1871,7 +1871,8 @@ the dictionary").
 ### Not verified
 
 - Offline build from an empty cache (only read from `assets.rs`); macOS/Windows builds; musl.
-- Whether `icu_segmenter` builds and segments zh/ja/th with the LSTM feature off (smaller binary).
+- Whether `icu_segmenter` builds and segments zh/ja/th with the LSTM feature off (smaller binary) (answered in 0.7.0,
+  see README).
 - The shipped query path (`tokens::fts_match_query`: 64-term cap, no star on bigrams, lone-character star) was not used by
   any arm; arms use the frozen S2 query policy (star on terms of 2+ characters, or no star). `S2ship` equals the shipped
   `A` to three decimals in zh, ja, ko, th, which says the text paths agree, not that the cap interacts well with unions.
