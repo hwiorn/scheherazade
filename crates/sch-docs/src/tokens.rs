@@ -18,7 +18,19 @@ const BIGRAM_SCRIPTS: Scripts = Scripts::CjkThai;
 const MAX_SCRIPT_TERMS: usize = 64;
 
 /// Index text is cut here (before the bigram transform) so one huge section stays bounded.
-const MAX_INDEX_TEXT_BYTES: usize = crate::sections::MAX_SECTION_CHARS * 2;
+pub const MAX_INDEX_TEXT_BYTES: usize = crate::sections::MAX_SECTION_CHARS * 2;
+
+/// The part of a section's `text` that [`index_text`] sees: the heading path, a newline and the
+/// text are cut together at `MAX_INDEX_TEXT_BYTES`, so the text keeps what the heading leaves,
+/// cut on a character boundary.
+pub fn indexed_body<'a>(heading_path: &str, text: &'a str) -> &'a str {
+    let room = MAX_INDEX_TEXT_BYTES.saturating_sub(heading_path.len() + 1);
+    let mut cut = room.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
+}
 
 /// Return `text` with each identifier-like token followed by its lowercase component words.
 /// Only word segments that are entirely ASCII are split: camelCase and snake_case are code
@@ -277,6 +289,28 @@ mod tests {
             fts_match_query("getUserName 东京", 1, None).unwrap(),
             "\"getusername\" OR \"get\" OR \"user\" OR \"name\" OR \"东京\""
         );
+    }
+
+    #[test]
+    fn indexed_body_is_what_index_text_keeps_of_the_text() {
+        let heading = "Guide > getUserName";
+        for text in [
+            "short".to_string(),
+            "한".repeat(MAX_INDEX_TEXT_BYTES),
+            "é🎨".repeat(MAX_INDEX_TEXT_BYTES / 4),
+        ] {
+            let kept = indexed_body(heading, &text);
+            assert!(text.starts_with(kept));
+            assert_eq!(
+                index_text(heading, kept),
+                index_text(heading, &text),
+                "cutting at indexed_body changes nothing the index sees"
+            );
+            assert!(heading.len() + 1 + kept.len() <= MAX_INDEX_TEXT_BYTES);
+        }
+        assert_eq!(indexed_body("h", "tiny"), "tiny");
+        let huge_heading = "h".repeat(MAX_INDEX_TEXT_BYTES + 5);
+        assert_eq!(indexed_body(&huge_heading, "text"), "");
     }
 
     #[test]

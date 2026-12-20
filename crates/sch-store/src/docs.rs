@@ -10,7 +10,7 @@ use super::{Store, is_busy_error, retry_busy, retry_busy_for};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sch_docs::sections::DocSection;
-use sch_docs::tokens::{fts_match_query, index_text, query_terms};
+use sch_docs::tokens::{fts_match_query, index_text, indexed_body, query_terms};
 use std::time::Duration;
 
 /// The FTS table's tokenizer declaration, one literal for the schema, the rebuild and the check
@@ -643,14 +643,21 @@ impl Store {
             .collect())
     }
 
-    /// The own text of a section (its subsections excluded), as the full-text index holds it;
-    /// `None` for an id that names no section.
+    /// The own text of a section (its subsections excluded) as stored, cut where the full-text
+    /// index cuts it (`sch_docs::tokens::indexed_body`: with its heading path, at
+    /// `MAX_INDEX_TEXT_BYTES`), but without the identifier expansion and character bigrams the
+    /// index adds; `None` for an id that names no section.
     pub fn doc_section_text(&self, section_id: i64) -> Result<Option<String>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT text FROM doc_sections WHERE id = ?1")?;
-        let mut rows = stmt.query_map(params![section_id], |r| r.get::<_, String>(0))?;
-        Ok(rows.next().transpose()?)
+            .prepare_cached("SELECT heading_path, text FROM doc_sections WHERE id = ?1")?;
+        let mut rows = stmt.query_map(params![section_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows
+            .next()
+            .transpose()?
+            .map(|(heading_path, text)| indexed_body(&heading_path, &text).to_string()))
     }
 
     /// Sections that cite `symbol_id`, best evidence first.
@@ -764,6 +771,32 @@ mod tests {
         put_doc(&mut s, "a.md", "# T\nbody\n");
         assert!(s.search_doc_sections("?! \"*", 5).unwrap().is_empty());
         assert!(s.search_doc_sections("zzzabsent", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sections_text_is_cut_where_the_index_cuts_it_on_a_character_boundary() {
+        use sch_docs::tokens::MAX_INDEX_TEXT_BYTES;
+        let mut s = store();
+        let heading = "H".repeat(50);
+        put_doc(&mut s, "d.md", &format!("# {heading}\nbody\n"));
+        let long = "한".repeat(MAX_INDEX_TEXT_BYTES / 3 + 10);
+        s.conn
+            .execute("UPDATE doc_sections SET text = ?1 WHERE level = 1", [&long])
+            .unwrap();
+        let id: i64 = s
+            .conn
+            .query_row("SELECT id FROM doc_sections WHERE level = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let text = s.doc_section_text(id).unwrap().unwrap();
+        let room = MAX_INDEX_TEXT_BYTES - heading.len() - 1;
+        assert_eq!(
+            text.len(),
+            room - room % 3,
+            "whole characters up to the shared bound"
+        );
+        assert!(long.starts_with(&text));
     }
 
     #[test]

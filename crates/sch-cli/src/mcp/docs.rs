@@ -297,8 +297,11 @@ fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Resu
 /// `target`), and a stop word or a term under `COVERAGE_MIN_CHARS` characters is not counted at
 /// all. With nothing left to count the section does not cover the query.
 fn covers_query(terms: &[String], heading_path: &str, text: &str) -> bool {
-    let haystack = format!("{heading_path}\n{text}").to_lowercase();
-    let words: HashSet<String> = query_terms(&haystack, 1).into_iter().collect();
+    let original = format!("{heading_path}\n{text}");
+    // Split the words of the section before lowercasing them: `SessionHookPolicy` has to yield
+    // `session`, `hook` and `policy`, as it does in the query.
+    let words: HashSet<String> = query_terms(&original, 1).into_iter().collect();
+    let haystack = original.to_lowercase();
     let (mut counted, mut found) = (0usize, 0usize);
     for term in terms {
         if script_units(term).is_some() {
@@ -808,6 +811,65 @@ mod tests {
         assert!(!fallback("# T\nGet the user name here.\n", "getUserName").is_empty());
     }
 
+    // Three or more words: the section's words must be split before they are lowercased.
+    #[test]
+    fn a_three_word_camel_case_identifier_in_a_code_span_covers_its_own_query() {
+        let guards = "# Guards\n`SessionHookPolicy` gates every prompt.\n";
+        assert!(!fallback(guards, "SessionHookPolicy").is_empty());
+    }
+
+    #[test]
+    fn a_four_word_camel_case_identifier_covers_its_own_query() {
+        let four = "# State\nCall `loadSessionHookPolicyState` first.\n";
+        assert!(!fallback(four, "loadSessionHookPolicyState").is_empty());
+    }
+
+    #[test]
+    fn a_pascal_case_identifier_in_the_heading_path_only_covers_its_own_query() {
+        let heading = "# SessionHookPolicy\nGates every prompt.\n";
+        assert!(!fallback(heading, "SessionHookPolicy").is_empty());
+    }
+
+    #[test]
+    fn a_camel_case_identifier_next_to_korean_text_covers_its_own_query() {
+        let korean = "# 정책\n`SessionHookPolicy`를 호출합니다.\n";
+        assert!(!fallback(korean, "SessionHookPolicy").is_empty());
+    }
+
+    #[test]
+    fn an_identifier_in_another_convention_than_the_query_still_covers_it() {
+        let snake = "# Policy\nSee `session_hook_policy` here.\n";
+        assert!(!fallback(snake, "session_hook_policy").is_empty());
+        assert!(!fallback(snake, "SessionHookPolicy").is_empty());
+        let camel = "# Policy\nSee `SessionHookPolicy` here.\n";
+        assert!(!fallback(camel, "session_hook_policy").is_empty());
+        // A different identifier that shares only the first word does not cover it.
+        let other = "# Policy\nSee `SessionCleanupJob` here.\n";
+        assert_eq!(fallback(other, "SessionHookPolicy"), "");
+    }
+
+    #[test]
+    fn accents_are_not_folded_by_the_coverage_check_which_the_index_does() {
+        // Documented limit: the index folds `ó` to `o`, so the section is a hit, but the check
+        // compares the words as written and counts one of two terms.
+        let es = "# Servidor\nLa configuración del servidor.\n";
+        assert_eq!(fallback(es, "configuracion servidor"), "");
+        assert!(!fallback(es, "configuración servidor").is_empty());
+        // Stop words are English only: German function words are ordinary terms.
+        let de = "# Der\nund die der das\n";
+        assert!(!fallback(de, "und die").is_empty());
+    }
+
+    #[test]
+    fn a_section_of_the_largest_size_is_checked_without_panicking_or_scanning_slowly() {
+        let word = "lorem ipsumDolorSit amet-consectetur 한국의 수도 e\u{301}tude 🎨 ";
+        let body = word.repeat(200_000 / word.len() + 1);
+        let md = format!("# Big\nzebraquux kangarooflux\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(!fallback(&md, "zebraquux kangarooflux").is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     #[test]
     fn a_fallback_for_cjk_text_matches_character_bigrams_by_majority() {
         let md = "# 수도\n서울은 한국의 수도입니다.\n";
@@ -893,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn documented_in_lists_each_symbols_citations_in_order_with_one_stale_lookup() {
+    fn documented_in_lists_each_symbols_citations_in_order_with_stale_markers() {
         let mut s = Store::open_in_memory().unwrap();
         let mut items = code("src/widget.rs", "Widget", "struct", 7);
         items
