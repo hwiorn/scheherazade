@@ -430,6 +430,20 @@ mod tests {
     }
 
     #[test]
+    fn splitting_query_terms_at_combining_marks_loses_russian_words_written_with_a_stress_mark() {
+        // MIRACL's Russian queries carry U+0301 (combining acute) inside words in about half the cases;
+        // FTS5 itself folds the mark away, but a query split at the mark leaves two useless fragments.
+        let docs = [doc("ru1", "Москва", "Московский университет основан в 1755 году")];
+        let q = "Моско\u{301}вский университет";
+        assert_eq!(ids(&spec("B_marks"), &docs, q), vec!["ru1"]);
+        assert_eq!(ids(&spec("B"), &docs, "Моско\u{301}вский"), Vec::<String>::new());
+        // the shipped query path splits at the mark too, but its prefix match on the first fragment rescues this case
+        let dir = tempfile::tempdir().unwrap();
+        let idx = StoreIndex::build(dir.path(), &docs).unwrap();
+        assert_eq!(idx.search("Моско\u{301}вский", 10).unwrap(), vec![0]);
+    }
+
+    #[test]
     fn fusion_ranks_a_passage_found_by_both_lists_first() {
         let fused = fuse(&[&[1, 2, 3], &[3, 2, 9]], 5);
         assert_eq!(fused[0], 3);
