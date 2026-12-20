@@ -6,6 +6,7 @@
 //! file deletion, cascade). Mentions and links extracted from each section are kept raw so the
 //! doc-to-code resolution (`doc_refs.rs`) can be recomputed when code changes.
 
+use super::doc_rebuild::Refill;
 use super::{Store, is_busy_error, retry_busy, retry_busy_for};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -351,126 +352,19 @@ impl Store {
     /// finds a rebuild pending while another process runs it waits for the lock up to
     /// `REBUILD_WAIT`, much longer than an ordinary migration step.
     pub(super) fn rebuild_stale_doc_fts(&self) -> Result<()> {
-        if !self.doc_fts_is_stale(&self.conn)? {
+        if self.rebuild.is_some() {
+            // `open_deferred` starts the rebuild itself, beside the opener.
             return Ok(());
         }
-        retry_busy_for(rebuild_wait(), || {
-            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            if !self.doc_fts_is_stale(&tx)? {
-                return Ok(());
-            }
-            let policy = meta_in(&tx, "extraction_policy_version")?.unwrap_or_default();
-            let sections: i64 = tx.query_row("SELECT COUNT(*) FROM doc_sections", [], |r| r.get(0))?;
-            let started = std::time::Instant::now();
-            // At warn level on purpose: the default log filter hides info, and a rebuild that a
-            // client's startup timeout kills rolls back, so the start line is the only trace of
-            // it. A table that is only being stamped (a new index, no sections) says nothing.
-            if sections > 0 {
-                tracing::warn!(
-                    "rebuilding the document index of {sections} sections (one time after an \
-                     upgrade; it can take minutes on Chinese, Japanese or Thai text, and a killed \
-                     run starts over)"
-                );
-            }
-            tx.execute_batch(&format!(
-                "DROP TABLE fts_doc_sections;
-                 CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize=\"{FTS_TOKENIZER}\");"
-            ))?;
-            {
-                let mut read = tx.prepare("SELECT id, heading_path, text FROM doc_sections")?;
-                let mut write =
-                    tx.prepare("INSERT INTO fts_doc_sections(rowid, content) VALUES (?1, ?2)")?;
-                let mut rows = read.query([])?;
-                #[allow(unused_mut, unused_variables)]
-                let mut done = 0usize;
-                while let Some(r) = rows.next()? {
-                    #[cfg(test)]
-                    {
-                        rebuild_hook::on_row(done)?;
-                        done += 1;
-                    }
-                    let (id, heading, text): (i64, String, String) =
-                        (r.get(0)?, r.get(1)?, r.get(2)?);
-                    write.execute(params![id, index_text(&heading, &text)])?;
-                }
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO sch_meta(key, value) VALUES (?1, ?2)",
-                params![DOC_FTS_FORMAT_KEY, format!("{}:{policy}", doc_fts_format())],
-            )?;
-            tx.commit()?;
-            if sections > 0 {
-                tracing::warn!(
-                    "document index rebuilt: {sections} sections in {:.1} s",
-                    started.elapsed().as_secs_f64()
-                );
-            }
-            Ok(())
-        })
-        .map_err(|e| {
-            if e.downcast_ref::<rusqlite::Error>().is_some_and(is_busy_error) {
-                e.context("waiting for another process to rebuild the document index")
-            } else {
-                e
-            }
-        })
-    }
-
-    /// Whether the FTS table must be rebuilt: it is declared with another tokenizer, or its rows
-    /// may have been written by another format. Rows are in the current format when the stamp names
-    /// the current `doc_fts_format` (any other stamp rebuilds, under every policy) and the
-    /// extraction policy is one this format writes (`12:*` and later, or a blank
-    /// policy while a conversion toward one runs); under an older policy they were last known good
-    /// only if the stamp names that very policy, which is how a table rebuilt under `11:*` is not
-    /// rebuilt again before the next sync converts it.
-    fn doc_fts_is_stale(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
-        let declared: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(declared) = declared else {
-            return Ok(false);
-        };
-        if !declared.contains(FTS_TOKENIZER) {
-            return Ok(true);
-        }
-        let Some(stamp) = meta_in(conn, DOC_FTS_FORMAT_KEY)? else {
-            return Ok(true);
-        };
-        // A table filled under another format has other tokens in it, whatever policy wrote its
-        // rows since; the policy rules below only vouch for rows of this format.
-        let Some(stamped_policy) = stamp
-            .strip_prefix(doc_fts_format())
-            .and_then(|rest| rest.strip_prefix(':'))
-        else {
-            return Ok(true);
-        };
-        let policy_meta = meta_in(conn, "extraction_policy_version")?;
-        let policy = policy_meta.clone().unwrap_or_default();
-        let target = meta_in(conn, "conversion_target_policy")?.unwrap_or_default();
-        let writes_current_format = |p: &str| {
-            p.split(':')
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|n| n >= FTS_FORMAT_MIN_POLICY)
-        };
-        // A blank policy that is recorded, with a target that is not ours, is an older binary in
-        // the middle of a conversion: it may write rows at any moment, so nothing it leaves can
-        // be vouched for by a stamp, and the table is rebuilt on every open until it finishes.
-        let older_binary_converting =
-            policy_meta.as_deref() == Some("") && !writes_current_format(&target);
-        let trusted = writes_current_format(&policy)
-            || (policy.is_empty() && writes_current_format(&target))
-            || (!older_binary_converting && stamped_policy == policy);
-        Ok(!trusted)
+        refill_stale_fts(&self.conn, &mut Refill::blocking())
     }
 
     /// Ranked search over heading sections: BM25 on the identifier-expanded text, OR-ed terms,
     /// terms of 2+ characters also match as prefixes (lets a Korean stem find its inflections).
     pub fn search_doc_sections(&self, query: &str, limit: usize) -> Result<Vec<DocSectionHit>> {
+        if let Some(unavailable) = self.doc_index_unavailable() {
+            return Err(unavailable.into());
+        }
         let Some(expr) = fts_match_query(query, 1, Some(2)) else {
             return Ok(Vec::new());
         };
@@ -748,6 +642,158 @@ impl Store {
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
+}
+
+/// The rebuild itself, on any connection: the table is dropped and refilled from `doc_sections`
+/// in one IMMEDIATE transaction (all or nothing), then stamped. `refill` sees every row and may
+/// fail the attempt; a lock held by another process is waited for, up to `rebuild_wait`.
+pub(super) fn refill_stale_fts(conn: &rusqlite::Connection, refill: &mut Refill) -> Result<()> {
+    if !doc_fts_is_stale(conn)? {
+        return Ok(());
+    }
+    retry_busy_for(rebuild_wait(), || {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if !doc_fts_is_stale(&tx)? {
+            return Ok(());
+        }
+        let policy = meta_in(&tx, "extraction_policy_version")?.unwrap_or_default();
+        let sections: i64 = tx.query_row("SELECT COUNT(*) FROM doc_sections", [], |r| r.get(0))?;
+        let weight: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(heading_path AS BLOB)) + LENGTH(CAST(text AS BLOB))), 0)
+             FROM doc_sections",
+            [],
+            |r| r.get(0),
+        )?;
+        let started = std::time::Instant::now();
+        refill.started(
+            usize::try_from(sections).unwrap_or(0),
+            u64::try_from(weight).unwrap_or(0),
+        );
+        // At warn level on purpose: the default log filter hides info, and a rebuild that a
+        // client's startup timeout kills rolls back, so the start line is the only trace of
+        // it. A table that is only being stamped (a new index, no sections) says nothing.
+        if sections > 0 {
+            tracing::warn!(
+                "rebuilding the document index of {sections} sections (one time after an \
+                 upgrade; it can take minutes on Chinese, Japanese or Thai text, and a killed \
+                 run starts over)"
+            );
+        }
+        tx.execute_batch(&format!(
+            "DROP TABLE fts_doc_sections;
+             CREATE VIRTUAL TABLE fts_doc_sections USING fts5(content, tokenize=\"{FTS_TOKENIZER}\");"
+        ))?;
+        {
+            let mut read = tx.prepare("SELECT id, heading_path, text FROM doc_sections")?;
+            let mut write =
+                tx.prepare("INSERT INTO fts_doc_sections(rowid, content) VALUES (?1, ?2)")?;
+            let mut rows = read.query([])?;
+            let mut done = 0usize;
+            let mut done_weight = 0u64;
+            while let Some(r) = rows.next()? {
+                #[cfg(test)]
+                rebuild_hook::on_row(done)?;
+                refill.row(done, done_weight)?;
+                done += 1;
+                let (id, heading, text): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                done_weight += (heading.len() + text.len()) as u64;
+                write.execute(params![id, index_text(&heading, &text)])?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO sch_meta(key, value) VALUES (?1, ?2)",
+            params![DOC_FTS_FORMAT_KEY, format!("{}:{policy}", doc_fts_format())],
+        )?;
+        tx.commit()?;
+        if sections > 0 {
+            tracing::warn!(
+                "document index rebuilt: {sections} sections in {:.1} s",
+                started.elapsed().as_secs_f64()
+            );
+            refill.finished(usize::try_from(sections).unwrap_or(0), started.elapsed());
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        if e.downcast_ref::<rusqlite::Error>().is_some_and(is_busy_error) {
+            e.context("waiting for another process to rebuild the document index")
+        } else {
+            e
+        }
+    })
+}
+
+/// How the FTS table of a connection's index stands against the current format.
+pub(super) enum FtsFormat {
+    NoTable,
+    /// Declared with another tokenizer, or stamped by another format: its rows have other tokens.
+    Outdated,
+    Current { stamped_policy: String },
+}
+
+pub(super) fn fts_format(conn: &rusqlite::Connection) -> rusqlite::Result<FtsFormat> {
+    let declared: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'fts_doc_sections'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(declared) = declared else {
+        return Ok(FtsFormat::NoTable);
+    };
+    if !declared.contains(FTS_TOKENIZER) {
+        return Ok(FtsFormat::Outdated);
+    }
+    let Some(stamp) = meta_in(conn, DOC_FTS_FORMAT_KEY)? else {
+        return Ok(FtsFormat::Outdated);
+    };
+    // A table filled under another format has other tokens in it, whatever policy wrote its
+    // rows since; the policy rules in `doc_fts_is_stale` only vouch for rows of this format.
+    Ok(
+        match stamp
+            .strip_prefix(doc_fts_format())
+            .and_then(|rest| rest.strip_prefix(':'))
+        {
+            Some(policy) => FtsFormat::Current {
+                stamped_policy: policy.to_string(),
+            },
+            None => FtsFormat::Outdated,
+        },
+    )
+}
+
+/// Whether the FTS table must be rebuilt: it is declared with another tokenizer, or its rows
+/// may have been written by another format. Rows are in the current format when the stamp names
+/// the current `doc_fts_format` (any other stamp rebuilds, under every policy) and the
+/// extraction policy is one this format writes (`12:*` and later, or a blank
+/// policy while a conversion toward one runs); under an older policy they were last known good
+/// only if the stamp names that very policy, which is how a table rebuilt under `11:*` is not
+/// rebuilt again before the next sync converts it.
+pub(super) fn doc_fts_is_stale(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let stamped_policy = match fts_format(conn)? {
+        FtsFormat::NoTable => return Ok(false),
+        FtsFormat::Outdated => return Ok(true),
+        FtsFormat::Current { stamped_policy } => stamped_policy,
+    };
+    let policy_meta = meta_in(conn, "extraction_policy_version")?;
+    let policy = policy_meta.clone().unwrap_or_default();
+    let target = meta_in(conn, "conversion_target_policy")?.unwrap_or_default();
+    let writes_current_format = |p: &str| {
+        p.split(':')
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| n >= FTS_FORMAT_MIN_POLICY)
+    };
+    // A blank policy that is recorded, with a target that is not ours, is an older binary in
+    // the middle of a conversion: it may write rows at any moment, so nothing it leaves can
+    // be vouched for by a stamp, and the table is rebuilt on every open until it finishes.
+    let older_binary_converting =
+        policy_meta.as_deref() == Some("") && !writes_current_format(&target);
+    let trusted = writes_current_format(&policy)
+        || (policy.is_empty() && writes_current_format(&target))
+        || (!older_binary_converting && stamped_policy == policy);
+    Ok(!trusted)
 }
 
 #[cfg(test)]

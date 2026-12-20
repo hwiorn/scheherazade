@@ -1,3 +1,8 @@
+mod doc_rebuild;
+#[cfg(test)]
+mod doc_rebuild_tests;
+#[cfg(test)]
+mod doc_rebuild_eta_tests;
 mod doc_refs;
 #[cfg(test)]
 mod doc_test_support;
@@ -9,6 +14,10 @@ mod routes;
 mod sibling;
 mod symbol_scan;
 mod xlink;
+pub use doc_rebuild::{
+    DocIndexUnavailable, DocRebuild, DocRebuildState, Eta, ProgressSink, ProgressTracker,
+    ProgressView, RebuildOptions, RebuildReport, RowHook, set_progress_sink,
+};
 pub use doc_refs::{
     DOC_REF_RULE_KEY, DOC_REF_RULE_VERSION, DocRefStats, EXTRACTED as DOC_REF_EXTRACTED,
     INFERRED as DOC_REF_INFERRED,
@@ -36,6 +45,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct Store {
     conn: Connection,
+    /// Set by `open_deferred`: the document-FTS rebuild that runs beside this store.
+    rebuild: Option<DocRebuild>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -201,7 +212,10 @@ impl Store {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            rebuild: None,
+        };
         store.configure_pragmas()?;
         store.migrate()?;
         Ok(store)
@@ -217,12 +231,18 @@ impl Store {
              PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            rebuild: None,
+        })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            rebuild: None,
+        };
         store.configure_pragmas()?;
         store.migrate()?;
         Ok(store)
@@ -376,6 +396,16 @@ impl Store {
     }
 
     fn migrate_file_extraction_policy(&self) -> Result<()> {
+        // A plain read first: an index that has the column takes no write lock here, so an
+        // opener does not queue behind another process's long rebuild for nothing.
+        let present: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('files') WHERE name = 'extraction_policy')",
+            [],
+            |r| r.get(0),
+        )?;
+        if present {
+            return Ok(());
+        }
         retry_busy(|| {
             let tx =
                 rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -1771,6 +1801,9 @@ impl Store {
         byte_start: usize,
         byte_end: usize,
     ) -> Result<()> {
+        if self.rebuild_running() {
+            return Ok(());
+        }
         retry_busy(|| {
             self.conn.execute(
                 "INSERT OR IGNORE INTO session_seen (session_id, file_id, rev, byte_start, byte_end)
@@ -1788,6 +1821,9 @@ impl Store {
         full_file_tokens: i64,
         returned_tokens: i64,
     ) -> Result<()> {
+        if self.rebuild_running() {
+            return Ok(());
+        }
         let saved = (full_file_tokens - returned_tokens).max(0);
         retry_busy(|| {
             self.conn.execute(

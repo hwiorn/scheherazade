@@ -1,0 +1,759 @@
+//! The one-time rebuild of the document FTS table, run beside an opener instead of inside it.
+//!
+//! `Store::open` rebuilds a stale table before it returns, which on a large index is minutes of
+//! write lock: an MCP client that waits for `initialize` gives up first, the transaction rolls back
+//! and the next start repeats it. `Store::open_deferred` returns at once and runs the very same
+//! single-transaction rebuild (`docs::refill_stale_fts`) on a thread of its own with its own
+//! connection. Readers keep the pre-rebuild snapshot (WAL) but are refused document search while it
+//! runs: the old table is in another format, so its answers would look complete and not be.
+//!
+//! The progress lives in one `DocRebuild` per database file and process, so the server and its file
+//! watcher, which open the index separately, see the same state and start one rebuild. The rebuild
+//! reports how far it is, and an estimate of the time left, through `ProgressTracker`; the clock is
+//! passed in, so the arithmetic is tested without sleeping.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Called with the number of rows refilled so far before each row; `Err` fails the attempt.
+pub type RowHook = Arc<dyn Fn(usize) -> Result<(), String> + Send + Sync>;
+
+/// Receives the status line of a rebuild that `Store::open` runs inline.
+pub type ProgressSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Waits between a failed attempt and the next one; after the last the rebuild stays failed until
+/// the next open or `scheherazade index`.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+/// Between two warn-level progress lines in the log.
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// A batch of progress is published after this many rows or this much time, whichever is first.
+const BATCH_ROWS: usize = 200;
+const BATCH_TIME: Duration = Duration::from_millis(250);
+/// No estimate before this much time and share of the work: the first rows are not typical.
+const MIN_ELAPSED: Duration = Duration::from_secs(2);
+const MIN_SHARE: f64 = 0.02;
+/// From this share of the work on, the time left is not worth a number.
+const FINISHING_SHARE: f64 = 0.99;
+/// Without progress for longer than this the estimate is replaced by the silence.
+const STALL_AFTER: Duration = Duration::from_secs(30);
+/// Weight of the newest batch in the smoothed rate: about the last five batches count.
+const RATE_SMOOTHING: f64 = 0.3;
+
+#[derive(Clone)]
+pub struct RebuildOptions {
+    pub row_hook: Option<RowHook>,
+    pub retry_delays: Vec<Duration>,
+    pub progress_interval: Duration,
+}
+
+impl Default for RebuildOptions {
+    fn default() -> Self {
+        Self {
+            row_hook: None,
+            retry_delays: RETRY_DELAYS.to_vec(),
+            progress_interval: LOG_INTERVAL,
+        }
+    }
+}
+
+/// How long the rest is expected to take.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Eta {
+    /// Too early for a number.
+    Estimating,
+    /// Whole seconds, at least one.
+    Remaining(Duration),
+    Finishing,
+    /// No progress for this long.
+    Stalled(Duration),
+}
+
+/// The progress of one rebuild, the clock passed in. The work done is weighed by the text each
+/// section holds, because a long section costs much more than a short one (and Thai or Chinese
+/// text more than the same length of English): counting rows would promise too early an end
+/// when the long sections come last.
+#[derive(Debug, Clone)]
+pub struct ProgressTracker {
+    started: Instant,
+    total_sections: usize,
+    total_weight: u64,
+    done_sections: usize,
+    done_weight: u64,
+    last_sample: Instant,
+    last_progress: Instant,
+    /// Smoothed weight per second.
+    rate: Option<f64>,
+}
+
+impl ProgressTracker {
+    pub fn new(started: Instant) -> Self {
+        Self {
+            started,
+            total_sections: 0,
+            total_weight: 0,
+            done_sections: 0,
+            done_weight: 0,
+            last_sample: started,
+            last_progress: started,
+            rate: None,
+        }
+    }
+
+    /// The work is now known (and starts over: an earlier attempt's progress is void).
+    pub fn begin(&mut self, now: Instant, total_sections: usize, total_weight: u64) {
+        self.total_sections = total_sections;
+        self.total_weight = total_weight;
+        self.done_sections = 0;
+        self.done_weight = 0;
+        self.last_sample = now;
+        self.last_progress = now;
+        self.rate = None;
+    }
+
+    pub fn record(&mut self, now: Instant, done_sections: usize, done_weight: u64) {
+        let dt = now.saturating_duration_since(self.last_sample).as_secs_f64();
+        if dt > 0.0 {
+            let gained = done_weight.saturating_sub(self.done_weight) as f64;
+            let instant = gained / dt;
+            self.rate = Some(match self.rate {
+                None => instant,
+                Some(rate) => RATE_SMOOTHING * instant + (1.0 - RATE_SMOOTHING) * rate,
+            });
+            self.last_sample = now;
+        }
+        if done_weight > self.done_weight {
+            self.last_progress = now;
+        }
+        self.done_sections = done_sections;
+        self.done_weight = done_weight;
+    }
+
+    fn share(&self) -> f64 {
+        if self.total_weight > 0 {
+            self.done_weight as f64 / self.total_weight as f64
+        } else if self.total_sections > 0 {
+            self.done_sections as f64 / self.total_sections as f64
+        } else {
+            0.0
+        }
+    }
+
+    pub fn view(&self, now: Instant) -> ProgressView {
+        let elapsed = now.saturating_duration_since(self.started);
+        let silent = now.saturating_duration_since(self.last_progress);
+        let share = self.share();
+        let eta = if silent > STALL_AFTER {
+            Eta::Stalled(Duration::from_secs(silent.as_secs()))
+        } else if share >= FINISHING_SHARE {
+            Eta::Finishing
+        } else if elapsed < MIN_ELAPSED || share < MIN_SHARE {
+            Eta::Estimating
+        } else {
+            match self.rate {
+                Some(rate) if rate > 0.0 => {
+                    let left = self.total_weight.saturating_sub(self.done_weight) as f64 / rate;
+                    Eta::Remaining(Duration::from_secs((left.round() as u64).max(1)))
+                }
+                _ => Eta::Estimating,
+            }
+        };
+        ProgressView {
+            total_sections: self.total_sections,
+            done_sections: self.done_sections,
+            elapsed,
+            eta,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressView {
+    pub total_sections: usize,
+    pub done_sections: usize,
+    pub elapsed: Duration,
+    eta: Eta,
+}
+
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `41 s`, `2 min 5 s`, `1 h 3 min`.
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=119 => format!("{s} s"),
+        120..=3599 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The time left, rounded to one unit.
+fn about(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("about {s} s"),
+        60..=3569 => format!("about {} min", (s + 30) / 60),
+        _ if s < 36_000 => {
+            let minutes = (s + 30) / 60;
+            if minutes % 60 == 0 {
+                format!("about {} h", minutes / 60)
+            } else {
+                format!("about {} h {} min", minutes / 60, minutes % 60)
+            }
+        }
+        _ => format!("about {} h", (s + 1800) / 3600),
+    }
+}
+
+impl ProgressView {
+    pub fn eta(&self) -> &Eta {
+        &self.eta
+    }
+
+    pub fn percent(&self) -> usize {
+        if self.total_sections == 0 {
+            return 0;
+        }
+        (self.done_sections * 100 / self.total_sections).min(100)
+    }
+
+    /// The line without its `status: ` label.
+    pub fn text(&self) -> String {
+        let eta = match &self.eta {
+            Eta::Estimating => "estimating...".to_string(),
+            Eta::Remaining(left) => format!("{} left (estimate)", about(*left)),
+            Eta::Finishing => "finishing...".to_string(),
+            Eta::Stalled(silent) => format!("no progress for {} s", silent.as_secs()),
+        };
+        format!(
+            "rebuilding the document index (one time after an upgrade): {} of {} sections \
+             ({}%), {} elapsed, {eta}; document search is unavailable until it finishes; code \
+             tools are unaffected",
+            grouped(self.done_sections),
+            grouped(self.total_sections),
+            self.percent(),
+            clock(self.elapsed),
+        )
+    }
+
+    pub fn status_line(&self) -> String {
+        format!("status: {}", self.text())
+    }
+}
+
+fn failed_text(reason: &str) -> String {
+    format!("document index rebuild failed: {reason}; run scheherazade index")
+}
+
+pub fn failed_line(reason: &str) -> String {
+    format!("status: {}", failed_text(reason))
+}
+
+pub fn rebuilt_line(sections: usize, took: Duration) -> String {
+    format!(
+        "status: document index rebuilt ({} sections in {:.1} s)",
+        grouped(sections),
+        took.as_secs_f64()
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DocRebuildState {
+    Idle,
+    Running {
+        started: Instant,
+        sections: usize,
+        done: usize,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// The rebuild as `index_status` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RebuildReport {
+    /// `idle`, `running`, `done` (this process finished one) or `failed`.
+    pub state: &'static str,
+    pub done: usize,
+    pub total: usize,
+    /// Unix seconds.
+    pub started_at: Option<u64>,
+    pub eta_seconds: Option<u64>,
+    pub error: Option<String>,
+}
+
+struct Inner {
+    state: Mutex<DocRebuildState>,
+    done: AtomicUsize,
+    started_unix: AtomicU64,
+    tracker: Arc<Mutex<ProgressTracker>>,
+    /// The line that says a rebuild of this process finished, until a response has carried it.
+    finished: Mutex<Option<(usize, Duration, bool)>>,
+    changed: Condvar,
+}
+
+/// A handle on the rebuild of one database file; clones share the state.
+#[derive(Clone)]
+pub struct DocRebuild(Arc<Inner>);
+
+fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl DocRebuild {
+    fn new() -> Self {
+        Self(Arc::new(Inner {
+            state: Mutex::new(DocRebuildState::Idle),
+            done: AtomicUsize::new(0),
+            started_unix: AtomicU64::new(0),
+            tracker: Arc::new(Mutex::new(ProgressTracker::new(Instant::now()))),
+            finished: Mutex::new(None),
+            changed: Condvar::new(),
+        }))
+    }
+
+    pub fn state(&self) -> DocRebuildState {
+        match &*guard(&self.0.state) {
+            DocRebuildState::Running {
+                started, sections, ..
+            } => DocRebuildState::Running {
+                started: *started,
+                sections: *sections,
+                done: self.0.done.load(Ordering::Relaxed),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Whether the state is anything but `Running`, waiting at most `wait` for it to stop.
+    pub fn wait_while_running(&self, wait: Duration) -> bool {
+        let state = guard(&self.0.state);
+        let (state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, wait, |s| matches!(s, DocRebuildState::Running { .. }))
+            .unwrap_or_else(PoisonError::into_inner);
+        !matches!(*state, DocRebuildState::Running { .. })
+    }
+
+    /// How far a running rebuild is.
+    pub fn progress(&self) -> Option<ProgressView> {
+        self.is_running()
+            .then(|| guard(&self.0.tracker).view(Instant::now()))
+    }
+
+    /// The line announcing a finished rebuild, once: the next caller gets `None`.
+    pub fn take_finished_line(&self) -> Option<String> {
+        let mut finished = guard(&self.0.finished);
+        match finished.as_mut() {
+            Some((sections, took, announced)) if !*announced => {
+                *announced = true;
+                Some(rebuilt_line(*sections, *took))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn report(&self) -> RebuildReport {
+        let state = self.state();
+        let started_at = match self.0.started_unix.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        };
+        let finished = guard(&self.0.finished).is_some();
+        match state {
+            DocRebuildState::Running { sections, done, .. } => RebuildReport {
+                state: "running",
+                done,
+                total: sections,
+                started_at,
+                eta_seconds: match self.progress().map(|p| p.eta) {
+                    Some(Eta::Remaining(left)) => Some(left.as_secs()),
+                    _ => None,
+                },
+                error: None,
+            },
+            DocRebuildState::Failed { reason } => RebuildReport {
+                state: "failed",
+                done: self.0.done.load(Ordering::Relaxed),
+                total: 0,
+                started_at,
+                eta_seconds: None,
+                error: Some(reason),
+            },
+            DocRebuildState::Idle => RebuildReport {
+                state: if finished { "done" } else { "idle" },
+                done: 0,
+                total: 0,
+                started_at,
+                eta_seconds: None,
+                error: None,
+            },
+        }
+    }
+
+    /// Becomes `Running` unless it already is; `false` then, and the caller starts nothing.
+    fn claim(&self, sections: usize) -> bool {
+        let mut state = guard(&self.0.state);
+        if matches!(*state, DocRebuildState::Running { .. }) {
+            return false;
+        }
+        let now = Instant::now();
+        self.0.done.store(0, Ordering::Relaxed);
+        self.0.started_unix.store(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            Ordering::Relaxed,
+        );
+        let mut tracker = ProgressTracker::new(now);
+        tracker.begin(now, sections, 0);
+        *guard(&self.0.tracker) = tracker;
+        *guard(&self.0.finished) = None;
+        *state = DocRebuildState::Running {
+            started: now,
+            sections,
+            done: 0,
+        };
+        true
+    }
+
+    fn settle(&self, next: DocRebuildState) {
+        *guard(&self.0.state) = next;
+        self.0.changed.notify_all();
+    }
+
+    /// A failure left in the state is forgotten once the table is in the current format again
+    /// (another process, `scheherazade index`, finished the job).
+    pub(super) fn forget_failure(&self) {
+        let mut state = guard(&self.0.state);
+        if matches!(*state, DocRebuildState::Failed { .. }) {
+            *state = DocRebuildState::Idle;
+        }
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        matches!(*guard(&self.0.state), DocRebuildState::Running { .. })
+    }
+}
+
+/// Why the document index cannot answer a search right now.
+#[derive(Debug, Clone)]
+pub enum DocIndexUnavailable {
+    Rebuilding(ProgressView),
+    Failed(String),
+    /// Its rows are in an older format and nothing in this process is rebuilding them.
+    Outdated,
+}
+
+impl DocIndexUnavailable {
+    /// The line without its `status: ` label.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Rebuilding(view) => view.text(),
+            Self::Failed(reason) => failed_text(reason),
+            Self::Outdated => {
+                "the document index is in an older format; run scheherazade index".to_string()
+            }
+        }
+    }
+
+    pub fn status_line(&self) -> String {
+        format!("status: {}", self.text())
+    }
+}
+
+impl std::fmt::Display for DocIndexUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+impl std::error::Error for DocIndexUnavailable {}
+
+static REGISTRY: Mutex<Option<HashMap<PathBuf, DocRebuild>>> = Mutex::new(None);
+
+pub(super) fn handle_for(path: &Path) -> DocRebuild {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    guard(&REGISTRY)
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert_with(DocRebuild::new)
+        .clone()
+}
+
+static SINK: Mutex<Option<(Duration, ProgressSink)>> = Mutex::new(None);
+
+/// Sends the status line of a rebuild that `Store::open` runs inline to `sink`, at most once per
+/// `interval`, and a last line when it finishes (`scheherazade index` prints them to stderr).
+pub fn set_progress_sink(interval: Duration, sink: ProgressSink) {
+    *guard(&SINK) = Some((interval, sink));
+}
+
+/// Allows an action once per interval, counted from the start or the last time it was allowed.
+pub struct Throttle {
+    interval: Duration,
+    last: Instant,
+}
+
+impl Throttle {
+    pub fn new(interval: Duration, start: Instant) -> Self {
+        Self {
+            interval,
+            last: start,
+        }
+    }
+
+    pub fn due(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last) < self.interval {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
+/// What the refill reports to and takes from its caller, row by row.
+pub(super) struct Refill {
+    shared: Arc<Mutex<ProgressTracker>>,
+    handle: Option<DocRebuild>,
+    hook: Option<RowHook>,
+    log: Throttle,
+    sink: Option<(Throttle, ProgressSink)>,
+    last_batch: Instant,
+    last_batch_rows: usize,
+    sections: usize,
+}
+
+impl Refill {
+    /// The refill of `Store::open`: progress lines only.
+    pub(super) fn blocking() -> Self {
+        Self::with(None, None, LOG_INTERVAL)
+    }
+
+    fn background(handle: DocRebuild, options: &RebuildOptions) -> Self {
+        Self::with(
+            Some(handle),
+            options.row_hook.clone(),
+            options.progress_interval,
+        )
+    }
+
+    fn with(handle: Option<DocRebuild>, hook: Option<RowHook>, log_interval: Duration) -> Self {
+        let now = Instant::now();
+        let shared = handle.as_ref().map_or_else(
+            || Arc::new(Mutex::new(ProgressTracker::new(now))),
+            |h| h.0.tracker.clone(),
+        );
+        let sink = if handle.is_none() {
+            guard(&SINK)
+                .clone()
+                .map(|(interval, sink)| (Throttle::new(interval, now), sink))
+        } else {
+            None
+        };
+        Self {
+            shared,
+            handle,
+            hook,
+            log: Throttle::new(log_interval, now),
+            sink,
+            last_batch: now,
+            last_batch_rows: 0,
+            sections: 0,
+        }
+    }
+
+    pub(super) fn started(&mut self, sections: usize, weight: u64) {
+        let now = Instant::now();
+        self.sections = sections;
+        self.last_batch = now;
+        self.last_batch_rows = 0;
+        guard(&self.shared).begin(now, sections, weight);
+        if let Some(handle) = &self.handle {
+            handle.0.done.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Before row `done` (`done_weight` is the weight of the rows before it).
+    pub(super) fn row(&mut self, done: usize, done_weight: u64) -> rusqlite::Result<()> {
+        if let Some(handle) = &self.handle {
+            handle.0.done.store(done, Ordering::Relaxed);
+        }
+        if let Some(hook) = &self.hook {
+            hook(done).map_err(|msg| rusqlite::Error::ToSqlConversionFailure(msg.into()))?;
+        }
+        let now = Instant::now();
+        if done - self.last_batch_rows >= BATCH_ROWS
+            || now.saturating_duration_since(self.last_batch) >= BATCH_TIME
+        {
+            self.last_batch = now;
+            self.last_batch_rows = done;
+            let view = {
+                let mut tracker = guard(&self.shared);
+                tracker.record(now, done, done_weight);
+                tracker.view(now)
+            };
+            if self.log.due(now) {
+                tracing::warn!("{}", view.status_line());
+            }
+            if let Some((throttle, sink)) = &mut self.sink
+                && throttle.due(now)
+            {
+                sink(&view.status_line());
+            }
+        }
+        Ok(())
+    }
+
+    /// The transaction committed.
+    pub(super) fn finished(&mut self, sections: usize, took: Duration) {
+        if let Some((_, sink)) = &self.sink {
+            sink(&rebuilt_line(sections, took));
+        }
+    }
+}
+
+impl super::Store {
+    /// Like `open`, but a document index that needs its one-time rebuild is opened at once and
+    /// rebuilt on a thread of its own (see the module docs). `doc_rebuild` says how far it is.
+    pub fn open_deferred(path: &Path, options: RebuildOptions) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = rusqlite::Connection::open(path).map_err(|e| {
+            anyhow::Error::new(e).context(format!("failed to open sqlite db at {}", path.display()))
+        })?;
+        let store = Self {
+            conn,
+            rebuild: Some(handle_for(path)),
+        };
+        store.configure_pragmas()?;
+        store.migrate()?;
+        store.start_deferred_rebuild(path, options)?;
+        Ok(store)
+    }
+
+    pub fn doc_rebuild(&self) -> Option<&DocRebuild> {
+        self.rebuild.as_ref()
+    }
+
+    /// `true` while this process's rebuild holds the write lock: a bookkeeping write would wait
+    /// behind it for nothing.
+    pub(crate) fn rebuild_running(&self) -> bool {
+        self.rebuild.as_ref().is_some_and(DocRebuild::is_running)
+    }
+
+    /// `Some` when a document search cannot be answered right now, with the reason.
+    pub fn doc_index_unavailable(&self) -> Option<DocIndexUnavailable> {
+        let outdated = matches!(
+            super::docs::fts_format(&self.conn),
+            Ok(super::docs::FtsFormat::Outdated)
+        );
+        let Some(handle) = &self.rebuild else {
+            return outdated.then_some(DocIndexUnavailable::Outdated);
+        };
+        if let Some(view) = handle.progress() {
+            return Some(DocIndexUnavailable::Rebuilding(view));
+        }
+        match handle.state() {
+            DocRebuildState::Failed { reason } if outdated => {
+                Some(DocIndexUnavailable::Failed(reason))
+            }
+            DocRebuildState::Failed { .. } => {
+                handle.forget_failure();
+                None
+            }
+            _ => outdated.then_some(DocIndexUnavailable::Outdated),
+        }
+    }
+
+    fn start_deferred_rebuild(&self, path: &Path, options: RebuildOptions) -> anyhow::Result<()> {
+        let Some(handle) = self.rebuild.clone() else {
+            return Ok(());
+        };
+        if !super::docs::doc_fts_is_stale(&self.conn)? {
+            return Ok(());
+        }
+        let sections = usize::try_from(self.doc_section_count()?).unwrap_or(0);
+        if sections == 0 {
+            // A table with nothing in it is only stamped: no reason to defer.
+            return super::docs::refill_stale_fts(&self.conn, &mut Refill::blocking());
+        }
+        if !handle.claim(sections) {
+            return Ok(());
+        }
+        let path = path.to_path_buf();
+        let worker = handle.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sch-doc-rebuild".into())
+            .spawn(move || run_background(&path, &worker, &options));
+        if let Err(e) = spawned {
+            handle.settle(DocRebuildState::Failed {
+                reason: format!("cannot start the rebuild thread: {e}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn run_background(path: &Path, handle: &DocRebuild, options: &RebuildOptions) {
+    let began = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut delays = options.retry_delays.iter();
+        loop {
+            match attempt(path, handle, options) {
+                Ok(()) => return Ok(()),
+                Err(e) => match delays.next() {
+                    Some(delay) => {
+                        tracing::warn!(
+                            "document index rebuild failed ({e:#}); trying again in {} s",
+                            delay.as_secs()
+                        );
+                        std::thread::sleep(*delay);
+                    }
+                    None => return Err(format!("{e:#}")),
+                },
+            }
+        }
+    }))
+    .unwrap_or_else(|_| Err("the rebuild thread panicked".to_string()));
+    match outcome {
+        Ok(()) => {
+            let sections = match handle.state() {
+                DocRebuildState::Running { sections, .. } => sections,
+                _ => 0,
+            };
+            *guard(&handle.0.finished) = Some((sections, began.elapsed(), false));
+            handle.settle(DocRebuildState::Idle);
+        }
+        Err(reason) => {
+            tracing::warn!("document index rebuild failed: {reason}");
+            handle.settle(DocRebuildState::Failed { reason });
+        }
+    }
+}
+
+fn attempt(path: &Path, handle: &DocRebuild, options: &RebuildOptions) -> anyhow::Result<()> {
+    let conn = rusqlite::Connection::open(path)?;
+    conn.execute_batch("PRAGMA busy_timeout = 1000;")?;
+    super::docs::refill_stale_fts(&conn, &mut Refill::background(handle.clone(), options))
+}
