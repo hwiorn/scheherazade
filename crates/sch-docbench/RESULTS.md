@@ -612,8 +612,8 @@ Method. A throwaway prototype (not committed; `index_columns` in `sch_docs::toke
 from an environment variable at query time) ran system A, the shipped path through
 `Store::commit_file_batch` and `search_doc_sections`, over the MIRACL subsets of all 11 languages (prepared again with
 `scripts/prep_miracl.py`, seed 42; the judged-passage counts match the table under "Data") and over two
-technical-docs sets, for `w` in {1, 1.5, 2, 3, 5}. `w = 1` was run next to the unchanged 0.6.0 code on 9 of the 11
-sets and the 2 technical-docs sets (ar, en, hi, ja, ko, th, zh): the per-query nDCG@10, MRR@10, Recall@10 and
+technical-docs sets, for `w` in {1, 1.5, 2, 3, 5}. `w = 1` was run next to the unchanged 0.6.0 code on 7 of the 11
+MIRACL sets (ar, en, hi, ja, ko, th, zh) and on the 2 technical-docs sets (9 sets; de, es, fr and ru were not): the per-query nDCG@10, MRR@10, Recall@10 and
 Recall@100 are identical, so the split with `w = 1` is the shipped ranking. Differences against `w = 1` are paired,
 per query; the interval is the 95% percentile bootstrap (2000 resamples, seed 20260) of the mean difference, computed
 by a separate script that implements the same definitions as `docbench report`. `1.5` was added after seeing that
