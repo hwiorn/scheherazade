@@ -1210,4 +1210,18 @@ mod tests {
         // The cap keeps the first terms, so a long query that starts with a real word still finds it.
         assert_eq!(headings(&s, &format!("东京 {han}")), ["世界"]);
     }
+
+    #[test]
+    fn identifiers_beside_cjk_and_typographic_punctuation_are_found_by_their_words() {
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "docs/punct.md",
+            "# Han\n调用`getUserName`，返回用户名。\n# Kana\n「getUserName」を呼ぶ\n# Comma\ngetUserName、\n# Quotes\n“getUserName”\n# Dash\ngetUserName—returns\n# Plain\nnothing here\n",
+        );
+        assert_eq!(
+            headings(&s, "user name"),
+            ["Comma", "Dash", "Han", "Kana", "Quotes"]
+        );
+    }
 }

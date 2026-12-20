@@ -21,16 +21,16 @@ const MAX_SCRIPT_TERMS: usize = 64;
 const MAX_INDEX_TEXT_BYTES: usize = crate::sections::MAX_SECTION_CHARS * 2;
 
 /// Return `text` with each identifier-like token followed by its lowercase component words.
-/// Only tokens that are entirely ASCII are split: camelCase and snake_case are code conventions,
-/// and applying them to other scripts splits words that are not identifiers (Cyrillic `КакДела`,
-/// Latin with diacritics) at positions the benchmark measured as noise. Whitespace runs collapse
-/// to one space.
+/// Only word segments that are entirely ASCII are split: camelCase and snake_case are code
+/// conventions, and applying them to other scripts splits words that are not identifiers (Cyrillic
+/// `КакДела`, Latin with diacritics) at positions the benchmark measured as noise. A token needs
+/// at least two component words. Whitespace runs collapse to one space.
 pub fn expand_identifiers(text: &str) -> String {
     expand_tokens(text, true)
 }
 
 /// [`expand_identifiers`] with the ASCII-only guard optional: `ascii_only = false` expands every
-/// token, as the shipped code did before the guard. The benchmark keeps that variant to measure
+/// segment, as the shipped code did before the guard. The benchmark keeps that variant to measure
 /// what the guard buys; the index and query paths always use the guarded form.
 pub fn expand_tokens(text: &str, ascii_only: bool) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 2);
@@ -39,10 +39,7 @@ pub fn expand_tokens(text: &str, ascii_only: bool) -> String {
             out.push(' ');
         }
         out.push_str(token);
-        if ascii_only && !token.is_ascii() {
-            continue;
-        }
-        let words = split_words(token);
+        let words = split_words(token, ascii_only);
         if words.len() >= 2 {
             for word in words {
                 out.push(' ');
@@ -55,7 +52,8 @@ pub fn expand_tokens(text: &str, ascii_only: bool) -> String {
 
 /// Bigram the script runs first, then expand identifiers. The bigram pass puts a space on both
 /// sides of each run, so an identifier written against CJK text (`getUserName을`, `调用Store::open`)
-/// becomes an all-ASCII token that the guard lets through.
+/// becomes an all-ASCII token (the guard also lets the ASCII segments of a token through when
+/// punctuation of another script is glued to it).
 fn prepare(raw: &str) -> String {
     expand_identifiers(&bigram_runs(raw, BIGRAM_SCRIPTS))
 }
@@ -83,12 +81,20 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\'' || c == '\u{2019}'
 }
 
-fn split_words(token: &str) -> Vec<String> {
+/// The component words of the identifier-like segments of `token`. With `ascii_only`, a segment
+/// that is not entirely ASCII is left whole (a Cyrillic or accented word is not an identifier),
+/// while the ASCII segments around it still split: full-width CJK punctuation and typographic
+/// quotes have script Common, stay glued to an identifier (`「getUserName」`, `getUserName，`) and
+/// make the whole whitespace token non-ASCII.
+fn split_words(token: &str, ascii_only: bool) -> Vec<String> {
     let mut words = Vec::new();
     for segment in token
         .split(|c: char| !is_word_char(c))
         .filter(|s| !s.is_empty())
     {
+        if ascii_only && !segment.is_ascii() {
+            continue;
+        }
         split_segment(segment, &mut words);
     }
     words
@@ -346,5 +352,45 @@ mod tests {
         let out = index_text("h", &hangul);
         assert!(out.len() > MAX_INDEX_TEXT_BYTES, "{}", out.len());
         assert!(out.len() <= MAX_INDEX_TEXT_BYTES * 3, "{}", out.len());
+    }
+
+    #[test]
+    fn an_identifier_beside_punctuation_that_is_not_ascii_is_still_split() {
+        // Full-width CJK punctuation and typographic quotes have script Common, so they stay
+        // glued to the identifier and make the whole whitespace token non-ASCII.
+        for text in [
+            "调用`getUserName`，返回用户名。",
+            "「getUserName」を呼ぶ",
+            "getUserName、",
+            "“getUserName”",
+            "getUserName—returns",
+            "（getUserName）",
+        ] {
+            let out = index_text("", text);
+            assert!(out.contains("get user name"), "{text}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_guard_applies_to_each_word_segment_not_to_the_whole_token() {
+        assert_eq!(expand_identifiers("КакДела"), "КакДела");
+        assert_eq!(expand_identifiers("«КакДела»"), "«КакДела»");
+        assert_eq!(expand_identifiers("naïveBayes"), "naïveBayes");
+        assert_eq!(expand_identifiers("Привет_мир"), "Привет_мир");
+        // The ASCII segment of a mixed token still needs two words of its own.
+        assert_eq!(expand_identifiers("foo_Привет"), "foo_Привет");
+        assert_eq!(
+            expand_identifiers("«getUserName»"),
+            "«getUserName» get user name"
+        );
+        assert_eq!(
+            expand_identifiers("Привет_getUserName"),
+            "Привет_getUserName get user name"
+        );
+        assert_eq!(
+            expand_tokens("КакДела", false),
+            "КакДела как дела",
+            "the unguarded variant is unchanged"
+        );
     }
 }
