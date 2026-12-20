@@ -333,3 +333,37 @@ async fn the_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_after
     }
     drop(watcher);
 }
+
+#[tokio::test]
+async fn an_ediff_review_is_refused_while_the_rebuild_holds_the_lock_and_leaves_no_file() {
+    let paused = Paused::new().await;
+    let before = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("sch-ediff-"))
+        })
+        .count();
+    let text = call(
+        &paused.srv,
+        "emacs.ediff_review",
+        json!({"file_path": "src/lib.rs", "proposed_content": "pub fn alpha() {}\n"}),
+    )
+    .await;
+    assert!(
+        text.starts_with("error: the index is being rebuilt"),
+        "{text}"
+    );
+    let after = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("sch-ediff-"))
+        })
+        .count();
+    assert!(
+        after <= before,
+        "a refused review left a proposal file behind"
+    );
+    paused.finish();
+}

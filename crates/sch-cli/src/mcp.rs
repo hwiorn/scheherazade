@@ -701,6 +701,13 @@ impl McpServer {
             }
             "emacs.get_context" => Ok(json!(self.bridge.get_context().await)),
             "emacs.ediff_review" => {
+                if let Some(view) = self.rebuild.as_ref().and_then(DocRebuild::progress) {
+                    anyhow::bail!(
+                        "the index is being rebuilt and cannot record a review yet; try again \
+                         when it is done ({})",
+                        view.text()
+                    );
+                }
                 let rel = args["file_path"].as_str().unwrap_or("");
                 let proposed = args["proposed_content"].as_str().unwrap_or("");
                 let wait_secs = args["wait_secs"].as_u64().unwrap_or(0);
@@ -712,13 +719,6 @@ impl McpServer {
                 let tmp_file = std::env::temp_dir().join(format!("sch-ediff-{review_id}.tmp"));
                 std::fs::write(&tmp_file, proposed)?;
 
-                if let Some(view) = self.rebuild.as_ref().and_then(DocRebuild::progress) {
-                    anyhow::bail!(
-                        "the index is being rebuilt and cannot record a review yet; try again \
-                         when it is done ({})",
-                        view.text()
-                    );
-                }
                 {
                     let store = self.store.lock().await;
                     store.create_ediff_review(&EdiffReview {
