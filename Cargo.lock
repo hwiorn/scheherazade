@@ -2017,6 +2017,7 @@ name = "sch-docbench"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "libc",
  "regex",
  "rusqlite",
  "sch-core",

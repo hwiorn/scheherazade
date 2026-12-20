@@ -26,8 +26,9 @@ pub struct Doc {
 enum IndexXf {
     Plain,
     Bigram(Scripts),
-    /// The shipped identifier expansion first, then the bigram transform.
-    ExpandBigram(Scripts),
+    /// The shipped identifier expansion first, then the bigram transform. `ascii_only` applies the
+    /// expansion only to all-ASCII whitespace tokens.
+    ExpandBigram { scripts: Scripts, ascii_only: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,7 +43,7 @@ enum QueryXf {
     /// The query run through the same bigram transform as the index, OR-ed.
     Bigram { scripts: Scripts, marks: bool },
     /// Shipped identifier expansion + bigram transform + prefix on 2+ character terms.
-    ExpandBigramPrefix(Scripts),
+    ExpandBigramPrefix { scripts: Scripts, ascii_only: bool },
 }
 
 /// One FTS5 variant: how the table is declared, how documents are transformed, how queries are built.
@@ -70,7 +71,8 @@ pub fn specs() -> Vec<Spec> {
         s("C3", "trigram, query decomposed into overlapping trigrams OR-ed", "trigram", IndexXf::Plain, QueryXf::TrigramGrams),
         s("D", "unicode61 + Lucene-style CJK bigrams (Han/Hiragana/Katakana/Hangul)", "unicode61", IndexXf::Bigram(Scripts::Cjk), QueryXf::Bigram { scripts: Scripts::Cjk, marks: false }),
         s("DT", "D + Thai bigrams + combining marks as token characters", MARKS, IndexXf::Bigram(Scripts::CjkThai), QueryXf::Bigram { scripts: Scripts::CjkThai, marks: true }),
-        s("S", "ship candidate: A's identifier expansion + prefix, plus CJK/Thai bigrams and combining marks", MARKS, IndexXf::ExpandBigram(Scripts::CjkThai), QueryXf::ExpandBigramPrefix(Scripts::CjkThai)),
+        s("S", "ship candidate: A's identifier expansion + prefix, plus CJK/Thai bigrams and combining marks", MARKS, IndexXf::ExpandBigram { scripts: Scripts::CjkThai, ascii_only: false }, QueryXf::ExpandBigramPrefix { scripts: Scripts::CjkThai, ascii_only: false }),
+        s("S2", "S with identifier expansion restricted to all-ASCII tokens (the proposed fix)", MARKS, IndexXf::ExpandBigram { scripts: Scripts::CjkThai, ascii_only: true }, QueryXf::ExpandBigramPrefix { scripts: Scripts::CjkThai, ascii_only: true }),
     ]
 }
 
@@ -109,12 +111,24 @@ fn match_expr(query: &str, xf: QueryXf) -> Option<String> {
         QueryXf::Bigram { scripts, marks } => {
             quote_join(&split_terms(&bigram_runs(query, scripts), marks), " OR ", false)
         }
-        QueryXf::ExpandBigramPrefix(scripts) => quote_join(
-            &split_terms(&bigram_runs(&expand_identifiers(query), scripts), true),
+        QueryXf::ExpandBigramPrefix { scripts, ascii_only } => quote_join(
+            &split_terms(&bigram_runs(&expand(query, ascii_only), scripts), true),
             " OR ",
             true,
         ),
     }
+}
+
+/// The shipped `expand_identifiers`, optionally only for tokens that are entirely ASCII (code
+/// identifiers and paths), leaving every other token untouched.
+fn expand(text: &str, ascii_only: bool) -> String {
+    if !ascii_only {
+        return expand_identifiers(text);
+    }
+    text.split_whitespace()
+        .map(|t| if t.is_ascii() { expand_identifiers(t) } else { t.to_string() })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn index_text(doc_title: &str, text: &str, xf: IndexXf) -> String {
@@ -122,8 +136,8 @@ fn index_text(doc_title: &str, text: &str, xf: IndexXf) -> String {
     match xf {
         IndexXf::Plain => raw,
         IndexXf::Bigram(scripts) => bigram_runs(&raw, scripts),
-        IndexXf::ExpandBigram(scripts) => bigram_runs(
-            &format!("{}\n{}", expand_identifiers(doc_title), expand_identifiers(text)),
+        IndexXf::ExpandBigram { scripts, ascii_only } => bigram_runs(
+            &format!("{}\n{}", expand(doc_title, ascii_only), expand(text, ascii_only)),
             scripts,
         ),
     }
@@ -396,6 +410,23 @@ mod tests {
         assert_eq!(ids(&s, &docs, "reindex"), vec!["p1"]); // prefix on Latin words
         assert_eq!(ids(&s, &docs, "日本"), vec!["zh1"]); // CJK bigrams
         assert_eq!(ids(&s, &docs, "수도"), vec!["ko1"]);
+    }
+
+    #[test]
+    fn identifier_expansion_pollutes_thai_text_and_restricting_it_to_ascii_tokens_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let thai = "น้ำที่ไหลผ่านเมืองนี้ไม่เคยหยุด";
+        let dt = indexed_terms(dir.path(), &spec("DT"), thai).unwrap();
+        let s = indexed_terms(dir.path(), &spec("S"), thai).unwrap();
+        let s2 = indexed_terms(dir.path(), &spec("S2"), thai).unwrap();
+        assert_ne!(s, dt, "the shipped expansion adds mark-split fragments to Thai text");
+        assert_eq!(s2, dt);
+    }
+
+    #[test]
+    fn ascii_restricted_expansion_still_splits_identifiers() {
+        let docs = [doc("p2", "Tokens", "getUserName splits into words"), doc("p3", "x", "other")];
+        assert_eq!(ids(&spec("S2"), &docs, "user name"), vec!["p2"]);
     }
 
     #[test]

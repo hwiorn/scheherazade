@@ -7,18 +7,19 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Instant;
+use crate::clock::CpuTimer;
 
 /// Depth of every ranking: Recall@100 needs 100.
 const DEPTH: usize = 100;
 
 /// The fusion candidates fixed in advance (reciprocal-rank fusion of their components).
-pub const FUSIONS: [(&str, &[&str]); 5] = [
+pub const FUSIONS: [(&str, &[&str]); 6] = [
     ("E_A+DT", &["A", "DT"]),
     ("E_A+C3", &["A", "C3"]),
     ("E_DT+C3", &["DT", "C3"]),
     ("E_A+DT+C3", &["A", "DT", "C3"]),
     ("E_S+C3", &["S", "C3"]),
+    ("E_S2+C3", &["S2", "C3"]),
 ];
 
 struct Outcome {
@@ -41,9 +42,9 @@ fn timed_queries(ds: &Dataset, mut search: impl FnMut(&str) -> Result<Vec<usize>
     let mut rankings = Vec::with_capacity(ds.queries.len());
     let mut millis = Vec::with_capacity(ds.queries.len());
     for q in &ds.queries {
-        let t = Instant::now();
+        let t = CpuTimer::start();
         rankings.push(search(&q.text)?);
-        millis.push(t.elapsed().as_secs_f64() * 1000.0);
+        millis.push(t.elapsed_ms());
     }
     Ok((rankings, millis))
 }
@@ -64,6 +65,7 @@ fn score(ds: &Dataset, o: &Outcome) -> Value {
     json!({
         "mrr10": mrr, "ndcg10": ndcg, "recall10": r10, "recall100": r100, "first_rank": first,
         "cost": {
+            "clock": "thread CPU time",
             "build_ms": o.build_ms, "db_bytes": o.db_bytes, "fts_bytes": o.fts_bytes,
             "p50_ms": percentile(&sorted, 0.5), "p95_ms": percentile(&sorted, 0.95),
         },
@@ -74,18 +76,18 @@ fn score(ds: &Dataset, o: &Outcome) -> Value {
 pub fn run_dataset(name: &str, ds: &Dataset, work: &Path) -> Result<Value> {
     let mut outcomes: Vec<(String, Outcome)> = Vec::new();
 
-    let t = Instant::now();
+    let t = CpuTimer::start();
     let idx = StoreIndex::build(work, &ds.docs)?;
-    let build_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let build_ms = t.elapsed_ms();
     let (rankings, millis) = timed_queries(ds, |q| idx.search(q, DEPTH))?;
     drop(idx);
     let (db_bytes, fts_bytes) = sizes(&work.join("A.db"), "fts_doc_sections")?;
     outcomes.push(("A".into(), Outcome { rankings, millis, build_ms, db_bytes, fts_bytes }));
 
     for spec in specs() {
-        let t = Instant::now();
+        let t = CpuTimer::start();
         let idx = FtsIndex::build(work, &spec, &ds.docs)?;
-        let build_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let build_ms = t.elapsed_ms();
         let (rankings, millis) = timed_queries(ds, |q| idx.search(q, DEPTH))?;
         let path = idx.path.clone();
         drop(idx);
@@ -158,7 +160,7 @@ mod tests {
         assert_eq!(out["n_queries"], 2);
         assert_eq!(out["n_docs"], 4);
         let systems = out["systems"].as_object().unwrap();
-        for name in ["A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "E_A+DT", "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3"] {
+        for name in ["A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "S2", "E_A+DT", "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3", "E_S2+C3"] {
             let s = &systems[name];
             assert_eq!(s["mrr10"].as_array().unwrap().len(), 2, "{name}");
             assert!(s["cost"]["build_ms"].as_f64().is_some(), "{name}");

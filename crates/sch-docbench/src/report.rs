@@ -4,9 +4,9 @@ use crate::stats::{Interval, bootstrap_mean_ci, mean, paired_bootstrap_diff};
 use serde_json::Value;
 use std::fmt::Write;
 
-const ORDER: [&str; 17] = [
-    "A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "E_A+DT", "E_A+C3",
-    "E_DT+C3", "E_A+DT+C3", "E_S+C3",
+const ORDER: [&str; 19] = [
+    "A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "S2", "E_A+DT",
+    "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3", "E_S2+C3",
 ];
 const LOW_CONFIDENCE_N: usize = 100;
 

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+libc = "0.2"
 regex.workspace = true
 rusqlite.workspace = true
 sch-core = { path = "../sch-core" }

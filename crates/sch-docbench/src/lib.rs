@@ -1,5 +1,6 @@
 //! Multilingual retrieval benchmark for the document-search tokenizer variants.
 
+pub mod clock;
 pub mod data;
 pub mod metrics;
 pub mod report;
