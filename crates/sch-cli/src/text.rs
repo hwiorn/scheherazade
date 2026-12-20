@@ -161,6 +161,9 @@ pub struct ExploreSymbol {
     pub tests: Vec<String>,
     /// Textual call sites no graph caller accounts for.
     pub unlinked: Vec<String>,
+    /// `path:line (heading path)` of the sections that cite this symbol, with the same stale
+    /// marker `search_documents` uses. Shown only when the budget has room.
+    pub docs: Vec<String>,
     pub impact_symbols: usize,
     pub impact_files: usize,
 }
@@ -169,7 +172,7 @@ pub struct ExploreSymbol {
 const EMPTY_CALLERS_CAVEAT: &str =
     "note: no callers in the graph is not proof of unused (dynamic dispatch, reflection, macros)\n";
 
-fn relation_lines(sym: &ExploreSymbol) -> String {
+fn relation_lines(sym: &ExploreSymbol, with_docs: bool) -> String {
     let mut out = String::new();
     for route in &sym.routes {
         out.push_str(&format!("route: {route}\n"));
@@ -192,10 +195,20 @@ fn relation_lines(sym: &ExploreSymbol) -> String {
     if !sym.unlinked.is_empty() {
         out.push_str(&format!("unlinked: {}\n", sym.unlinked.join(", ")));
     }
+    if with_docs {
+        for doc in &sym.docs {
+            out.push_str(&format!("doc: {doc}\n"));
+        }
+    }
     out
 }
 
-fn symbol_block(sym: &ExploreSymbol, body: &str, truncated_marker: &str) -> String {
+fn symbol_block(
+    sym: &ExploreSymbol,
+    body: &str,
+    truncated_marker: &str,
+    with_docs: bool,
+) -> String {
     let mut block = format!(
         "{}-{} {} {} #{}\n",
         sym.start_line, sym.end_line, sym.kind, sym.name, sym.id
@@ -203,7 +216,7 @@ fn symbol_block(sym: &ExploreSymbol, body: &str, truncated_marker: &str) -> Stri
     block.push_str(body.trim_end_matches('\n'));
     block.push('\n');
     block.push_str(truncated_marker);
-    block.push_str(&relation_lines(sym));
+    block.push_str(&relation_lines(sym, with_docs));
     block
 }
 
@@ -242,8 +255,16 @@ struct Layout {
 
 /// Lay symbols out grouped by file (best match first) inside `budget` characters. The first
 /// symbol is the one the query named, so it renders first and its body is clipped before it is
-/// ever dropped (serve.py:1860: seed nodes render first and are never cut).
-fn layout(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: usize) -> Layout {
+/// ever dropped (serve.py:1860: seed nodes render first and are never cut). The citations of the
+/// first `docs_for` symbols are included.
+fn layout(
+    query: &str,
+    symbols: &[ExploreSymbol],
+    total_matches: usize,
+    budget: usize,
+    docs_for: usize,
+) -> Layout {
+    let with_docs = |sym: &ExploreSymbol| symbols[..docs_for].iter().any(|d| d.id == sym.id);
     let shown_query: String = query.chars().take(HEADER_QUERY_CHARS).collect();
     let head = format!("explore {shown_query:?}: {total_matches} matches\n");
     let mut impact = impact_line(symbols);
@@ -292,7 +313,10 @@ fn layout(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: 
         } else {
             file_header(sym)
         };
-        let full = format!("{header}{}", symbol_block(sym, &sym.body, ""));
+        let full = format!(
+            "{header}{}",
+            symbol_block(sym, &sym.body, "", with_docs(sym))
+        );
         if body.len().saturating_add(full.len()) <= avail {
             body.push_str(&full);
             shown += 1;
@@ -303,12 +327,12 @@ fn layout(query: &str, symbols: &[ExploreSymbol], total_matches: usize, budget: 
             "<--body truncated: read_ranges {}:{}-{}-->\n",
             sym.path, sym.start_line, sym.end_line
         );
-        let fixed = header.len() + symbol_block(sym, "", &marker).len();
+        let fixed = header.len() + symbol_block(sym, "", &marker, false).len();
         let room = avail.saturating_sub(body.len() + fixed);
         let clipped = clip_to_lines(&sym.body, room);
         if !clipped.is_empty() {
             body.push_str(&header);
-            body.push_str(&symbol_block(sym, clipped, &marker));
+            body.push_str(&symbol_block(sym, clipped, &marker, false));
             shown += 1;
             cuts.push("last body cut");
         } else if shown == 0 {
@@ -342,9 +366,19 @@ pub fn render_explore(
     budget: usize,
     preface: &str,
 ) -> String {
-    let full = layout(query, symbols, total_matches, usize::MAX);
+    let full = layout(query, symbols, total_matches, usize::MAX, 0);
     let needed = preface.len() + full.text.len();
     if needed <= budget && total_matches <= symbols.len() {
+        // Citations are an extra: they take whatever room the symbols leave and never cause a cut.
+        for docs_for in (1..=symbols.len()).rev() {
+            if symbols[..docs_for].iter().all(|s| s.docs.is_empty()) {
+                continue;
+            }
+            let cited = layout(query, symbols, total_matches, usize::MAX, docs_for);
+            if preface.len() + cited.text.len() <= budget {
+                return format!("{preface}{}", cited.text);
+            }
+        }
         return format!("{preface}{}", full.text);
     }
     let compose = |fit: &Layout| -> String {
@@ -375,6 +409,7 @@ pub fn render_explore(
             symbols,
             total_matches,
             budget.saturating_sub(preface.len() + BANNER_RESERVE),
+            0,
         )
     };
     let mut banner = compose(&fit);
@@ -384,6 +419,7 @@ pub fn render_explore(
             symbols,
             total_matches,
             budget.saturating_sub(preface.len() + banner.len()),
+            0,
         );
         banner = compose(&fit);
     }
@@ -412,6 +448,7 @@ mod tests {
             callees: vec![],
             tests: vec![],
             unlinked: vec![],
+            docs: vec![],
             impact_symbols: 2,
             impact_files: 1,
         }
@@ -626,6 +663,69 @@ mod tests {
         let roomy = render_explore("alpha", &symbols[..1], 1, 20_000, "");
         assert!(!roomy.contains("TRUNCATED"), "nothing was cut: {roomy}");
         assert!(roomy.contains(big.trim_end()));
+    }
+
+    #[test]
+    fn explore_lists_documented_in_rows_only_when_the_budget_has_room_for_them() {
+        let mut documented = sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}");
+        documented.docs = vec![
+            "docs/guide.md:2 (Rendering) (stale: cites Vanished)".into(),
+            "docs/ref.md:9 (API > alpha)".into(),
+        ];
+        let mut second = sym(2, "src/a.rs", "beta", 40, "fn beta() {}");
+        second.docs = vec!["docs/guide.md:30 (Beta)".into()];
+        let symbols = vec![documented, second];
+        let roomy = render_explore("alpha", &symbols, 2, 20_000, "");
+        assert!(
+            roomy.contains("doc: docs/guide.md:2 (Rendering) (stale: cites Vanished)\n"),
+            "{roomy}"
+        );
+        assert!(
+            roomy.contains("doc: docs/ref.md:9 (API > alpha)\n"),
+            "{roomy}"
+        );
+        assert!(roomy.contains("doc: docs/guide.md:30 (Beta)\n"), "{roomy}");
+        assert!(!roomy.contains("TRUNCATED"), "{roomy}");
+
+        let plain_len = {
+            let bare: Vec<ExploreSymbol> = symbols
+                .iter()
+                .map(|s| ExploreSymbol {
+                    docs: vec![],
+                    ..sym(s.id, &s.path, &s.name, s.start_line, &s.body)
+                })
+                .collect();
+            render_explore("alpha", &bare, 2, 20_000, "").len()
+        };
+        let tight = render_explore("alpha", &symbols, 2, plain_len, "");
+        assert!(
+            !tight.contains("doc: "),
+            "docs must yield to the budget: {tight}"
+        );
+        assert!(
+            !tight.contains("TRUNCATED"),
+            "dropping docs is not a cut: {tight}"
+        );
+        assert_eq!(tight.len(), plain_len);
+
+        let first_only = render_explore("alpha", &symbols, 2, plain_len + 90, "");
+        assert!(first_only.contains("doc: docs/guide.md:2"), "{first_only}");
+        assert!(!first_only.contains("docs/guide.md:30"), "{first_only}");
+        assert!(first_only.len() <= plain_len + 90);
+    }
+
+    #[test]
+    fn explore_documented_in_rows_with_multibyte_headings_fit_every_budget() {
+        let mut documented = sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}");
+        documented.docs = vec!["문서/가이드.md:2 (렌더링 > 🎨 e\u{301}tude)".into()];
+        let symbols = vec![documented];
+        let plain = render_explore("alpha", &symbols[..0], 0, usize::MAX, "").len();
+        for budget in MIN_EXPLORE_BUDGET_CHARS..plain + 200 {
+            let out = render_explore("alpha", &symbols, 1, budget, "");
+            assert!(out.len() <= budget, "budget {budget}: {out}");
+        }
+        let roomy = render_explore("alpha", &symbols, 1, 20_000, "");
+        assert!(roomy.contains("doc: 문서/가이드.md:2 (렌더링 > 🎨 e\u{301}tude)\n"));
     }
 
     #[test]

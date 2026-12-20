@@ -12,6 +12,7 @@ use super::answers::{
     parse_edge_filter, related_rows, suggestion_line, test_rows, unlinked_rows,
 };
 use super::callsites;
+use super::docs::documented_in;
 use super::routes::{handler_ids, handler_routes, route_lines, routes_for_query};
 use super::{McpServer, NO_MATCH_PREFIX, note_snapshot_stale};
 use crate::indexer::sync_index;
@@ -367,6 +368,7 @@ impl McpServer {
                         .collect(),
                 ),
                 unlinked,
+                docs: documented_in(&store, s.id)?,
                 impact_symbols: affected.len(),
                 impact_files: impact_files.len(),
             });

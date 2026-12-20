@@ -2069,6 +2069,72 @@ mod tests {
         assert!(!out.contains("TRUNCATED"), "{out}");
     }
 
+    /// A project whose `docs/guide.md` cites `src/lib.rs::alpha` from four sections; the first
+    /// also cites `src/lib.rs::Vanished`, which does not exist, so it is stale.
+    async fn documented_server() -> (tempfile::TempDir, Arc<McpServer>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let mut guide = String::new();
+        for (n, heading) in ["Rendering", "Caching", "Layout", "Paint"]
+            .iter()
+            .enumerate()
+        {
+            let gone = if n == 0 {
+                " and `src/lib.rs::Vanished`"
+            } else {
+                ""
+            };
+            guide.push_str(&format!(
+                "# {heading}\nThe call `src/lib.rs::alpha`{gone} matters for {heading}.\n"
+            ));
+        }
+        std::fs::write(dir.path().join("docs/guide.md"), guide).unwrap();
+        let srv = McpServer::new(Config::for_project(dir.path()))
+            .await
+            .unwrap();
+        (dir, srv)
+    }
+
+    #[tokio::test]
+    async fn explore_lists_up_to_three_documented_in_citations_under_a_symbol() {
+        let (_dir, srv) = documented_server().await;
+        let out = call_text(&srv, "explore", json!({"query":"alpha"})).await;
+        let docs: Vec<&str> = out.lines().filter(|l| l.starts_with("doc: ")).collect();
+        assert_eq!(docs.len(), 3, "{out}");
+        assert!(
+            docs[0].starts_with("doc: docs/guide.md:2 (Rendering)"),
+            "{out}"
+        );
+        let beta = call_text(&srv, "explore", json!({"query":"beta"})).await;
+        assert!(!beta.contains("doc: "), "{beta}");
+        let tight = call_text(&srv, "explore", json!({"query":"alpha","budget_chars":300})).await;
+        assert!(!tight.contains("doc: "), "{tight}");
+    }
+
+    #[tokio::test]
+    async fn explore_marks_a_stale_documented_in_citation_like_the_doc_search() {
+        let (_dir, srv) = documented_server().await;
+        let out = call_text(&srv, "explore", json!({"query":"alpha"})).await;
+        let search = call_text(&srv, "search_documents", json!({"query":"Rendering"})).await;
+        assert!(search.contains("(stale: cites Vanished)"), "{search}");
+        let doc_row = out
+            .lines()
+            .find(|l| l.starts_with("doc: docs/guide.md:2"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(doc_row.ends_with("(stale: cites Vanished)"), "{doc_row}");
+        let fresh = out
+            .lines()
+            .find(|l| l.starts_with("doc: docs/guide.md:4"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(!fresh.contains("stale"), "{fresh}");
+    }
+
     #[tokio::test]
     async fn explore_accepts_a_file_path_and_a_natural_phrase() {
         let (_dir, srv) = callers_server().await;

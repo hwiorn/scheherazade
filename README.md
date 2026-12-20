@@ -164,6 +164,8 @@ Measured on MIRACL (11 languages, 1000 queries each, `crates/sch-docbench`), nDC
 
 What the rule does not cover: acronyms (`HTTP`, `URL`) and names longer than 12 letters (`Configuration`) still link without evidence. That is deliberate and untested: the audit had no data on them, so the rule was not widened. A method accepted through the owner-type test (a bare method whose owner class the section cites) never counts as evidence for another link. Known gap: a qualified mention (`Omnia::Workspace`) is matched to a symbol by its last segment and a path suffix only, so it can link to a same-named symbol of another component (`Servitor::Workspace`); this is the `Workspace` link above and is not fixed yet.
 
+**Documented in.** `explore` lists up to 3 sections that cite a symbol under it, as `doc: path:line (heading path)` (the line of the mention), with the same `(stale: ...)` marker `search_documents` prints. The rows use whatever room the answer leaves under `budget_chars`: they are added for as many of the shown symbols (best match first) as fit, and a tight budget drops them without a truncation banner and without cutting a symbol body. Only links that survive the rules above appear. There is no new argument, so `tools/list` is unchanged (core 2,499, edit 2,954, full 4,695 characters before and after).
+
 ### Cross-language links
 
 Besides HTTP client-to-route links, the indexer connects the using side of a contract with its definition, so `explore` and `analyze_impact` show them (edge kinds `orm_map`, `grpc_link`, `graphql_link`, `event_link`; filter with `edge_types`). Each was ported from the matching seam of Auryn (MIT) and stays unlinked, with a reason, when a name fits more than one definition.

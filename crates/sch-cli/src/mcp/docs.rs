@@ -73,6 +73,26 @@ fn section_answer(store: &Store, key: &str, max_chars: usize) -> Result<DocsAnsw
     })
 }
 
+/// The marker a stale section carries in every answer that cites it.
+fn stale_marker(reasons: &[String]) -> String {
+    format!(" (stale: {})", reasons.join("; "))
+}
+
+/// Citations of one symbol that `explore` lists under it.
+pub(super) const DOCUMENTED_IN_SHOWN: usize = 3;
+
+/// `path:line (heading path)` of the sections that cite `symbol_id`, best evidence first, each
+/// with the stale marker `search_documents` uses. `line` is the line of the mention itself.
+pub(super) fn documented_in(store: &Store, symbol_id: i64) -> Result<Vec<String>> {
+    let cites = store.docs_for_symbol(symbol_id, DOCUMENTED_IN_SHOWN)?;
+    let ids: Vec<i64> = cites.iter().map(|c| c.section.section_id).collect();
+    let stale = store.doc_stale_reasons(&ids)?;
+    Ok(cites
+        .iter()
+        .map(|c| c.display(stale.get(&c.section.section_id).map_or(&[], Vec::as_slice)))
+        .collect())
+}
+
 fn hit_rows(store: &Store, hits: &[DocSectionHit]) -> Result<String> {
     let ids: Vec<i64> = hits.iter().map(|h| h.section_id).collect();
     let stale = store.doc_stale_reasons(&ids)?;
@@ -83,7 +103,7 @@ fn hit_rows(store: &Store, hits: &[DocSectionHit]) -> Result<String> {
             hit.file_path, hit.hit_line, hit.heading_path, hit.snippet
         ));
         if let Some(reasons) = stale.get(&hit.section_id) {
-            out.push_str(&format!(" (stale: {})", reasons.join("; ")));
+            out.push_str(&stale_marker(reasons));
         }
         out.push('\n');
         let symbols = store.symbols_for_section(hit.section_id, LINKED_SYMBOLS_SHOWN + 1)?;
