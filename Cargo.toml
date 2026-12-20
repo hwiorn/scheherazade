@@ -14,6 +14,7 @@ members = [
     "crates/sch-cli",
     "crates/sch-coverage",
     "crates/sch-docs-eval",
+    "crates/sch-docbench",
 ]
 
 [workspace.package]

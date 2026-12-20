@@ -2013,6 +2013,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sch-docbench"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "rusqlite",
+ "sch-core",
+ "sch-docs",
+ "sch-store",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sch-docs"
 version = "0.5.0"
 dependencies = [

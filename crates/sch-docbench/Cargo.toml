@@ -1,0 +1,20 @@
+[package]
+name = "sch-docbench"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Multilingual retrieval benchmark for document-search tokenization (MRR@10, nDCG@10, Recall@k, paired bootstrap); not shipped"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+sch-core = { path = "../sch-core" }
+sch-docs = { path = "../sch-docs" }
+sch-store = { path = "../sch-store" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
