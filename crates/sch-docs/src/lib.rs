@@ -12,6 +12,7 @@ pub mod markdown_scan;
 pub mod mentions;
 pub mod scripts;
 pub mod sections;
+pub mod segment;
 pub mod tokens;
 
 /// Extract unified line-coordinate document lines across MD, Org, PDF, DOCX, PPTX, XLSX, HWPX, and HWP (OLE2).

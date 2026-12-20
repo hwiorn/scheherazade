@@ -9,12 +9,14 @@ license.workspace = true
 anyhow.workspace = true
 cfb.workspace = true
 flate2.workspace = true
+icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 lopdf.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 sch-core = { path = "../sch-core" }
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 zip.workspace = true
 
 [dev-dependencies]

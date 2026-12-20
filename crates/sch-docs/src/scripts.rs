@@ -30,7 +30,7 @@ fn unit_source(scripts: Scripts) -> &'static str {
     }
 }
 
-fn unit_pattern(scripts: Scripts) -> &'static Regex {
+pub(crate) fn unit_pattern(scripts: Scripts) -> &'static Regex {
     static CJK: OnceLock<Regex> = OnceLock::new();
     static CJK_THAI: OnceLock<Regex> = OnceLock::new();
     let cell = match scripts {
@@ -40,7 +40,7 @@ fn unit_pattern(scripts: Scripts) -> &'static Regex {
     cell.get_or_init(|| Regex::new(unit_source(scripts)).unwrap())
 }
 
-fn run_pattern(scripts: Scripts) -> &'static Regex {
+pub(crate) fn run_pattern(scripts: Scripts) -> &'static Regex {
     static CJK: OnceLock<Regex> = OnceLock::new();
     static CJK_THAI: OnceLock<Regex> = OnceLock::new();
     let cell = match scripts {
