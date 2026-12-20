@@ -11,7 +11,7 @@ Prefer these tools over Grep/Read for definitions, callers, impact and repositor
 use Grep only when they find nothing. \
 Start with explore: \
 one call returns matching symbols' source, callers, callees and blast radius. \
-find_symbol lists ids/locations, get_symbols_overview one file, find_referencing_symbols LSP references, search_documents docs (section= reads one), find_code AST patterns, read_ranges exact lines. \
+find_symbol lists ids/locations, get_symbols_overview one file, find_referencing_symbols LSP references, search_documents docs (section= reads one, expand=N adds linked), find_code AST patterns, read_ranges exact lines. \
 explore options: \
 terse, to=<symbol>, fields over #ids, direction/edge_types/depth. \
 ~ inferred, ? ambiguous, unlinked = textual callers the graph lacks. \
@@ -196,6 +196,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
             properties: json!({
                 "query": { "type": "string" },
                 "max_results": { "type": "integer" },
+                "expand": { "type": "integer" },
                 "section": { "type": "string" },
                 "max_chars": { "type": "integer" }
             }),

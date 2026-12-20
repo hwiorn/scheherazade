@@ -121,7 +121,7 @@ scheherazade --project . lsp-gateway \
 | `find_referencing_symbols` | core | LSP references as `path:line:col` plus graph callers and routes; `line` is 1-based, `character` a 0-based column. The language server may need up to a few minutes on a first call in a large workspace and answers `no references yet` or a partial list meanwhile; retry. |
 | `get_symbols_overview` | core | One file's symbols under its `rev`. |
 | `analyze_impact` | core | Blast radius and cycles for a `symbol_id` (JSON: `tests` with covered rows first, `routes`, `unlinked`). |
-| `search_documents` | core | Search indexed Markdown/Org/PDF/Office/HWP lines. |
+| `search_documents` | core | Search indexed Markdown/Org/PDF/Office/HWP lines; `expand=N` appends up to N sections that cite the same symbols as the top hits (see Document search). |
 | `read_ranges` | core | Exact line ranges of a file. |
 | `find_code` | core | ast-grep structural search over rust, python, typescript, tsx, javascript, go, ruby. `pattern` or `rule` (YAML/JSON), `language`, `path` (inside the project root), `max_results` (20), `context`. `op` = `search` (default), `dump` (`code`, `format` cst/ast/pattern) or `test` (`code`, `rule`) to author rules without searching. A bare Rust function signature parses as `function_signature_item`: give the function a body, or use `pattern: {context, selector}` in a rule. |
 | `edit_symbol` | edit | `op` = `replace` / `insert_before` / `insert_after` (rev-locked, syntax-checked, `text`) or `rename` (LSP; returns the workspace edit). |

@@ -1552,11 +1552,13 @@ mod tests {
         assert!(empty.contains("allow_empty"), "{empty}");
     }
 
-    /// Ceiling for the default (core) `tools/list`, in serialized characters.
-    const DEFAULT_SCHEMA_BUDGET_CHARS: usize = 2500;
+    /// Ceiling for the default (core) `tools/list`, in serialized characters. Raised from 2,500 to
+    /// 2,530 for `search_documents.expand` (measured: core 2,499 -> 2,527, edit 2,954 -> 2,982).
+    const DEFAULT_SCHEMA_BUDGET_CHARS: usize = 2530;
     /// Ceiling for the `full` profile. Raised from 4,200 to 4,700 when `find_code` joined the
-    /// core tools (measured: full 4,182 -> 4,694 chars, core 1,986 -> 2,498).
-    const FULL_SCHEMA_BUDGET_CHARS: usize = 4700;
+    /// core tools (measured: full 4,182 -> 4,694 chars, core 1,986 -> 2,498), then to 4,730 for
+    /// `search_documents.expand` (4,695 -> 4,723).
+    const FULL_SCHEMA_BUDGET_CHARS: usize = 4730;
 
     fn schema_chars(srv: &McpServer) -> usize {
         serde_json::to_string(&srv.tool_schemas()).unwrap().len()
@@ -2133,6 +2135,31 @@ mod tests {
             .find(|l| l.starts_with("doc: docs/guide.md:4"))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(!fresh.contains("stale"), "{fresh}");
+    }
+
+    #[tokio::test]
+    async fn search_documents_expand_follows_the_linked_symbol_to_the_other_citing_sections() {
+        let (_dir, srv) = documented_server().await;
+        let plain = call_text(&srv, "search_documents", json!({"query":"Rendering"})).await;
+        assert!(!plain.contains("related:"), "{plain}");
+        let out = call_text(
+            &srv,
+            "search_documents",
+            json!({"query":"Rendering","expand":2}),
+        )
+        .await;
+        let rows: Vec<&str> = out.lines().filter(|l| l.contains(" via alpha")).collect();
+        assert_eq!(rows.len(), 2, "{out}");
+        assert!(out.contains("related: other sections citing"), "{out}");
+        let err = srv
+            .dispatch_tool(
+                "search_documents",
+                json!({"query":"Rendering","expand":"two"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expand"), "{err}");
     }
 
     #[tokio::test]
