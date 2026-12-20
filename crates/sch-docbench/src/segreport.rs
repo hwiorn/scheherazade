@@ -276,6 +276,26 @@ mod tests {
     }
 
     #[test]
+    fn an_interval_with_spread_has_its_lower_bound_below_the_mean_and_its_upper_bound_above() {
+        // Hand-worked, independent of the generator. Two paired queries whose differences are 0 and
+        // 1: a resample's mean is 0, 0.5 or 1 with probability 1/4, 1/2, 1/4, so of 2000 resamples
+        // about 500 are 0 and 500 are 1 (standard deviation 19), and the percentile bounds sit at
+        // sorted positions 50 and 1949: the lower bound is 0 and the upper bound is 1. Not
+        // significant, because the lower bound is not above 0.
+        assert_eq!(delta(&[0.0, 0.0], &[0.0, 1.0]), "+0.500 [+0.000, +1.000]");
+        // Four queries whose differences are 1, 1, 1, 0: the resample mean is k/4 with k binomial
+        // (4, 3/4). P(mean <= 0.25) = 1/256 + 12/256 = 13/256, about 102 of 2000, and P(mean = 0)
+        // is 1/256, about 8: position 50 holds 0.25. P(mean = 1) = 81/256, about 633: position
+        // 1949 holds 1. The lower bound is above 0, so the difference is starred.
+        assert_eq!(
+            delta(&[0.0; 4], &[1.0, 1.0, 1.0, 0.0]),
+            "+0.750 [+0.250, +1.000] *"
+        );
+        // the same resamples for a plain mean of [0, 1]
+        assert_eq!(ci(&[0.0, 1.0]), "0.500 [0.000, 1.000]");
+    }
+
+    #[test]
     fn the_baselines_come_first_then_the_arms_in_name_order() {
         let r = result(
             "zh",
