@@ -16,7 +16,7 @@ over the same corpus per language. Content = title, newline, text.
 
 | name | what |
 |---|---|
-| A | the shipped implementation, driven through `sch_store::Store::commit_file_batch` and `search_doc_sections` (`unicode61`, identifier expansion, OR-ed terms, prefix match on 2+ character terms) |
+| A | the shipped implementation, driven through `sch_store::Store::commit_file_batch` and `search_doc_sections`. Since 0.6.0 this is S2 (see the S2 row); the `A` columns in `RESULTS.md` and `results/` are the code before that change: `unicode61`, identifier expansion of every token, OR-ed terms, prefix match on 2+ character terms |
 | B | plain `unicode61`, query terms OR-ed |
 | B_and | as B, every term required |
 | B_pfx | B plus prefix match on 2+ character terms (A without identifier expansion) |
@@ -26,7 +26,8 @@ over the same corpus per language. Content = title, newline, text.
 | C3 | `trigram`, the query decomposed into overlapping character trigrams OR-ed |
 | D | `unicode61` plus Lucene-style CJK character bigrams injected at index and query time |
 | DT | D plus Thai bigrams and `M*` token characters |
-| S | ship candidate: A's identifier expansion and prefix matching, plus DT's bigrams and `M*` |
+| S | ship candidate: the old identifier expansion of every token and prefix matching, plus DT's bigrams and `M*` (`sch_docs::tokens::expand_tokens(text, false)`) |
+| S2 | S with identifier expansion only for all-ASCII tokens: what 0.6.0 ships. The text transforms are `sch_docs::tokens` / `sch_docs::scripts`, shared with the shipped index and query path, so A measures the same code |
 | E_* | reciprocal-rank fusion (k = 60) of the named components; fixed in advance, see `run.rs` |
 
 References read before implementing:
@@ -52,7 +53,7 @@ queries (2000 resamples, fixed seed); system differences use a paired bootstrap.
 
 ```
 cargo build --release -p sch-docbench
-docbench run <dataset-dir> <result.json> <name> <work-dir>   # dataset-dir: queries.tsv qrels.tsv corpus.jsonl
+docbench run <dataset-dir> <result.json> <name> <work-dir> [A,S2,...]   # dataset-dir: queries.tsv qrels.tsv corpus.jsonl; optional list limits the run to those systems
 docbench report <results-dir> <report.md>
 docbench techdocs <out-dir> <n-generated> <seed> <file.md>...
 ```

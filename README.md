@@ -146,6 +146,20 @@ A one-line `pending:` banner leads an answer when the index lags the working tre
 
 Upgrading from the 21-tool surface: `mason_*` became `mason`, `emacs_*` became `emacs`, `replace_symbol_body` / `insert_*_symbol` / `rename_symbol` became `edit_symbol` (shared `text` argument), `limit` became `max_results`, and the default profile is now `core`.
 
+### Document search and doc-to-code links
+
+`search_documents` ranks heading sections with SQLite FTS5 (BM25) before it falls back to a line scan. What the index does to text, at index time and again at query time:
+
+- **Identifiers.** `getUserName`, `read_file_sync` and `crates/sch-store/src/lib.rs` are indexed whole and as their lowercase words, so `user name` finds `getUserName`. Only tokens that are entirely ASCII are split: camelCase and snake_case are code conventions, and splitting other scripts only adds noise.
+- **Han, Hiragana, Katakana, Hangul and Thai** runs become overlapping character bigrams (`东京是日本` becomes `东京 京是 是日 日本`; a single character stays a unigram), the way Lucene's `CJKBigramFilter` does. These scripts are written without spaces, so the default tokenizer made a whole sentence one token and a word inside it could not be found. Query terms are OR-ed, and a term of 2 or more characters also matches as a prefix, as before.
+- **Combining marks stay inside words.** The table is declared `tokenize = "unicode61 categories 'L* N* Co M*'"`, and the query-side split keeps marks too, so Thai vowel signs, Devanagari matras and the stress marks in Russian text (U+0301) no longer cut a word in pieces.
+
+Measured on MIRACL (11 languages, 1000 queries each, `crates/sch-docbench`), nDCG@10 went from 0.014 to 0.391 for Chinese, 0.134 to 0.571 for Japanese, 0.381 to 0.508 for Korean, 0.451 to 0.578 for Thai and 0.474 to 0.535 for Hindi; Arabic, German, English, Spanish and French moved by at most 0.002. Index CPU time is 0.5x to 1.7x of before and the FTS table grows by up to a third for CJK and Thai text. A query in these scripts matches many more sections than before, so it costs more (Thai p50 44 ms to 184 ms on a 35,000-passage corpus).
+
+**Upgrading.** The first open by 0.6.0 drops the old FTS table and refills it from the stored sections in one transaction (about 4 seconds for 57,000 sections), so search works at once; the next sync then re-extracts every file once because the extraction policy is now `12:*`. An interrupted conversion resumes with the files it has not reached. An older binary that opens an upgraded index sees a different policy and converts it back the same way, so neither version reads rows the other wrote.
+
+**Which code a document section links to.** A backtick mention links a symbol when exactly one symbol carries the name. A path (`src/a.rs::Foo`), a dotted chain or call parentheses is enough evidence by itself. A bare method, a prose-like free function and, since 0.6.0, a bare single-word class (`Review`, `Down`, `Skill`: one capitalised English word of 3 to 12 letters) link only when the section or one of its parents also cites the target's file, or another linked symbol of that file whose name has at least 5 characters. Graphify links every bare class without evidence; an independent audit of 25 such links in this project's own docs found 12 correct (precision 0.48), because words like `Review` and `Down` are prose or key names. The 5-character threshold was tuned on those labels. The links are recomputed on the next sync after an upgrade without parsing any file again (`doc_ref_rule_version` in `sch_meta`).
+
 ### Cross-language links
 
 Besides HTTP client-to-route links, the indexer connects the using side of a contract with its definition, so `explore` and `analyze_impact` show them (edge kinds `orm_map`, `grpc_link`, `graphql_link`, `event_link`; filter with `edge_types`). Each was ported from the matching seam of Auryn (MIT) and stays unlinked, with a reason, when a name fits more than one definition.

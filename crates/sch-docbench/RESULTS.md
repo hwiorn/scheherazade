@@ -417,11 +417,11 @@ languages S2's p50 is 0.1x to 1.0x A's, and its index build CPU time is 0.4x to 
 
 ## Recommendation
 
-Ship S2: one index, three changes, no fusion.
+Ship S2: one index, three changes, no fusion. (Shipped in 0.6.0; see "Shipped code path" at the end.)
 
 1. Index and query text go through a bigram pass: every run of Han, Hiragana, Katakana, Hangul or Thai
    characters is replaced by its overlapping bigrams (`ABC` -> `AB BC`, a lone character stays a
-   unigram), exactly as Lucene's `CJKBigramFilter` does (`src/tokenize.rs`, `bigram_runs`). Query terms
+   unigram), exactly as Lucene's `CJKBigramFilter` does (`crates/sch-docs/src/scripts.rs`, `bigram_runs`; the file was `src/tokenize.rs` of this crate when the numbers below were measured). Query terms
    keep the existing OR and 2+ character prefix matching.
 2. Declare the table `tokenize = "unicode61 categories 'L* N* Co M*'"` (`crates/sch-store/src/docs.rs:32`;
    a schema version bump and a reindex are needed because `CREATE VIRTUAL TABLE IF NOT EXISTS` will not
@@ -563,3 +563,32 @@ On the 28 hand-written Korean paraphrases S2 is +0.010 above A and C3 is far low
 direction as MIRACL ko; on the 28 English paraphrases S2 is 0.010 below A. The 28-query differences are
 all within noise (every paired nDCG@10 interval of S2, D and C3 against A contains zero). The technical-docs set therefore
 shows no loss for S2 and no demonstrated gain; the evidence for S2 rests on MIRACL.
+
+## Shipped code path (0.6.0)
+
+S2 now ships: `sch_docs::tokens` (`index_text`, `query_terms`, `expand_identifiers` for ASCII tokens only)
+and `sch_docs::scripts` (`bigram_runs`, `split_terms`) are used by `Store::commit_file_batch` and
+`Store::search_doc_sections`, and this benchmark's S2 system calls the same functions (system S keeps the
+old all-token expansion through `expand_tokens(text, false)`). System A therefore became the shipped
+S2. To check the production path rather than the benchmark's own FTS table, the MIRACL subsets for
+en, ru, ja, zh, ko and th were downloaded again with `scripts/prep_miracl.py` (same seed 42, same 35,000
+passages and 1000 queries per language) and `docbench run <dir> <out.json> <lang> <work> A` was run on the
+new code. Per-query nDCG@10 of A (shipped) is identical to S2 (benchmark) in every language (largest
+difference 0.0 over 1000 queries), and S2 reproduces the means of the first run exactly.
+
+| lang | nDCG@10 A before | A shipped now | S2 (benchmark) | index CPU s before -> now | FTS MB before -> now | p50 ms before -> now | p95 ms before -> now |
+|---|---|---|---|---|---|---|---|
+| en | 0.579 | 0.580 | 0.580 | 4.4 -> 3.2 (0.73x) | 30 -> 30 | 58.1 -> 44.4 | 93.6 -> 65.6 |
+| ru | 0.559 | 0.573 | 0.573 | 6.3 -> 3.2 (0.51x) | 43 -> 42 | 46.2 -> 24.6 | 94.1 -> 51.0 |
+| ja | 0.134 | 0.571 | 0.571 | 3.7 -> 6.1 (1.66x) | 60 -> 65 | 0.1 -> 25.8 | 2.0 -> 43.3 |
+| zh | 0.014 | 0.391 | 0.391 | 2.6 -> 4.3 (1.62x) | 42 -> 47 | 0.0 -> 4.1 | 0.1 -> 9.4 |
+| ko | 0.381 | 0.508 | 0.508 | 4.9 -> 4.5 (0.91x) | 32 -> 43 | 3.2 -> 12.6 | 14.2 -> 37.3 |
+| th | 0.451 | 0.578 | 0.578 | 9.1 -> 8.3 (0.91x) | 106 -> 138 | 43.7 -> 183.9 | 153.2 -> 372.8 |
+
+The "before" and "now" runs were made hours apart on a shared host (load average 17 to 22), so cost
+columns carry roughly +-30% noise (the English and Russian index CPU times, which the change should not
+move, differ by 0.73x and 0.51x for that reason). Query latency for ja, zh, ko and th rises because a
+bigram query matches many more passages than the old query that matched almost none.
+
+The runs used `docbench` at the commit that introduced the shipped path; hi, ar, de, es and fr were not
+re-run (their numbers rest on the first run, and the code path they take is the one measured above).
