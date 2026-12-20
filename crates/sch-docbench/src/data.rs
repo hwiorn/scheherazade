@@ -24,13 +24,18 @@ pub struct Dataset {
 impl Dataset {
     pub fn load(dir: &Path) -> Result<Self> {
         let read = |name: &str| {
-            std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name} in {}", dir.display()))
+            std::fs::read_to_string(dir.join(name))
+                .with_context(|| format!("reading {name} in {}", dir.display()))
         };
         let mut docs = Vec::new();
         let mut known: HashSet<String> = HashSet::new();
-        for (n, line) in read("corpus.jsonl")?.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            let v: serde_json::Value =
-                serde_json::from_str(line).with_context(|| format!("corpus.jsonl line {}", n + 1))?;
+        for (n, line) in read("corpus.jsonl")?
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
+            let v: serde_json::Value = serde_json::from_str(line)
+                .with_context(|| format!("corpus.jsonl line {}", n + 1))?;
             let field = |k: &str| {
                 v.get(k)
                     .and_then(|x| x.as_str())
@@ -41,27 +46,50 @@ impl Dataset {
             if !known.insert(id.clone()) {
                 bail!("corpus.jsonl line {}: duplicate docid {id}", n + 1);
             }
-            docs.push(Doc { id, title: field("title")?, text: field("text")? });
+            docs.push(Doc {
+                id,
+                title: field("title")?,
+                text: field("text")?,
+            });
         }
         let mut queries = Vec::new();
-        for (n, line) in read("queries.tsv")?.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        for (n, line) in read("queries.tsv")?
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
             let (id, text) = line
                 .split_once('\t')
                 .with_context(|| format!("queries.tsv line {}: expected id<TAB>query", n + 1))?;
-            queries.push(Query { id: id.to_string(), text: text.to_string() });
+            queries.push(Query {
+                id: id.to_string(),
+                text: text.to_string(),
+            });
         }
         let mut rel: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (n, line) in read("qrels.tsv")?.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        for (n, line) in read("qrels.tsv")?
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
             let f: Vec<&str> = line.split('\t').collect();
             if f.len() != 3 {
                 bail!("qrels.tsv line {}: expected qid<TAB>docid<TAB>rel", n + 1);
             }
-            let grade: i64 = f[2].parse().with_context(|| format!("qrels.tsv line {}: bad rel", n + 1))?;
+            let grade: i64 = f[2]
+                .parse()
+                .with_context(|| format!("qrels.tsv line {}: bad rel", n + 1))?;
             if grade > 0 {
                 if !known.contains(f[1]) {
-                    bail!("qrels.tsv line {}: relevant passage {} is not in the corpus", n + 1, f[1]);
+                    bail!(
+                        "qrels.tsv line {}: relevant passage {} is not in the corpus",
+                        n + 1,
+                        f[1]
+                    );
                 }
-                rel.entry(f[0].to_string()).or_default().push(f[1].to_string());
+                rel.entry(f[0].to_string())
+                    .or_default()
+                    .push(f[1].to_string());
             }
         }
         for q in &queries {
@@ -78,7 +106,11 @@ impl Dataset {
 
     /// Corpus position of every passage id.
     pub fn positions(&self) -> HashMap<&str, usize> {
-        self.docs.iter().enumerate().map(|(i, d)| (d.id.as_str(), i)).collect()
+        self.docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id.as_str(), i))
+            .collect()
     }
 }
 
@@ -98,7 +130,12 @@ mod tests {
     #[test]
     fn loads_queries_binary_relevance_and_corpus() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "1\tfirst query\n2\tsecond\n", "1\td1\t1\n1\td2\t0\n2\td2\t1\n", CORPUS);
+        write(
+            dir.path(),
+            "1\tfirst query\n2\tsecond\n",
+            "1\td1\t1\n1\td2\t0\n2\td2\t1\n",
+            CORPUS,
+        );
         let ds = Dataset::load(dir.path()).unwrap();
         assert_eq!(ds.queries.len(), 2);
         assert_eq!(ds.docs.len(), 2);
@@ -134,7 +171,12 @@ mod tests {
     #[test]
     fn a_duplicate_corpus_id_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "1\tq\n", "1\td1\t1\n", &format!("{CORPUS}{CORPUS}"));
+        write(
+            dir.path(),
+            "1\tq\n",
+            "1\td1\t1\n",
+            &format!("{CORPUS}{CORPUS}"),
+        );
         assert!(Dataset::load(dir.path()).is_err());
     }
 }

@@ -17,7 +17,11 @@ pub fn sections_from_markdown(rel_path: &str, md: &str) -> Result<Vec<Doc>> {
     Ok(sch_docs::sections::build_sections(&lines)
         .into_iter()
         .filter(|s| !s.text.trim().is_empty())
-        .map(|s| Doc { id: format!("{rel_path}#{}", s.ordinal), title: s.heading_path, text: s.text })
+        .map(|s| Doc {
+            id: format!("{rel_path}#{}", s.ordinal),
+            title: s.heading_path,
+            text: s.text,
+        })
         .collect())
 }
 
@@ -46,7 +50,10 @@ fn looks_like_prose(s: &str) -> bool {
     if !(25..=160).contains(&n) {
         return false;
     }
-    let plain = s.chars().filter(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, ',' | '.' | '-' | '\'')).count();
+    let plain = s
+        .chars()
+        .filter(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, ',' | '.' | '-' | '\''))
+        .count();
     plain as f64 / n as f64 >= 0.9
 }
 
@@ -63,12 +70,18 @@ pub fn generate_sentence_queries(docs: &[Doc], n: usize, seed: u64) -> Vec<GenQu
         if out.len() == n {
             break;
         }
-        let candidates: Vec<&str> = sentences(&docs[d].text).into_iter().filter(|s| looks_like_prose(s)).collect();
+        let candidates: Vec<&str> = sentences(&docs[d].text)
+            .into_iter()
+            .filter(|s| looks_like_prose(s))
+            .collect();
         if candidates.is_empty() {
             continue;
         }
         let pick = candidates[rng.below(candidates.len())];
-        out.push(GenQuery { text: pick.to_string(), gold: docs[d].id.clone() });
+        out.push(GenQuery {
+            text: pick.to_string(),
+            gold: docs[d].id.clone(),
+        });
     }
     out
 }
@@ -83,7 +96,10 @@ mod tests {
     fn sections_carry_a_path_and_ordinal_id_and_their_heading_path_as_title() {
         let docs = sections_from_markdown("docs/guide.md", MD).unwrap();
         let ids: Vec<&str> = docs.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["docs/guide.md#0", "docs/guide.md#1", "docs/guide.md#2"]);
+        assert_eq!(
+            ids,
+            ["docs/guide.md#0", "docs/guide.md#1", "docs/guide.md#2"]
+        );
         assert_eq!(docs[1].title, "Guide > Setup");
         assert!(docs[2].text.contains("검색 기능"));
     }
@@ -93,11 +109,19 @@ mod tests {
         let docs = sections_from_markdown("docs/guide.md", MD).unwrap();
         let a = generate_sentence_queries(&docs, 5, 7);
         let b = generate_sentence_queries(&docs, 5, 7);
-        assert_eq!(a.iter().map(|q| (&q.text, &q.gold)).collect::<Vec<_>>(), b.iter().map(|q| (&q.text, &q.gold)).collect::<Vec<_>>());
+        assert_eq!(
+            a.iter().map(|q| (&q.text, &q.gold)).collect::<Vec<_>>(),
+            b.iter().map(|q| (&q.text, &q.gold)).collect::<Vec<_>>()
+        );
         assert!(!a.is_empty());
         for q in &a {
             let gold = docs.iter().find(|d| d.id == q.gold).unwrap();
-            assert!(gold.text.contains(&q.text), "{:?} not in {:?}", q.text, gold.text);
+            assert!(
+                gold.text.contains(&q.text),
+                "{:?} not in {:?}",
+                q.text,
+                gold.text
+            );
         }
     }
 

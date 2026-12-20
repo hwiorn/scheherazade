@@ -5,17 +5,17 @@
 //! `remove_diacritics 0|1|2` options) and `trigram` (indexes every three-character sequence, so
 //! queries need at least three characters to match; `case_sensitive`, `remove_diacritics`).
 
-use sch_docs::tokens::expand_identifiers;
-use crate::tokenize::{Scripts, bigram_runs, char_ngrams, split_terms};
 use anyhow::{Context, Result};
+use regex::Regex;
 use rusqlite::{Connection, params};
 use sch_core::{DocLine, FileKind, FileStat};
+use sch_docs::scripts::{Scripts, bigram_runs, char_ngrams, split_terms};
 use sch_docs::sections::DocSection;
+use sch_docs::tokens::expand_identifiers;
 use sch_store::{DocFileBatchItem, Store};
-use regex::Regex;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub struct Doc {
@@ -30,14 +30,22 @@ enum IndexXf {
     Bigram(Scripts),
     /// The shipped identifier expansion first, then the bigram transform. `ascii_only` applies the
     /// expansion only to all-ASCII whitespace tokens.
-    ExpandBigram { scripts: Scripts, ascii_only: bool },
+    ExpandBigram {
+        scripts: Scripts,
+        ascii_only: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
 enum QueryXf {
     /// Terms OR-ed; `marks` keeps combining marks inside terms; `prefix` adds `*` to 2+ char terms.
-    Or { marks: bool, prefix: bool },
-    And { marks: bool },
+    Or {
+        marks: bool,
+        prefix: bool,
+    },
+    And {
+        marks: bool,
+    },
     /// Whole whitespace-delimited words, trimmed of outer punctuation, OR-ed and handed to FTS5 to
     /// tokenize itself (a word that splits into several tokens becomes a phrase).
     NativeOr,
@@ -46,9 +54,15 @@ enum QueryXf {
     /// All overlapping character trigrams of every term, OR-ed.
     TrigramGrams,
     /// The query run through the same bigram transform as the index, OR-ed.
-    Bigram { scripts: Scripts, marks: bool },
+    Bigram {
+        scripts: Scripts,
+        marks: bool,
+    },
     /// Shipped identifier expansion + bigram transform + prefix on 2+ character terms.
-    ExpandBigramPrefix { scripts: Scripts, ascii_only: bool },
+    ExpandBigramPrefix {
+        scripts: Scripts,
+        ascii_only: bool,
+    },
 }
 
 /// One FTS5 variant: how the table is declared, how documents are transformed, how queries are built.
@@ -64,21 +78,138 @@ pub struct Spec {
 const MARKS: &str = "unicode61 categories 'L* N* Co M*'";
 
 pub fn specs() -> Vec<Spec> {
-    let s = |name, description, tokenizer, index, query| Spec { name, description, tokenizer, index, query };
+    let s = |name, description, tokenizer, index, query| Spec {
+        name,
+        description,
+        tokenizer,
+        index,
+        query,
+    };
     vec![
-        s("B", "plain unicode61, terms OR-ed (baseline)", "unicode61", IndexXf::Plain, QueryXf::Or { marks: false, prefix: false }),
-        s("B_nat", "plain unicode61, whole words handed to FTS5 (multi-token words become phrases), OR-ed", "unicode61", IndexXf::Plain, QueryXf::NativeOr),
-        s("B_and", "plain unicode61, all terms required", "unicode61", IndexXf::Plain, QueryXf::And { marks: false }),
-        s("B_pfx", "unicode61 + OR + prefix on 2+ char terms (A without identifier expansion)", "unicode61", IndexXf::Plain, QueryXf::Or { marks: false, prefix: true }),
-        s("B_marks", "unicode61 with combining marks as token characters, OR", MARKS, IndexXf::Plain, QueryXf::Or { marks: true, prefix: false }),
-        s("B_rd0", "unicode61 remove_diacritics 0, OR", "unicode61 remove_diacritics 0", IndexXf::Plain, QueryXf::Or { marks: false, prefix: false }),
-        s("B_rd2", "unicode61 remove_diacritics 2, OR", "unicode61 remove_diacritics 2", IndexXf::Plain, QueryXf::Or { marks: false, prefix: false }),
-        s("C", "trigram, whole 3+ char terms OR-ed", "trigram", IndexXf::Plain, QueryXf::TrigramTerms),
-        s("C3", "trigram, query decomposed into overlapping trigrams OR-ed", "trigram", IndexXf::Plain, QueryXf::TrigramGrams),
-        s("D", "unicode61 + Lucene-style CJK bigrams (Han/Hiragana/Katakana/Hangul)", "unicode61", IndexXf::Bigram(Scripts::Cjk), QueryXf::Bigram { scripts: Scripts::Cjk, marks: false }),
-        s("DT", "D + Thai bigrams + combining marks as token characters", MARKS, IndexXf::Bigram(Scripts::CjkThai), QueryXf::Bigram { scripts: Scripts::CjkThai, marks: true }),
-        s("S", "ship candidate: A's identifier expansion + prefix, plus CJK/Thai bigrams and combining marks", MARKS, IndexXf::ExpandBigram { scripts: Scripts::CjkThai, ascii_only: false }, QueryXf::ExpandBigramPrefix { scripts: Scripts::CjkThai, ascii_only: false }),
-        s("S2", "S with identifier expansion restricted to all-ASCII tokens (the proposed fix)", MARKS, IndexXf::ExpandBigram { scripts: Scripts::CjkThai, ascii_only: true }, QueryXf::ExpandBigramPrefix { scripts: Scripts::CjkThai, ascii_only: true }),
+        s(
+            "B",
+            "plain unicode61, terms OR-ed (baseline)",
+            "unicode61",
+            IndexXf::Plain,
+            QueryXf::Or {
+                marks: false,
+                prefix: false,
+            },
+        ),
+        s(
+            "B_nat",
+            "plain unicode61, whole words handed to FTS5 (multi-token words become phrases), OR-ed",
+            "unicode61",
+            IndexXf::Plain,
+            QueryXf::NativeOr,
+        ),
+        s(
+            "B_and",
+            "plain unicode61, all terms required",
+            "unicode61",
+            IndexXf::Plain,
+            QueryXf::And { marks: false },
+        ),
+        s(
+            "B_pfx",
+            "unicode61 + OR + prefix on 2+ char terms (A without identifier expansion)",
+            "unicode61",
+            IndexXf::Plain,
+            QueryXf::Or {
+                marks: false,
+                prefix: true,
+            },
+        ),
+        s(
+            "B_marks",
+            "unicode61 with combining marks as token characters, OR",
+            MARKS,
+            IndexXf::Plain,
+            QueryXf::Or {
+                marks: true,
+                prefix: false,
+            },
+        ),
+        s(
+            "B_rd0",
+            "unicode61 remove_diacritics 0, OR",
+            "unicode61 remove_diacritics 0",
+            IndexXf::Plain,
+            QueryXf::Or {
+                marks: false,
+                prefix: false,
+            },
+        ),
+        s(
+            "B_rd2",
+            "unicode61 remove_diacritics 2, OR",
+            "unicode61 remove_diacritics 2",
+            IndexXf::Plain,
+            QueryXf::Or {
+                marks: false,
+                prefix: false,
+            },
+        ),
+        s(
+            "C",
+            "trigram, whole 3+ char terms OR-ed",
+            "trigram",
+            IndexXf::Plain,
+            QueryXf::TrigramTerms,
+        ),
+        s(
+            "C3",
+            "trigram, query decomposed into overlapping trigrams OR-ed",
+            "trigram",
+            IndexXf::Plain,
+            QueryXf::TrigramGrams,
+        ),
+        s(
+            "D",
+            "unicode61 + Lucene-style CJK bigrams (Han/Hiragana/Katakana/Hangul)",
+            "unicode61",
+            IndexXf::Bigram(Scripts::Cjk),
+            QueryXf::Bigram {
+                scripts: Scripts::Cjk,
+                marks: false,
+            },
+        ),
+        s(
+            "DT",
+            "D + Thai bigrams + combining marks as token characters",
+            MARKS,
+            IndexXf::Bigram(Scripts::CjkThai),
+            QueryXf::Bigram {
+                scripts: Scripts::CjkThai,
+                marks: true,
+            },
+        ),
+        s(
+            "S",
+            "ship candidate: A's identifier expansion + prefix, plus CJK/Thai bigrams and combining marks",
+            MARKS,
+            IndexXf::ExpandBigram {
+                scripts: Scripts::CjkThai,
+                ascii_only: false,
+            },
+            QueryXf::ExpandBigramPrefix {
+                scripts: Scripts::CjkThai,
+                ascii_only: false,
+            },
+        ),
+        s(
+            "S2",
+            "S with identifier expansion restricted to all-ASCII tokens (the proposed fix)",
+            MARKS,
+            IndexXf::ExpandBigram {
+                scripts: Scripts::CjkThai,
+                ascii_only: true,
+            },
+            QueryXf::ExpandBigramPrefix {
+                scripts: Scripts::CjkThai,
+                ascii_only: true,
+            },
+        ),
     ]
 }
 
@@ -86,9 +217,16 @@ pub fn specs() -> Vec<Spec> {
 /// letters, numbers and combining marks) removed and embedded double quotes turned into spaces.
 pub fn native_terms(text: &str) -> Vec<String> {
     static EDGES: OnceLock<Regex> = OnceLock::new();
-    let edges = EDGES.get_or_init(|| Regex::new(r"^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$").unwrap());
+    let edges =
+        EDGES.get_or_init(|| Regex::new(r"^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$").unwrap());
     text.split_whitespace()
-        .map(|w| edges.replace_all(&w.to_lowercase(), "").replace('"', " ").trim().to_string())
+        .map(|w| {
+            edges
+                .replace_all(&w.to_lowercase(), "")
+                .replace('"', " ")
+                .trim()
+                .to_string()
+        })
         .filter(|w| !w.is_empty())
         .collect()
 }
@@ -104,7 +242,11 @@ fn quote_join(terms: &[String], sep: &str, prefix: bool) -> Option<String> {
         let star = prefix && t.chars().count() >= 2;
         parts.push(format!("\"{t}\"{}", if star { "*" } else { "" }));
     }
-    if parts.is_empty() { None } else { Some(parts.join(sep)) }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(sep))
+    }
 }
 
 fn match_expr(query: &str, xf: QueryXf) -> Option<String> {
@@ -126,10 +268,15 @@ fn match_expr(query: &str, xf: QueryXf) -> Option<String> {
                 .collect();
             quote_join(&grams, " OR ", false)
         }
-        QueryXf::Bigram { scripts, marks } => {
-            quote_join(&split_terms(&bigram_runs(query, scripts), marks), " OR ", false)
-        }
-        QueryXf::ExpandBigramPrefix { scripts, ascii_only } => quote_join(
+        QueryXf::Bigram { scripts, marks } => quote_join(
+            &split_terms(&bigram_runs(query, scripts), marks),
+            " OR ",
+            false,
+        ),
+        QueryXf::ExpandBigramPrefix {
+            scripts,
+            ascii_only,
+        } => quote_join(
             &split_terms(&bigram_runs(&expand(query, ascii_only), scripts), true),
             " OR ",
             true,
@@ -144,7 +291,13 @@ fn expand(text: &str, ascii_only: bool) -> String {
         return expand_identifiers(text);
     }
     text.split_whitespace()
-        .map(|t| if t.is_ascii() { expand_identifiers(t) } else { t.to_string() })
+        .map(|t| {
+            if t.is_ascii() {
+                expand_identifiers(t)
+            } else {
+                t.to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -154,8 +307,15 @@ fn index_text(doc_title: &str, text: &str, xf: IndexXf) -> String {
     match xf {
         IndexXf::Plain => raw,
         IndexXf::Bigram(scripts) => bigram_runs(&raw, scripts),
-        IndexXf::ExpandBigram { scripts, ascii_only } => bigram_runs(
-            &format!("{}\n{}", expand(doc_title, ascii_only), expand(text, ascii_only)),
+        IndexXf::ExpandBigram {
+            scripts,
+            ascii_only,
+        } => bigram_runs(
+            &format!(
+                "{}\n{}",
+                expand(doc_title, ascii_only),
+                expand(text, ascii_only)
+            ),
             scripts,
         ),
     }
@@ -185,7 +345,11 @@ impl FtsIndex {
             }
         }
         tx.commit()?;
-        Ok(Self { conn, spec: *spec, path })
+        Ok(Self {
+            conn,
+            spec: *spec,
+            path,
+        })
     }
 
     /// Corpus positions of the best `limit` documents, best first (bm25, ties by position).
@@ -193,17 +357,22 @@ impl FtsIndex {
         let Some(expr) = match_expr(query, self.spec.query) else {
             return Ok(Vec::new());
         };
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT rowid FROM t WHERE t MATCH ?1 ORDER BY bm25(t), rowid LIMIT ?2")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rowid FROM t WHERE t MATCH ?1 ORDER BY bm25(t), rowid LIMIT ?2",
+        )?;
         let rows = stmt.query_map(params![expr, limit as i64], |r| r.get::<_, i64>(0))?;
-        rows.map(|r| r.map(|v| v as usize).map_err(Into::into)).collect()
+        rows.map(|r| r.map(|v| v as usize).map_err(Into::into))
+            .collect()
     }
 }
 
 /// The distinct terms the variant's tokenizer stores for `text` (via an fts5vocab table).
 pub fn indexed_terms(dir: &Path, spec: &Spec, text: &str) -> Result<Vec<String>> {
-    let docs = [Doc { id: "x".into(), title: String::new(), text: text.into() }];
+    let docs = [Doc {
+        id: "x".into(),
+        title: String::new(),
+        text: text.into(),
+    }];
     let idx = FtsIndex::build(dir, spec, &docs)?;
     idx.conn
         .execute_batch("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'row')")?;
@@ -232,7 +401,11 @@ impl StoreIndex {
         for (i, d) in docs.iter().enumerate() {
             by_path.insert(d.id.clone(), i);
         }
-        Ok(Self { store, by_path, path })
+        Ok(Self {
+            store,
+            by_path,
+            path,
+        })
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<usize>> {
@@ -265,7 +438,12 @@ fn item_for(d: &Doc) -> DocFileBatchItem {
         rel_path: d.id.clone(),
         kind: FileKind::Doc,
         lang: "text".into(),
-        stat: FileStat { size: d.text.len() as u64, mtime_ns: 0, ctime_ns: 0, inode: 0 },
+        stat: FileStat {
+            size: d.text.len() as u64,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            inode: 0,
+        },
         blake3: d.id.clone(),
         rev: String::new(),
         sections: vec![DocSection {
@@ -289,7 +467,10 @@ fn item_for(d: &Doc) -> DocFileBatchItem {
 /// Reciprocal-rank fusion (k = 60, Cormack, Clarke and Buettcher, SIGIR 2009) of best-first lists
 /// of corpus positions, truncated to `top`.
 pub fn fuse(lists: &[&[usize]], top: usize) -> Vec<usize> {
-    let converted: Vec<Vec<i64>> = lists.iter().map(|l| l.iter().map(|&i| i as i64).collect()).collect();
+    let converted: Vec<Vec<i64>> = lists
+        .iter()
+        .map(|l| l.iter().map(|&i| i as i64).collect())
+        .collect();
     let refs: Vec<&[i64]> = converted.iter().map(Vec::as_slice).collect();
     sch_docs_eval::rrf::rrf_fuse(&refs, sch_docs_eval::rrf::RRF_K)
         .into_iter()
@@ -301,7 +482,9 @@ pub fn fuse(lists: &[&[usize]], top: usize) -> Vec<usize> {
 /// Bytes of the SQLite file plus the bytes of FTS5 shadow tables (`name LIKE 'prefix%'`), via dbstat.
 pub fn sizes(db: &Path, fts_prefix: &str) -> Result<(u64, u64)> {
     let conn = Connection::open(db)?;
-    let _: String = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(String::new())).unwrap_or_default();
+    let _: String = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(String::new()))
+        .unwrap_or_default();
     let fts: i64 = conn.query_row(
         "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name LIKE ?1",
         params![format!("{fts_prefix}%")],
@@ -315,22 +498,36 @@ mod tests {
     use super::*;
 
     fn doc(id: &str, title: &str, text: &str) -> Doc {
-        Doc { id: id.into(), title: title.into(), text: text.into() }
+        Doc {
+            id: id.into(),
+            title: title.into(),
+            text: text.into(),
+        }
     }
 
     fn ids(sys: &Spec, docs: &[Doc], q: &str) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let idx = FtsIndex::build(dir.path(), sys, docs).unwrap();
-        idx.search(q, 10).unwrap().into_iter().map(|i| docs[i].id.clone()).collect()
+        idx.search(q, 10)
+            .unwrap()
+            .into_iter()
+            .map(|i| docs[i].id.clone())
+            .collect()
     }
 
     fn spec(name: &str) -> Spec {
-        specs().into_iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no spec {name}"))
+        specs()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no spec {name}"))
     }
 
     #[test]
     fn unicode61_cannot_find_a_chinese_word_inside_running_text_but_bigrams_can() {
-        let docs = [doc("zh1", "东京", "东京是日本的首都"), doc("zh2", "巴黎", "巴黎是法国的首都")];
+        let docs = [
+            doc("zh1", "东京", "东京是日本的首都"),
+            doc("zh2", "巴黎", "巴黎是法国的首都"),
+        ];
         // The unsegmented run is one token, so a word query finds nothing ...
         assert!(ids(&spec("B"), &docs, "日本").is_empty());
         assert_eq!(ids(&spec("B"), &docs, "东京"), vec!["zh1"]); // only via the one-word title
@@ -341,7 +538,10 @@ mod tests {
 
     #[test]
     fn korean_needs_prefix_matching_for_an_inflected_noun() {
-        let docs = [doc("ko1", "서울", "서울은 대한민국의 수도입니다"), doc("ko2", "파리", "파리는 프랑스의 도시입니다")];
+        let docs = [
+            doc("ko1", "서울", "서울은 대한민국의 수도입니다"),
+            doc("ko2", "파리", "파리는 프랑스의 도시입니다"),
+        ];
         assert!(ids(&spec("B"), &docs, "수도").is_empty());
         assert_eq!(ids(&spec("B_pfx"), &docs, "수도"), vec!["ko1"]);
         assert_eq!(ids(&spec("D"), &docs, "수도"), vec!["ko1"]);
@@ -351,7 +551,10 @@ mod tests {
     fn trigram_matches_substrings_of_three_or_more_characters_only() {
         let docs = [doc("ko1", "서울", "서울특별시는 대한민국의 수도입니다")];
         assert_eq!(ids(&spec("C"), &docs, "특별시"), vec!["ko1"]);
-        assert!(ids(&spec("C"), &docs, "수도").is_empty(), "two-character terms cannot match a trigram index");
+        assert!(
+            ids(&spec("C"), &docs, "수도").is_empty(),
+            "two-character terms cannot match a trigram index"
+        );
         assert_eq!(ids(&spec("C3"), &docs, "수도입니다"), vec!["ko1"]);
     }
 
@@ -389,7 +592,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let idx = StoreIndex::build(dir.path(), &docs).unwrap();
         let got = |q: &str| -> Vec<String> {
-            idx.search(q, 10).unwrap().into_iter().map(|i| docs[i].id.clone()).collect()
+            idx.search(q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|i| docs[i].id.clone())
+                .collect()
         };
         assert_eq!(got("user name"), vec!["p2"]); // identifier expansion
         assert_eq!(got("수도"), vec!["p3"]); // prefix matching
@@ -405,8 +612,12 @@ mod tests {
         ];
         let dir = tempfile::tempdir().unwrap();
         let idx = StoreIndex::build(dir.path(), &docs).unwrap();
-        for q in ["首都", "日本", "เมืองหลวง", "ประเทศไทย"] {
-            assert!(idx.search(q, 10).unwrap().is_empty(), "A unexpectedly found {q}");
+        for q in ["首都", "日本", "เมืองหลวง", "ประเทศไทย"]
+        {
+            assert!(
+                idx.search(q, 10).unwrap().is_empty(),
+                "A unexpectedly found {q}"
+            );
         }
         // Prefix matching rescues only a word that starts the run.
         assert_eq!(idx.search("东京", 10).unwrap(), vec![0]);
@@ -437,13 +648,19 @@ mod tests {
         let dt = indexed_terms(dir.path(), &spec("DT"), thai).unwrap();
         let s = indexed_terms(dir.path(), &spec("S"), thai).unwrap();
         let s2 = indexed_terms(dir.path(), &spec("S2"), thai).unwrap();
-        assert_ne!(s, dt, "the shipped expansion adds mark-split fragments to Thai text");
+        assert_ne!(
+            s, dt,
+            "the shipped expansion adds mark-split fragments to Thai text"
+        );
         assert_eq!(s2, dt);
     }
 
     #[test]
     fn ascii_restricted_expansion_still_splits_identifiers() {
-        let docs = [doc("p2", "Tokens", "getUserName splits into words"), doc("p3", "x", "other")];
+        let docs = [
+            doc("p2", "Tokens", "getUserName splits into words"),
+            doc("p3", "x", "other"),
+        ];
         assert_eq!(ids(&spec("S2"), &docs, "user name"), vec!["p2"]);
     }
 
@@ -451,10 +668,17 @@ mod tests {
     fn splitting_query_terms_at_combining_marks_loses_russian_words_written_with_a_stress_mark() {
         // MIRACL's Russian queries carry U+0301 (combining acute) inside words in about half the cases;
         // FTS5 itself folds the mark away, but a query split at the mark leaves two useless fragments.
-        let docs = [doc("ru1", "Москва", "Московский университет основан в 1755 году")];
+        let docs = [doc(
+            "ru1",
+            "Москва",
+            "Московский университет основан в 1755 году",
+        )];
         let q = "Моско\u{301}вский университет";
         assert_eq!(ids(&spec("B_marks"), &docs, q), vec!["ru1"]);
-        assert_eq!(ids(&spec("B"), &docs, "Моско\u{301}вский"), Vec::<String>::new());
+        assert_eq!(
+            ids(&spec("B"), &docs, "Моско\u{301}вский"),
+            Vec::<String>::new()
+        );
         // the shipped query path splits at the mark too, but its prefix match on the first fragment rescues this case
         let dir = tempfile::tempdir().unwrap();
         let idx = StoreIndex::build(dir.path(), &docs).unwrap();
@@ -463,16 +687,26 @@ mod tests {
 
     #[test]
     fn native_terms_keep_each_whitespace_chunk_and_trim_only_outer_punctuation() {
-        assert_eq!(native_terms("(Foo) bar-baz, \"q\"? है"), vec!["foo", "bar-baz", "q", "है"]);
+        assert_eq!(
+            native_terms("(Foo) bar-baz, \"q\"? है"),
+            vec!["foo", "bar-baz", "q", "है"]
+        );
         assert!(native_terms(" ?! ").is_empty());
     }
 
     #[test]
     fn b_nat_hands_whole_words_to_fts5_as_phrases_so_split_fragments_do_not_match() {
         // unicode61 splits Devanagari at vowel signs; as a phrase the fragments must be adjacent.
-        let docs = [doc("d1", "x", "नमस्ते दुनिया"), doc("d2", "x", "नमस और त अलग अलग")];
+        let docs = [
+            doc("d1", "x", "नमस्ते दुनिया"),
+            doc("d2", "x", "नमस और त अलग अलग"),
+        ];
         let fragments = ids(&spec("B"), &docs, "नमस्ते");
-        assert_eq!(fragments.len(), 2, "OR-ed fragments match both: {fragments:?}");
+        assert_eq!(
+            fragments.len(),
+            2,
+            "OR-ed fragments match both: {fragments:?}"
+        );
         assert_eq!(ids(&spec("B_nat"), &docs, "नमस्ते"), vec!["d1"]);
     }
 

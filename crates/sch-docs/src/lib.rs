@@ -10,6 +10,7 @@ use zip::ZipArchive;
 
 pub mod markdown_scan;
 pub mod mentions;
+pub mod scripts;
 pub mod sections;
 pub mod tokens;
 

@@ -13,7 +13,12 @@ const BOOTSTRAP_SEED: u64 = 20260;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["run", dataset, out, name, work, rest @ ..] if rest.len() <= 1 => {
             let ds = Dataset::load(Path::new(dataset))?;
             std::fs::create_dir_all(work)?;
@@ -31,7 +36,8 @@ fn main() -> Result<()> {
             let results = files
                 .iter()
                 .map(|p| {
-                    let text = std::fs::read_to_string(p).with_context(|| p.display().to_string())?;
+                    let text =
+                        std::fs::read_to_string(p).with_context(|| p.display().to_string())?;
                     serde_json::from_str(&text).with_context(|| p.display().to_string())
                 })
                 .collect::<Result<Vec<serde_json::Value>>>()?;
@@ -44,15 +50,26 @@ fn main() -> Result<()> {
             let mut docs = Vec::new();
             for f in files {
                 let md = std::fs::read_to_string(f).with_context(|| f.to_string())?;
-                let rel = Path::new(f).file_name().and_then(|n| n.to_str()).context("file name")?;
+                let rel = Path::new(f)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("file name")?;
                 docs.extend(techdocs::sections_from_markdown(rel, &md)?);
             }
             let mut corpus = String::new();
             let mut listing = String::new();
             for d in &docs {
-                corpus.push_str(&serde_json::json!({"docid": d.id, "title": d.title, "text": d.text}).to_string());
+                corpus.push_str(
+                    &serde_json::json!({"docid": d.id, "title": d.title, "text": d.text})
+                        .to_string(),
+                );
                 corpus.push('\n');
-                listing.push_str(&format!("{}\t{}\t{}\n", d.id, d.text.chars().count(), d.title));
+                listing.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    d.id,
+                    d.text.chars().count(),
+                    d.title
+                ));
             }
             std::fs::write(out.join("corpus.jsonl"), corpus)?;
             std::fs::write(out.join("sections.tsv"), listing)?;

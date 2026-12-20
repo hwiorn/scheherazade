@@ -35,7 +35,11 @@ impl Rng {
 fn percentile_interval(mean: f64, mut samples: Vec<f64>) -> Interval {
     samples.sort_by(|a, b| a.total_cmp(b));
     let at = |p: f64| samples[((samples.len() - 1) as f64 * p).round() as usize];
-    Interval { mean, lo: at(0.025), hi: at(0.975) }
+    Interval {
+        mean,
+        lo: at(0.025),
+        hi: at(0.975),
+    }
 }
 
 /// Bootstrap CI of the mean of `xs`: resample queries with replacement `iters` times.
@@ -47,7 +51,11 @@ pub fn bootstrap_mean_ci(xs: &[f64], iters: usize, seed: u64) -> Interval {
 
 /// Paired bootstrap of mean(b) - mean(a): the same resampled queries are used for both systems.
 pub fn paired_bootstrap_diff(a: &[f64], b: &[f64], iters: usize, seed: u64) -> Interval {
-    assert_eq!(a.len(), b.len(), "paired samples must cover the same queries");
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "paired samples must cover the same queries"
+    );
     resampled(a.len(), iters, seed, mean(b) - mean(a), |idx| {
         idx.iter().map(|&i| b[i] - a[i]).sum::<f64>() / idx.len() as f64
     })
@@ -61,7 +69,11 @@ fn resampled(
     stat: impl Fn(&[usize]) -> f64,
 ) -> Interval {
     if n == 0 {
-        return Interval { mean: 0.0, lo: 0.0, hi: 0.0 };
+        return Interval {
+            mean: 0.0,
+            lo: 0.0,
+            hi: 0.0,
+        };
     }
     let mut rng = Rng(seed);
     let mut idx = vec![0usize; n];

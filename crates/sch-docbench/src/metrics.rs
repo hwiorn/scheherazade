@@ -64,7 +64,10 @@ mod tests {
     #[test]
     fn mrr_is_reciprocal_rank_of_first_relevant_within_cutoff() {
         let r = rel(&["b", "d"]);
-        close(reciprocal_rank_at(&ranked(&["a", "b", "c", "d"]), &r, 10), 0.5);
+        close(
+            reciprocal_rank_at(&ranked(&["a", "b", "c", "d"]), &r, 10),
+            0.5,
+        );
         close(reciprocal_rank_at(&ranked(&["b", "a"]), &r, 10), 1.0);
         close(reciprocal_rank_at(&ranked(&["a", "c"]), &r, 10), 0.0);
     }
@@ -87,7 +90,10 @@ mod tests {
 
     #[test]
     fn ndcg_is_one_for_a_perfect_ranking_and_zero_when_nothing_is_found() {
-        close(ndcg_at(&ranked(&["b", "d", "a"]), &rel(&["b", "d"]), 10), 1.0);
+        close(
+            ndcg_at(&ranked(&["b", "d", "a"]), &rel(&["b", "d"]), 10),
+            1.0,
+        );
         close(ndcg_at(&ranked(&["a", "c"]), &rel(&["b", "d"]), 10), 0.0);
     }
 

@@ -1,4 +1,5 @@
-//! Text transforms used by the benchmark variants.
+//! Script-aware text transforms for document search: CJK/Thai bigrams and the query-side term split.
+//! Shared by the shipped index/query path (`tokens.rs`) and the benchmark (`sch-docbench`).
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -90,7 +91,10 @@ mod tests {
 
     #[test]
     fn han_run_becomes_overlapping_bigrams() {
-        assert_eq!(bigram_runs("东京是日本的首都", Scripts::Cjk), "东京 京是 是日 日本 本的 的首 首都");
+        assert_eq!(
+            bigram_runs("东京是日本的首都", Scripts::Cjk),
+            "东京 京是 是日 日本 本的 的首 首都"
+        );
     }
 
     #[test]
@@ -102,18 +106,30 @@ mod tests {
     #[test]
     fn han_hiragana_and_katakana_bigram_across_the_script_boundary_like_lucene() {
         // CJKBigramFilter buffers adjacent tokens of any enabled CJK type: ABC -> AB BC.
-        assert_eq!(bigram_runs("日本のテキ", Scripts::Cjk), "日本 本の のテ テキ");
+        assert_eq!(
+            bigram_runs("日本のテキ", Scripts::Cjk),
+            "日本 本の のテ テキ"
+        );
     }
 
     #[test]
     fn hangul_words_are_bigrammed_inside_each_space_separated_word() {
-        assert_eq!(bigram_runs("수도입니다 서울", Scripts::Cjk), "수도 도입 입니 니다 서울");
+        assert_eq!(
+            bigram_runs("수도입니다 서울", Scripts::Cjk),
+            "수도 도입 입니 니다 서울"
+        );
     }
 
     #[test]
     fn non_cjk_text_passes_through_and_runs_are_split_by_it() {
-        assert_eq!(bigram_runs("Tokyo는 日本の首都", Scripts::Cjk), "Tokyo 는 日本 本の の首 首都");
-        assert_eq!(bigram_runs("rust 1.0 release", Scripts::Cjk), "rust 1.0 release");
+        assert_eq!(
+            bigram_runs("Tokyo는 日本の首都", Scripts::Cjk),
+            "Tokyo 는 日本 本の の首 首都"
+        );
+        assert_eq!(
+            bigram_runs("rust 1.0 release", Scripts::Cjk),
+            "rust 1.0 release"
+        );
     }
 
     #[test]
@@ -128,7 +144,10 @@ mod tests {
 
     #[test]
     fn split_terms_lowercases_and_splits_on_non_token_characters() {
-        assert_eq!(split_terms("Hello, World-wide 3개!", false), vec!["hello", "world", "wide", "3개"]);
+        assert_eq!(
+            split_terms("Hello, World-wide 3개!", false),
+            vec!["hello", "world", "wide", "3개"]
+        );
     }
 
     #[test]
@@ -140,7 +159,10 @@ mod tests {
 
     #[test]
     fn char_trigrams_slide_by_one_character() {
-        assert_eq!(char_ngrams("서울특별시", 3), vec!["서울특", "울특별", "특별시"]);
+        assert_eq!(
+            char_ngrams("서울특별시", 3),
+            vec!["서울특", "울특별", "특별시"]
+        );
         assert!(char_ngrams("ab", 3).is_empty());
         assert_eq!(char_ngrams("abc", 3), vec!["abc"]);
     }
