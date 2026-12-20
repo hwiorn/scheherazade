@@ -14,6 +14,7 @@
 use super::DOC_OVERFLOW_PROBE as OVERFLOW_PROBE;
 use crate::text;
 use anyhow::Result;
+use sch_docs::tokens::query_terms;
 use sch_store::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, Store,
 };
@@ -30,6 +31,13 @@ const EXPAND_SEEDS: usize = 3;
 /// at all, in this project's own 57,000-section index) links everything to everything and seeds
 /// nothing.
 const EXPAND_HUB_LIMIT: usize = 12;
+/// Sections `explore` shows when no symbol matches.
+const FALLBACK_SECTIONS: usize = 2;
+/// Hits read to find that many that cover the query.
+const FALLBACK_PROBE: usize = 8;
+/// Section text read to check a hit against the query's terms.
+const COVERAGE_CHARS: usize = 20_000;
+const FALLBACK_LABEL: &str = "docs fallback: closest document sections, no symbol matched\n";
 const RELATED_LABEL: &str = "related: other sections citing the same symbols as the hits above\n";
 const SNAPSHOT_CAVEAT: &str = "note: documents reflect the indexed snapshot and may be stale\n";
 
@@ -259,6 +267,41 @@ fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Resu
         &format!("max_results={} returns all", lines.len()),
     );
     Ok(DocsAnswer { body, truncated })
+}
+
+/// The `explore` fallback: the best section or two for `query` with their linked symbols, labelled
+/// as documentation and not as a symbol match. A hit counts only when at least half of the
+/// query's distinct terms occur in its heading path or text: the full-text query ORs its terms and
+/// matches prefixes, so a stray word (`args` in `valdiate_args`) would otherwise put an unrelated
+/// section under a query that has no answer. Empty when no section qualifies.
+pub(super) fn fallback_rows(store: &Store, query: &str) -> Result<String> {
+    let terms = query_terms(query, 1);
+    if terms.is_empty() {
+        return Ok(String::new());
+    }
+    let mut chosen: Vec<DocSectionHit> = Vec::new();
+    for hit in store.search_doc_sections(query, FALLBACK_PROBE)? {
+        if chosen.len() == FALLBACK_SECTIONS {
+            break;
+        }
+        let SectionLookup::Found(section) =
+            store.get_doc_section(&hit.section_id.to_string(), COVERAGE_CHARS)?
+        else {
+            continue;
+        };
+        let haystack = format!("{}\n{}", hit.heading_path, section.text).to_lowercase();
+        let covered = terms
+            .iter()
+            .filter(|t| haystack.contains(t.as_str()))
+            .count();
+        if covered > 0 && covered * 2 >= terms.len() {
+            chosen.push(hit);
+        }
+    }
+    if chosen.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("{FALLBACK_LABEL}{}", hit_rows(store, &chosen)?))
 }
 
 /// `expand` from the arguments: absent or 0 is off, a larger value is capped at `MAX_EXPAND`.

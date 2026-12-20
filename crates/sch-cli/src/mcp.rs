@@ -2138,6 +2138,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explore_without_a_symbol_match_falls_back_to_the_best_doc_sections_and_their_symbols()
+    {
+        let (_dir, srv) = documented_server().await;
+        let out = call_text(&srv, "explore", json!({"query":"Rendering"})).await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("no symbols match \"Rendering\""),
+            "{out}"
+        );
+        let label = lines
+            .iter()
+            .position(|l| l.starts_with("docs fallback: "))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            lines[label + 1].starts_with("docs/guide.md:1 (Rendering)"),
+            "{out}"
+        );
+        assert!(
+            lines[label + 1].ends_with("(stale: cites Vanished)"),
+            "{out}"
+        );
+        assert_eq!(lines[label + 2], "  -> alpha src/lib.rs:1", "{out}");
+        assert!(
+            lines.iter().filter(|l| l.starts_with("docs/")).count() <= 2,
+            "{out}"
+        );
+        assert!(!out.contains("note: documents reflect"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn explore_fallback_stays_silent_when_neither_symbols_nor_docs_match() {
+        let (_dir, srv) = documented_server().await;
+        let none = call_text(&srv, "explore", json!({"query":"zzznothingzzz"})).await;
+        assert_eq!(
+            none,
+            "no symbols match \"zzznothingzzz\"; try a shorter name, a file path, or search_documents\n"
+        );
+        // One word of three appears in the docs: a hit on a stray word is not an answer.
+        let stray = call_text(&srv, "explore", json!({"query":"Rendering quuxfoo bazzle"})).await;
+        assert!(!stray.contains("docs fallback"), "{stray}");
+        let by_id = call_text(&srv, "explore", json!({"query":"#999999"})).await;
+        assert!(!by_id.contains("docs fallback"), "{by_id}");
+    }
+
+    #[tokio::test]
+    async fn explore_fallback_respects_the_budget_and_never_replaces_a_symbol_match() {
+        let (_dir, srv) = documented_server().await;
+        for budget in [300usize, 400, 600] {
+            let out = call_text(
+                &srv,
+                "explore",
+                json!({"query":"Rendering","budget_chars":budget}),
+            )
+            .await;
+            assert!(out.len() <= budget, "{budget}: {out}");
+        }
+        let hit = call_text(&srv, "explore", json!({"query":"alpha"})).await;
+        assert!(!hit.contains("docs fallback"), "{hit}");
+    }
+
+    #[tokio::test]
+    async fn explore_fallback_is_cut_to_the_budget_by_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        let long = format!("# Notes\nneedle {}\n", "문서 ".repeat(120));
+        std::fs::write(dir.path().join("long.md"), long).unwrap();
+        let srv = McpServer::new(Config::for_project(dir.path()))
+            .await
+            .unwrap();
+        let roomy = call_text(&srv, "explore", json!({"query":"needle"})).await;
+        assert!(roomy.contains("docs fallback"), "{roomy}");
+        assert!(roomy.contains("long.md:2 (Notes) needle"), "{roomy}");
+        let tight = call_text(
+            &srv,
+            "explore",
+            json!({"query":"needle","budget_chars":300}),
+        )
+        .await;
+        assert!(tight.len() <= 300, "{} chars: {tight}", tight.len());
+        assert!(tight.starts_with("no symbols match \"needle\""), "{tight}");
+        assert!(!tight.contains("long.md"), "{tight}");
+    }
+
+    #[tokio::test]
     async fn search_documents_expand_follows_the_linked_symbol_to_the_other_citing_sections() {
         let (_dir, srv) = documented_server().await;
         let plain = call_text(&srv, "search_documents", json!({"query":"Rendering"})).await;
