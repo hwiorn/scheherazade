@@ -27,7 +27,7 @@ over the same corpus per language. Content = title, newline, text.
 | D | `unicode61` plus Lucene-style CJK character bigrams injected at index and query time |
 | DT | D plus Thai bigrams and `M*` token characters |
 | S | ship candidate: the old identifier expansion of every token and prefix matching, plus DT's bigrams and `M*` (`sch_docs::tokens::expand_tokens(text, false)`) |
-| S2 | S with identifier expansion only for all-ASCII tokens: what 0.6.0 ships. The text transforms are `sch_docs::tokens` / `sch_docs::scripts`, shared with the shipped index and query path, so A measures the same code |
+| S2 | S with identifier expansion only for all-ASCII tokens, expanding before the bigram pass. 0.6.0 ships this with the order reversed (expand after bigramming) and a few query-side changes, see the end of `RESULTS.md`. The text transforms are `sch_docs::tokens` / `sch_docs::scripts`, shared with the shipped index and query path, so A measures the shipped code and S2 stays the frozen reference |
 | E_* | reciprocal-rank fusion (k = 60) of the named components; fixed in advance, see `run.rs` |
 
 References read before implementing:
