@@ -13,6 +13,7 @@ regex.workspace = true
 rusqlite.workspace = true
 sch-core = { path = "../sch-core" }
 sch-docs = { path = "../sch-docs" }
+sch-docs-eval = { path = "../sch-docs-eval" }
 sch-store = { path = "../sch-store" }
 serde_json.workspace = true
 
