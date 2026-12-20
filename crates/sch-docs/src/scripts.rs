@@ -15,20 +15,49 @@ pub enum Scripts {
     CjkThai,
 }
 
+/// One character of the chosen scripts with the marks of script Inherited that follow it (the
+/// voicing marks U+3099/U+309A of decomposed kana, variation selectors): a unit never splits from
+/// its marks. U+30FC / U+FF70 (prolonged sound mark) have script Common but belong to Katakana
+/// words in Lucene's StandardTokenizer.
+fn unit_source(scripts: Scripts) -> &'static str {
+    match scripts {
+        Scripts::Cjk => {
+            r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\u{30FC}\u{FF70}]\p{Inherited}*"
+        }
+        Scripts::CjkThai => {
+            r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Thai}\u{30FC}\u{FF70}]\p{Inherited}*"
+        }
+    }
+}
+
+fn unit_pattern(scripts: Scripts) -> &'static Regex {
+    static CJK: OnceLock<Regex> = OnceLock::new();
+    static CJK_THAI: OnceLock<Regex> = OnceLock::new();
+    let cell = match scripts {
+        Scripts::Cjk => &CJK,
+        Scripts::CjkThai => &CJK_THAI,
+    };
+    cell.get_or_init(|| Regex::new(unit_source(scripts)).unwrap())
+}
+
 fn run_pattern(scripts: Scripts) -> &'static Regex {
     static CJK: OnceLock<Regex> = OnceLock::new();
     static CJK_THAI: OnceLock<Regex> = OnceLock::new();
-    // U+30FC / U+FF70 (prolonged sound mark) have script Common but belong to Katakana words in
-    // Lucene's StandardTokenizer.
-    match scripts {
-        Scripts::Cjk => CJK.get_or_init(|| {
-            Regex::new(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\u{30FC}\u{FF70}]+").unwrap()
-        }),
-        Scripts::CjkThai => CJK_THAI.get_or_init(|| {
-            Regex::new(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Thai}\u{30FC}\u{FF70}]+")
-                .unwrap()
-        }),
-    }
+    let cell = match scripts {
+        Scripts::Cjk => &CJK,
+        Scripts::CjkThai => &CJK_THAI,
+    };
+    cell.get_or_init(|| Regex::new(&format!("(?:{})+", unit_source(scripts))).unwrap())
+}
+
+/// How many characters of the bigram scripts `term` consists of (a character with the marks of
+/// script Inherited that follow it counts once), or `None` when it holds anything else. Every
+/// term that `bigram_runs` produces from a run is `Some(1)` or `Some(2)`.
+pub fn script_units(term: &str) -> Option<usize> {
+    let scripts = Scripts::CjkThai;
+    let units = unit_pattern(scripts).find_iter(term).collect::<Vec<_>>();
+    let covered: usize = units.iter().map(|m| m.len()).sum();
+    (!units.is_empty() && covered == term.len()).then_some(units.len())
 }
 
 /// Replace every maximal run of the chosen scripts with its overlapping character bigrams
@@ -44,15 +73,19 @@ pub fn bigram_runs(text: &str, scripts: Scripts) -> String {
     for m in run_pattern(scripts).find_iter(text) {
         out.push_str(&text[last..m.start()]);
         out.push(' ');
-        let chars: Vec<char> = m.as_str().chars().collect();
-        if chars.len() == 1 {
-            out.push(chars[0]);
+        let units: Vec<&str> = unit_pattern(scripts)
+            .find_iter(m.as_str())
+            .map(|u| u.as_str())
+            .collect();
+        if units.len() == 1 {
+            out.push_str(units[0]);
         } else {
-            for (i, w) in chars.windows(2).enumerate() {
+            for (i, w) in units.windows(2).enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                out.extend(w);
+                out.push_str(w[0]);
+                out.push_str(w[1]);
             }
         }
         out.push(' ');
@@ -165,5 +198,25 @@ mod tests {
         );
         assert!(char_ngrams("ab", 3).is_empty());
         assert_eq!(char_ngrams("abc", 3), vec!["abc"]);
+    }
+
+    #[test]
+    fn a_decomposed_kana_keeps_its_voicing_mark_inside_its_bigram() {
+        // NFD が is か + U+3099 (script Inherited); it is one unit of the run, not a break in it.
+        let nfd = "か\u{3099}やき";
+        assert_eq!(bigram_runs(nfd, Scripts::Cjk), "か\u{3099}や やき");
+        assert_eq!(bigram_runs("か\u{3099}", Scripts::Cjk), "か\u{3099}");
+        // A Latin letter with a combining accent is not part of any run.
+        assert_eq!(bigram_runs("e\u{301}tude", Scripts::Cjk), "e\u{301}tude");
+    }
+
+    #[test]
+    fn script_units_count_characters_with_their_inherited_marks() {
+        assert_eq!(script_units("东京"), Some(2));
+        assert_eq!(script_units("东"), Some(1));
+        assert_eq!(script_units("か\u{3099}や"), Some(2));
+        assert_eq!(script_units("ab"), None);
+        assert_eq!(script_units("东a"), None);
+        assert_eq!(script_units(""), None);
     }
 }

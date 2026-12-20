@@ -909,4 +909,35 @@ mod tests {
         );
         assert_eq!(headings(&s, "नमस्ते"), ["Word"]);
     }
+
+    const GLUED: &str = "# Hangul\n`getUserName`을 호출한다\n# Call\n`Store::open`을 호출하면 열린다\n# Han\n调用getUserName获取用户\n# Plain\nnothing here\n";
+
+    #[test]
+    fn an_identifier_written_against_cjk_text_is_found_by_its_words_and_whole() {
+        let mut s = store();
+        put_doc(&mut s, "docs/glued.md", GLUED);
+        assert_eq!(headings(&s, "user name"), ["Han", "Hangul"]);
+        assert_eq!(headings(&s, "store open"), ["Call"]);
+        assert_eq!(headings(&s, "getUserName"), ["Han", "Hangul"]);
+        assert_eq!(headings(&s, "获取"), ["Han"]);
+        assert_eq!(headings(&s, "호출"), ["Call", "Hangul"]);
+    }
+
+    #[test]
+    fn a_lone_cjk_character_finds_the_words_that_start_with_it() {
+        let mut s = store();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        assert_eq!(headings(&s, "东"), ["世界"]);
+    }
+
+    #[test]
+    fn decomposed_kana_is_found_by_the_same_decomposed_query() {
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "docs/nfd.md",
+            "# NFD\nこ\u{3099}みのひ\n# Other\nことのは\n",
+        );
+        assert_eq!(headings(&s, "こ\u{3099}み"), ["NFD"]);
+    }
 }

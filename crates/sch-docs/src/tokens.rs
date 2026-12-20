@@ -8,10 +8,14 @@
 //! vowel signs, Devanagari matras, Russian stress marks) stay inside their word; the query-side
 //! split here ([`crate::scripts::split_terms`] with marks kept) must agree with it.
 
-use crate::scripts::{Scripts, bigram_runs, split_terms};
+use crate::scripts::{Scripts, bigram_runs, script_units, split_terms};
+use std::collections::HashSet;
 
 /// Scripts turned into bigrams, for index text and queries alike.
 const BIGRAM_SCRIPTS: Scripts = Scripts::CjkThai;
+
+/// Most distinct bigram terms a query keeps, in query order (see [`query_terms`]).
+const MAX_SCRIPT_TERMS: usize = 64;
 
 /// Index text is cut here (before the bigram transform) so one huge section stays bounded.
 const MAX_INDEX_TEXT_BYTES: usize = crate::sections::MAX_SECTION_CHARS * 2;
@@ -49,12 +53,22 @@ pub fn expand_tokens(text: &str, ascii_only: bool) -> String {
     out
 }
 
-/// The text stored in the FTS table for a section: heading path and body, identifier-expanded,
-/// then CJK/Thai runs turned into bigrams.
+/// Bigram the script runs first, then expand identifiers. The bigram pass puts a space on both
+/// sides of each run, so an identifier written against CJK text (`getUserName을`, `调用Store::open`)
+/// becomes an all-ASCII token that the guard lets through.
+fn prepare(raw: &str) -> String {
+    expand_identifiers(&bigram_runs(raw, BIGRAM_SCRIPTS))
+}
+
+/// The text stored in the FTS table for a section: heading path and body, CJK/Thai runs turned
+/// into bigrams, then identifiers expanded. The input is cut at `MAX_INDEX_TEXT_BYTES` first, which
+/// bounds the transform's work; the output can be longer than the cut, by at most 3x (a 3-byte
+/// character becomes two characters and a space, an identifier gains its component words).
 pub fn index_text(heading_path: &str, text: &str) -> String {
-    let mut raw = expand_identifiers(heading_path);
+    let mut raw = String::with_capacity(heading_path.len() + 1 + text.len());
+    raw.push_str(heading_path);
     raw.push('\n');
-    raw.push_str(&expand_identifiers(text));
+    raw.push_str(text);
     if raw.len() > MAX_INDEX_TEXT_BYTES {
         let mut cut = MAX_INDEX_TEXT_BYTES;
         while !raw.is_char_boundary(cut) {
@@ -62,7 +76,7 @@ pub fn index_text(heading_path: &str, text: &str) -> String {
         }
         raw.truncate(cut);
     }
-    bigram_runs(&raw, BIGRAM_SCRIPTS)
+    prepare(&raw)
 }
 
 fn is_word_char(c: char) -> bool {
@@ -99,22 +113,36 @@ fn split_segment(segment: &str, words: &mut Vec<String>) {
     words.push(chars[start..].iter().collect::<String>().to_lowercase());
 }
 
-/// The terms of a free-text query: expanded, bigrammed where the text is Han/Kana/Hangul/Thai,
-/// split where the index tokenizer splits (combining marks stay inside words), lowercased,
-/// deduplicated, keeping only terms of at least `min_chars` characters.
+/// The terms of a free-text query: bigrammed where the text is Han/Kana/Hangul/Thai, identifiers
+/// expanded, split where the index tokenizer splits (combining marks stay inside words),
+/// lowercased, deduplicated, keeping only terms of at least `min_chars` characters. A query of
+/// those scripts yields one term per character, and every term costs the database a posting list
+/// (about 0.2 ms each on a 2,000-section index), so only the first `MAX_SCRIPT_TERMS` distinct
+/// script terms are kept, in query order. Other terms are not capped.
 pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
-    let prepared = bigram_runs(&expand_identifiers(text), BIGRAM_SCRIPTS);
-    for term in split_terms(&prepared, true) {
-        if term.chars().count() >= min_chars && !terms.contains(&term) {
-            terms.push(term);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut script_terms = 0;
+    for term in split_terms(&prepare(text), true) {
+        if term.chars().count() < min_chars || !seen.insert(term.clone()) {
+            continue;
         }
+        if script_units(&term).is_some() {
+            if script_terms == MAX_SCRIPT_TERMS {
+                continue;
+            }
+            script_terms += 1;
+        }
+        terms.push(term);
     }
     terms
 }
 
 /// An FTS5 MATCH expression OR-ing the quoted query terms; terms of at least `prefix_min_chars`
-/// characters (when given) also match as prefixes (`"term"*`). `None` when no term survives.
+/// characters (when given) also match as prefixes (`"term"*`). Terms made of CJK/Thai characters
+/// are the exception: the index holds them as tokens of at most two characters, so a bigram gets
+/// no star (it would only force a range scan) and a lone character always gets one, to reach the
+/// bigrams that start with it. `None` when no term survives.
 pub fn fts_match_query(
     text: &str,
     min_chars: usize,
@@ -128,7 +156,10 @@ pub fn fts_match_query(
         terms
             .iter()
             .map(|t| {
-                let star = prefix_min_chars.is_some_and(|m| t.chars().count() >= m);
+                let star = prefix_min_chars.is_some_and(|m| match script_units(t) {
+                    Some(units) => units == 1,
+                    None => t.chars().count() >= m,
+                });
                 format!("\"{t}\"{}", if star { "*" } else { "" })
             })
             .collect::<Vec<_>>()
@@ -184,11 +215,11 @@ mod tests {
             fts_match_query("doc_lines", 1, None).unwrap(),
             "\"doc\" OR \"lines\""
         );
-        assert_eq!(fts_match_query("검색", 1, Some(2)).unwrap(), "\"검색\"*");
+        assert_eq!(fts_match_query("검색", 1, Some(2)).unwrap(), "\"검색\"");
         assert_eq!(fts_match_query("\"*()", 1, None), None);
         assert_eq!(
             fts_match_query("a 검색", 1, Some(2)).unwrap(),
-            "\"a\" OR \"검색\"*"
+            "\"a\" OR \"검색\""
         );
     }
 
@@ -207,12 +238,11 @@ mod tests {
     fn cjk_runs_in_a_query_become_overlapping_bigram_terms() {
         assert_eq!(
             fts_match_query("东京是日本", 1, Some(2)).unwrap(),
-            "\"东京\"* OR \"京是\"* OR \"是日\"* OR \"日本\"*"
+            "\"东京\" OR \"京是\" OR \"是日\" OR \"日本\""
         );
-        assert_eq!(fts_match_query("东", 1, Some(2)).unwrap(), "\"东\"");
         assert_eq!(
             fts_match_query("수도입니다", 1, Some(2)).unwrap(),
-            "\"수도\"* OR \"도입\"* OR \"입니\"* OR \"니다\"*"
+            "\"수도\" OR \"도입\" OR \"입니\" OR \"니다\""
         );
         assert_eq!(
             fts_match_query("日本のテキスト", 1, None).unwrap(),
@@ -248,5 +278,67 @@ mod tests {
         );
         let huge = "word ".repeat(crate::sections::MAX_SECTION_CHARS);
         assert!(index_text("h", &huge).len() <= crate::sections::MAX_SECTION_CHARS * 2);
+    }
+
+    #[test]
+    fn a_single_script_character_matches_as_a_prefix_but_a_bigram_does_not() {
+        // Index tokens of these scripts are at most two characters, so a star on a bigram only
+        // forces a range scan; a lone character must reach the bigrams that start with it.
+        assert_eq!(fts_match_query("东", 1, Some(2)).unwrap(), "\"东\"*");
+        assert_eq!(fts_match_query("ก", 1, Some(2)).unwrap(), "\"ก\"*");
+        assert_eq!(
+            fts_match_query("a 东 indexer", 1, Some(2)).unwrap(),
+            "\"a\" OR \"东\"* OR \"indexer\"*"
+        );
+        assert_eq!(fts_match_query("东", 1, None).unwrap(), "\"东\"");
+    }
+
+    #[test]
+    fn an_identifier_glued_to_cjk_text_still_yields_its_words() {
+        let hangul = index_text("", "`getUserName`을 호출");
+        assert!(hangul.contains("`getUserName` get user name"), "{hangul}");
+        let call = index_text("", "`Store::open`을 호출하면");
+        assert!(call.contains("`Store::open` store open"), "{call}");
+        let han = index_text("", "调用getUserName获取用户");
+        assert!(han.contains("getUserName get user name"), "{han}");
+        let terms = query_terms("getUserName을", 1);
+        assert_eq!(terms, ["getusername", "get", "user", "name", "을"]);
+    }
+
+    #[test]
+    fn the_ascii_guard_survives_bigramming_first() {
+        assert_eq!(index_text("", "КакДела 东京"), "КакДела 东京");
+        assert_eq!(index_text("", "naïveBayes"), "naïveBayes");
+    }
+
+    #[test]
+    fn at_most_64_script_terms_are_kept_in_query_order_and_dedup_is_linear() {
+        let han: String = (0..1000u32)
+            .map(|i| char::from_u32(0x4E00 + i).unwrap())
+            .collect();
+        let expr = fts_match_query(&han, 1, Some(2)).unwrap();
+        let terms: Vec<&str> = expr.split(" OR ").collect();
+        assert_eq!(terms.len(), MAX_SCRIPT_TERMS);
+        assert_eq!(terms[0], format!("\"{}\"", &han[..6]));
+        assert_eq!(terms[63], format!("\"{}\"", &han[63 * 3..63 * 3 + 6]));
+        // Latin terms are not capped.
+        let words: String = (0..100).map(|i| format!("word{i} ")).collect();
+        assert!(query_terms(&words, 1).len() > 100);
+        let long: String = (0..100_000u32)
+            .map(|i| char::from_u32(0x4E00 + i % 20_000).unwrap())
+            .collect();
+        let started = std::time::Instant::now();
+        assert_eq!(query_terms(&long, 1).len(), MAX_SCRIPT_TERMS);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn index_text_stays_within_its_documented_bound_for_three_byte_scripts() {
+        // Hangul is 3 bytes a character and becomes 2 characters and a space (7 bytes) per
+        // character, so the output is bounded by 3x the cut, not by the cut.
+        let hangul = "한".repeat(crate::sections::MAX_SECTION_CHARS * 2);
+        let out = index_text("h", &hangul);
+        assert!(out.len() > MAX_INDEX_TEXT_BYTES, "{}", out.len());
+        assert!(out.len() <= MAX_INDEX_TEXT_BYTES * 3, "{}", out.len());
     }
 }
