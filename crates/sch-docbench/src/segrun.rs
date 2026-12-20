@@ -259,7 +259,10 @@ pub fn title_queries(
 ) -> Result<usize> {
     use std::collections::BTreeMap;
     let dataset_dir = std::fs::canonicalize(dataset_dir)?;
-    if out.exists() && std::fs::canonicalize(out)? == dataset_dir {
+    // the output is created first so that it can be resolved: `T/x/..` and a symlink to `T` both
+    // name the dataset directory `T`, and neither exists as such before this call
+    std::fs::create_dir_all(out)?;
+    if std::fs::canonicalize(out)? == dataset_dir {
         bail!(
             "title_queries: the output is the same directory as the dataset ({}); it would overwrite its queries.tsv and qrels.tsv and replace its corpus.jsonl",
             dataset_dir.display()
@@ -283,7 +286,6 @@ pub fn title_queries(
         titles.swap(i, rng.below(i + 1));
     }
     titles.truncate(n);
-    std::fs::create_dir_all(out)?;
     let link = out.join("corpus.jsonl");
     let stale_link = match std::fs::symlink_metadata(&link) {
         Ok(m) if m.file_type().is_symlink() => true,
@@ -490,6 +492,62 @@ mod tests {
         assert_eq!(
             fs::read_to_string(out.path().join("corpus.jsonl")).unwrap(),
             "precious"
+        );
+    }
+
+    /// What `title_queries` could damage in a dataset directory: its query and qrel files and where
+    /// its corpus link points.
+    fn snapshot(dir: &Path) -> (String, String, PathBuf, String) {
+        (
+            fs::read_to_string(dir.join("queries.tsv")).unwrap(),
+            fs::read_to_string(dir.join("qrels.tsv")).unwrap(),
+            fs::read_link(dir.join("corpus.jsonl")).unwrap(),
+            fs::read_to_string(dir.join("corpus.jsonl")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn title_queries_refuses_an_output_that_reaches_the_dataset_through_a_missing_directory() {
+        // T is itself the output of an earlier run (its corpus.jsonl is a symlink); `T/x/..` is T
+        // spelled through a directory that does not exist yet
+        let (keep, ds) = tiny();
+        let t = tempfile::tempdir().unwrap();
+        title_queries(keep.path(), &ds, t.path(), 100, 7).unwrap();
+        let t_ds = Dataset::load(t.path()).unwrap();
+        let before = snapshot(t.path());
+        let out = t.path().join("x").join("..");
+        assert!(!t.path().join("x").exists());
+        let err = title_queries(t.path(), &t_ds, &out, 1, 8).unwrap_err();
+        assert!(err.to_string().contains("same directory"), "{err}");
+        assert_eq!(snapshot(t.path()), before);
+    }
+
+    #[test]
+    fn title_queries_refuses_an_output_that_is_a_symlink_to_the_dataset_directory() {
+        let (keep, ds) = tiny();
+        let holder = tempfile::tempdir().unwrap();
+        let link = holder.path().join("out");
+        std::os::unix::fs::symlink(keep.path(), &link).unwrap();
+        let before = (
+            fs::read_to_string(keep.path().join("queries.tsv")).unwrap(),
+            fs::read_to_string(keep.path().join("qrels.tsv")).unwrap(),
+            fs::read_to_string(keep.path().join("corpus.jsonl")).unwrap(),
+        );
+        let err = title_queries(keep.path(), &ds, &link, 100, 7).unwrap_err();
+        assert!(err.to_string().contains("same directory"), "{err}");
+        assert!(
+            fs::symlink_metadata(keep.path().join("corpus.jsonl"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            before,
+            (
+                fs::read_to_string(keep.path().join("queries.tsv")).unwrap(),
+                fs::read_to_string(keep.path().join("qrels.tsv")).unwrap(),
+                fs::read_to_string(keep.path().join("corpus.jsonl")).unwrap(),
+            )
         );
     }
 
