@@ -2120,6 +2120,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explore_without_a_working_link_table_still_shows_the_symbols() {
+        let (_dir, srv) = documented_server().await;
+        let with_docs = call_text(&srv, "explore", json!({"query":"alpha"})).await;
+        assert!(with_docs.contains("doc: docs/guide.md:2"), "{with_docs}");
+        srv.store
+            .lock()
+            .await
+            .connection()
+            .execute_batch("DROP TABLE doc_refs")
+            .unwrap();
+        let degraded = call_text(&srv, "explore", json!({"query":"alpha"})).await;
+        assert!(degraded.contains("function alpha #1"), "{degraded}");
+        assert!(!degraded.contains("doc: "), "{degraded}");
+        assert!(!degraded.contains("error"), "{degraded}");
+    }
+
+    #[tokio::test]
     async fn explore_marks_a_stale_documented_in_citation_like_the_doc_search() {
         let (_dir, srv) = documented_server().await;
         let out = call_text(&srv, "explore", json!({"query":"alpha"})).await;

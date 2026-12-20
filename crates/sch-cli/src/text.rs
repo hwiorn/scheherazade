@@ -354,6 +354,22 @@ fn layout(
     Layout { text, shown, cuts }
 }
 
+/// Whether every symbol renders in full inside `budget` without its citations: only then does
+/// `render_explore` show any `doc:` row, so a caller can skip looking them up when this is false.
+pub fn fits_whole(
+    query: &str,
+    symbols: &[ExploreSymbol],
+    total_matches: usize,
+    budget: usize,
+    preface: &str,
+) -> bool {
+    preface.len()
+        + layout(query, symbols, total_matches, usize::MAX, 0)
+            .text
+            .len()
+        <= budget
+}
+
 /// Render `explore`: the answer inside `budget` characters, with a banner on top when anything
 /// was left out. `preface` (the pending banner) counts against the budget.
 ///
@@ -720,6 +736,26 @@ mod tests {
         assert!(first_only.contains("doc: docs/guide.md:2"), "{first_only}");
         assert!(!first_only.contains("docs/guide.md:30"), "{first_only}");
         assert!(first_only.len() <= plain_len + 90);
+    }
+
+    #[test]
+    fn fits_whole_is_exactly_the_condition_for_showing_any_doc_row() {
+        let mut documented = sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}");
+        documented.docs = vec!["docs/guide.md:2 (Rendering)".into()];
+        let symbols = vec![documented];
+        let plain = render_explore("a", &symbols[..0], 0, usize::MAX, "").len();
+        let bare = vec![sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}")];
+        let need = render_explore("a", &bare, 1, usize::MAX, "P\n").len();
+        assert!(plain < need);
+        assert!(fits_whole("a", &symbols, 1, need, "P\n"));
+        assert!(!fits_whole("a", &symbols, 1, need - 1, "P\n"));
+        for budget in 0..need {
+            assert!(
+                !render_explore("a", &symbols, 1, budget, "P\n").contains("doc: "),
+                "{budget}"
+            );
+        }
+        assert!(render_explore("a", &symbols, 1, 20_000, "P\n").contains("doc: "));
     }
 
     #[test]

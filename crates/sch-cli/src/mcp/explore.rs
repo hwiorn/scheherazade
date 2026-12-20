@@ -374,7 +374,7 @@ impl McpServer {
                         .collect(),
                 ),
                 unlinked,
-                docs: documented_in(&store, s.id)?,
+                docs: Vec::new(),
                 impact_symbols: affected.len(),
                 impact_files: impact_files.len(),
             });
@@ -389,6 +389,17 @@ impl McpServer {
             "{}{workspace_notes}{route_text}",
             text::pending_banner(&freshness).unwrap_or_default()
         );
+        if text::fits_whole(query, &symbols, matches.len(), opts.budget, &preface) {
+            let ids: Vec<i64> = symbols.iter().map(|s| s.id).collect();
+            match documented_in(&store, &ids) {
+                Ok(rows) => {
+                    for (symbol, docs) in symbols.iter_mut().zip(rows) {
+                        symbol.docs = docs;
+                    }
+                }
+                Err(e) => tracing::warn!("explore: the documented-in rows failed: {e:#}"),
+            }
+        }
         let rendered = text::render_explore(query, &symbols, matches.len(), opts.budget, &preface);
         Ok(Value::String(rendered))
     }

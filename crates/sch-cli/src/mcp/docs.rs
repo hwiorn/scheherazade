@@ -118,15 +118,28 @@ fn stale_marker(reasons: &[String]) -> String {
 /// Citations of one symbol that `explore` lists under it.
 pub(super) const DOCUMENTED_IN_SHOWN: usize = 3;
 
-/// `path:line (heading path)` of the sections that cite `symbol_id`, best evidence first, each
-/// with the stale marker `search_documents` uses. `line` is the line of the mention itself.
-pub(super) fn documented_in(store: &Store, symbol_id: i64) -> Result<Vec<String>> {
-    let cites = store.docs_for_symbol(symbol_id, DOCUMENTED_IN_SHOWN)?;
-    let ids: Vec<i64> = cites.iter().map(|c| c.section.section_id).collect();
-    let stale = store.doc_stale_reasons(&ids)?;
+/// For each of `symbol_ids`, in order: `path:line (heading path)` of the sections that cite it,
+/// best evidence first, each with the stale marker `search_documents` uses. `line` is the line of
+/// the mention itself. One stale lookup serves all the symbols, because it loads the file table.
+pub(super) fn documented_in(store: &Store, symbol_ids: &[i64]) -> Result<Vec<Vec<String>>> {
+    let mut cites = Vec::with_capacity(symbol_ids.len());
+    for &id in symbol_ids {
+        cites.push(store.docs_for_symbol(id, DOCUMENTED_IN_SHOWN)?);
+    }
+    let section_ids: Vec<i64> = cites
+        .iter()
+        .flatten()
+        .map(|c| c.section.section_id)
+        .collect();
+    let stale = store.doc_stale_reasons(&section_ids)?;
     Ok(cites
         .iter()
-        .map(|c| c.display(stale.get(&c.section.section_id).map_or(&[], Vec::as_slice)))
+        .map(|per_symbol| {
+            per_symbol
+                .iter()
+                .map(|c| c.display(stale.get(&c.section.section_id).map_or(&[], Vec::as_slice)))
+                .collect()
+        })
         .collect())
 }
 
@@ -870,6 +883,49 @@ mod tests {
             banner, NO_MATCH_LINE,
             "the pending banner counts against the budget"
         );
+    }
+
+    #[test]
+    fn documented_in_lists_each_symbols_citations_in_order_with_one_stale_lookup() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut items = code("src/widget.rs", "Widget", "struct", 7);
+        items
+            .symbols
+            .extend(code("src/widget.rs", "Gadget", "struct", 30).symbols);
+        s.commit_file_batch(
+            &[items],
+            &[
+                doc("a.md", "# A\nThe `src/widget.rs::Widget` here.\n"),
+                doc(
+                    "b.md",
+                    "# B\n`src/widget.rs::Widget` and `src/widget.rs::Gone`.\n",
+                ),
+                doc("c.md", "# C\nOnly `src/widget.rs::Gadget`.\n"),
+            ],
+            "",
+        )
+        .unwrap();
+        s.resolve_doc_refs().unwrap();
+        let id = |name: &str| -> i64 {
+            s.connection()
+                .query_row("SELECT id FROM symbols WHERE name = ?1", [name], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let rows = documented_in(&s, &[id("Widget"), 999_999, id("Gadget")]).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    "a.md:2 (A)".to_string(),
+                    "b.md:2 (B) (stale: cites Gone)".to_string()
+                ],
+                vec![],
+                vec!["c.md:2 (C)".to_string()],
+            ]
+        );
+        assert!(documented_in(&s, &[]).unwrap().is_empty());
     }
 
     #[test]
