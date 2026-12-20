@@ -305,6 +305,10 @@ pub mod lindera_arm {
     pub struct Lindera {
         seg: Segmenter,
         out: Out,
+        /// The dictionary this arm loaded, named in its warning.
+        uri: String,
+        /// Whether this arm already logged a segmentation failure.
+        warned: AtomicBool,
     }
 
     impl Lindera {
@@ -325,6 +329,8 @@ pub mod lindera_arm {
             Ok(Self {
                 seg: Segmenter::new(mode, dictionary, None),
                 out,
+                uri,
+                warned: AtomicBool::new(false),
             })
         }
     }
@@ -373,10 +379,10 @@ pub mod lindera_arm {
             let mut tokens = match self.seg.segment(Cow::Borrowed(run)) {
                 Ok(tokens) => tokens,
                 Err(e) => {
-                    static WARNED: AtomicBool = AtomicBool::new(false);
-                    if !WARNED.swap(true, Ordering::Relaxed) {
+                    if !self.warned.swap(true, Ordering::Relaxed) {
                         eprintln!(
-                            "lindera: segmentation failed ({e}); such a piece is kept as one word (this is logged once)"
+                            "lindera {}: segmentation failed ({e}); such a piece is kept as one word (this is logged once per arm)",
+                            self.uri
                         );
                     }
                     return vec![run.to_string()];
