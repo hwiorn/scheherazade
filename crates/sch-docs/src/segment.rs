@@ -15,7 +15,7 @@
 //! design (`segment-eval` branch, `arms.rs`, `Arm::run_text`).
 
 use crate::scripts::{Scripts, bigram_runs, run_pattern, unit_pattern};
-use icu_segmenter::{WordSegmenter, options::WordBreakOptions};
+use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed, options::WordBreakOptions};
 use regex::Regex;
 use std::cell::OnceCell;
 use std::fmt::Display;
@@ -119,6 +119,16 @@ fn words_with<'a, E: Display>(
         return Vec::new();
     };
     let segmenter = segmenter.as_borrowed();
+    script_pieces(run)
+        .into_iter()
+        .filter(|(class, _)| *class != Class::Hangul)
+        .flat_map(|(_, piece)| all_segments(&segmenter, piece))
+        .filter(|w| is_word(w))
+        .collect()
+}
+
+/// `run` cut into pieces of one script class, each with its text.
+fn script_pieces(run: &str) -> Vec<(Class, &str)> {
     let mut pieces: Vec<(Class, usize, usize)> = Vec::new();
     for unit in unit_pattern(Scripts::CjkThai).find_iter(run) {
         let class = class_of(unit.as_str());
@@ -127,20 +137,29 @@ fn words_with<'a, E: Display>(
             _ => pieces.push((class, unit.start(), unit.end())),
         }
     }
-    let mut words = Vec::new();
-    for (class, start, end) in pieces {
-        if class == Class::Hangul {
-            continue;
-        }
-        let piece = &run[start..end];
-        let cuts: Vec<usize> = segmenter.segment_str(piece).collect();
-        words.extend(
-            cuts.windows(2)
-                .filter_map(|w| piece.get(w[0]..w[1]))
-                .filter(|w| is_word(w)),
-        );
-    }
-    words
+    pieces
+        .into_iter()
+        .map(|(class, start, end)| (class, &run[start..end]))
+        .collect()
+}
+
+/// Every segment `segmenter` cuts `piece` into, words and punctuation alike, in order. The
+/// segmenter reports byte offsets; `get` returns `None` for one that is not on a character
+/// boundary instead of panicking (`panic = "abort"` in release), and the segments then no longer
+/// add up to `piece`, which the tests check.
+fn all_segments<'a>(segmenter: &WordSegmenterBorrowed<'_>, piece: &'a str) -> Vec<&'a str> {
+    let cuts: Vec<usize> = segmenter.segment_str(piece).collect();
+    cuts.windows(2)
+        .filter_map(|w| piece.get(w[0]..w[1]))
+        .collect()
+}
+
+/// The ICU words of every Han/Kana/Thai/Hangul run of `text`, in text order, found lazily so a
+/// caller that stops early does not segment the rest.
+pub fn run_words(text: &str) -> impl Iterator<Item = &str> {
+    run_pattern(Scripts::CjkThai)
+        .find_iter(text)
+        .flat_map(|run| segment_words(run.as_str()))
 }
 
 /// `text` with each Han/Kana/Thai/Hangul run replaced by its bigrams (exactly what
@@ -253,6 +272,9 @@ mod tests {
             "Tokyoは日本のgetUserNameです。ภาษาไทยabc한국어".to_string(),
             "😀".repeat(1000),
             "ー日ーｰ本".to_string(),
+            "\u{0E31}".to_string(),
+            "กุุุ".to_string(),
+            "สวัสดี\u{0E31}\u{0E31}\u{0E48}\u{0E49}ก".to_string(),
         ]
     }
 
@@ -263,6 +285,23 @@ mod tests {
             assert_eq!(first, segment_words(&input), "{}", input.len().min(40));
             let kept: usize = first.iter().map(|w| w.len()).sum();
             assert!(kept <= input.len());
+        }
+    }
+
+    #[test]
+    fn the_segments_of_every_piece_add_up_to_the_piece() {
+        // That is the character-boundary claim: a cut inside a character would make `get`
+        // return None and the concatenation fall short.
+        let segmenter = WordSegmenter::try_new_auto(WordBreakOptions::default()).unwrap();
+        let segmenter = segmenter.as_borrowed();
+        for input in odd_inputs() {
+            let runs = run_pattern(Scripts::CjkThai).find_iter(&input);
+            for run in runs {
+                for (_, piece) in script_pieces(run.as_str()) {
+                    let segments = all_segments(&segmenter, piece);
+                    assert_eq!(segments.concat(), piece, "{piece:?}");
+                }
+            }
         }
     }
 

@@ -10,10 +10,11 @@
 //! split here ([`crate::scripts::split_terms`] with marks kept) must agree with it.
 
 use crate::scripts::{Scripts, bigram_runs, script_units, split_terms};
-use crate::segment::bigram_and_word_runs;
+use crate::segment::{bigram_and_word_runs, run_words};
 use std::collections::HashSet;
 
-/// Most distinct script terms (bigrams and words) a query keeps, in query order (see [`query_terms`]).
+/// Most distinct bigram terms, and separately most ICU word terms, a query keeps, in query
+/// order (see [`query_terms`]).
 const MAX_SCRIPT_TERMS: usize = 64;
 
 /// Index text is cut here (before the bigram transform) so one huge section stays bounded.
@@ -137,16 +138,32 @@ fn split_segment(segment: &str, words: &mut Vec<String>) {
 /// (combining marks stay inside words), lowercased, deduplicated, keeping only terms of at least
 /// `min_chars` characters. A query of those scripts yields one term per character, and every term
 /// costs the database a posting list (about 0.2 ms each on a 2,000-section index), so only the
-/// first `MAX_SCRIPT_TERMS` distinct script terms (bigrams and words together) are kept, in query
-/// order. Other terms are not capped.
+/// first `MAX_SCRIPT_TERMS` distinct bigram terms are kept, in query order, exactly as
+/// [`coverage_terms`]; the ICU words follow them under a cap of their own, so a query's words can
+/// never push out the bigrams of a later run. Other terms are not capped.
 pub fn query_terms(text: &str, min_chars: usize) -> Vec<String> {
-    distinct_terms(&prepare(text), min_chars)
+    let mut terms = coverage_terms(text, min_chars);
+    let mut seen: HashSet<String> = terms.iter().cloned().collect();
+    let mut word_terms = 0;
+    'words: for word in run_words(text) {
+        for term in split_terms(word, true) {
+            if word_terms == MAX_SCRIPT_TERMS {
+                break 'words;
+            }
+            if term.chars().count() < min_chars || !seen.insert(term.clone()) {
+                continue;
+            }
+            word_terms += 1;
+            terms.push(term);
+        }
+    }
+    terms
 }
 
-/// [`query_terms`] without the ICU words: the identifiers and the bigrams only. For a caller that
-/// checks a query against a text by characters (the `explore` document fallback counts the
-/// terms found in a section), where a word repeats evidence its bigrams already give and a
-/// one-character word, a Chinese particle such as `是`, would count as a match of its own.
+/// The bigram and identifier terms of `text` ([`query_terms`] without the ICU words). For a
+/// caller that checks a query against a text by characters (the `explore` document fallback
+/// counts the terms found in a section), where a word repeats evidence its bigrams already give
+/// and a one-character word, a Chinese particle such as `是`, would count as a match of its own.
 pub fn coverage_terms(text: &str, min_chars: usize) -> Vec<String> {
     distinct_terms(
         &expand_identifiers(&bigram_runs(text, Scripts::CjkThai)),
@@ -457,15 +474,18 @@ mod tests {
     }
 
     #[test]
-    fn at_most_64_script_terms_are_kept_in_query_order_and_dedup_is_linear() {
+    fn at_most_64_bigrams_and_64_words_are_kept_in_query_order_and_dedup_is_linear() {
         let han: String = (0..1000u32)
             .map(|i| char::from_u32(0x4E00 + i).unwrap())
             .collect();
         let expr = fts_match_query(&han, 1, Some(2)).unwrap();
         let terms: Vec<&str> = expr.split(" OR ").collect();
-        assert_eq!(terms.len(), MAX_SCRIPT_TERMS);
+        // The first MAX_SCRIPT_TERMS are the bigrams of the run, in order (as in 0.6.0); the words
+        // come after them under a cap of their own.
         assert_eq!(terms[0], format!("\"{}\"", &han[..6]));
         assert_eq!(terms[63], format!("\"{}\"", &han[63 * 3..63 * 3 + 6]));
+        assert!(terms.len() > MAX_SCRIPT_TERMS, "words follow the bigrams");
+        assert!(terms.len() <= 2 * MAX_SCRIPT_TERMS, "{}", terms.len());
         // Latin terms are not capped.
         let words: String = (0..100).map(|i| format!("word{i} ")).collect();
         assert!(query_terms(&words, 1).len() > 100);
@@ -473,8 +493,34 @@ mod tests {
             .map(|i| char::from_u32(0x4E00 + i % 20_000).unwrap())
             .collect();
         let started = std::time::Instant::now();
-        assert_eq!(query_terms(&long, 1).len(), MAX_SCRIPT_TERMS);
+        let n = query_terms(&long, 1).len();
+        assert!(
+            (MAX_SCRIPT_TERMS..=2 * MAX_SCRIPT_TERMS).contains(&n),
+            "{n}"
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_later_run_keeps_its_bigrams_when_an_earlier_run_has_many_words() {
+        // 45 distinct Han characters: 44 bigrams and about 45 words. The cap used to be shared,
+        // so the words of this run used up the budget and every term of the next run was lost;
+        // 0.6.0 kept its four bigrams.
+        let sentence: String = (0..45u32)
+            .map(|i| char::from_u32(0x4E00 + i * 7).unwrap())
+            .collect();
+        let query = format!("{sentence} \u{6771}\u{4EAC}\u{30BF}\u{30EF}\u{30FC}");
+        let terms = query_terms(&query, 1);
+        for bigram in [
+            "\u{6771}\u{4EAC}",
+            "\u{4EAC}\u{30BF}",
+            "\u{30BF}\u{30EF}",
+            "\u{30EF}\u{30FC}",
+        ] {
+            assert!(terms.contains(&bigram.to_string()), "{bigram}: {terms:?}");
+        }
+        let kept = coverage_terms(&query, 1);
+        assert!(kept.iter().all(|t| terms.contains(t)), "every bigram stays");
     }
 
     #[test]
