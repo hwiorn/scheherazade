@@ -338,9 +338,10 @@ impl Store {
     }
 
     /// `CREATE ... IF NOT EXISTS` never changes the tokenizer of a table that exists, so an index
-    /// built by an older binary keeps `unicode61` without combining marks, and an older binary that
-    /// converts a newer index writes its rows into the new table without bigrams. Either way the
-    /// table is dropped and refilled from `doc_sections` in one write transaction: a failure
+    /// built by an older binary keeps `unicode61` without combining marks, and a binary of
+    /// extraction policy 11 (0.5.x) that converts a newer index writes its rows into the new table
+    /// without bigrams. Either way (and for any other stamp, such as the one a 0.6.0 index has)
+    /// the table is dropped and refilled from `doc_sections` in one write transaction: a failure
     /// leaves the old table untouched (all or nothing, no partial state to resume), a finished run
     /// leaves the new one, and the recheck inside the transaction makes two processes opening the
     /// index at once rebuild it once. Searches work from the moment this returns; the
