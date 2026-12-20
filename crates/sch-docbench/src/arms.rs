@@ -4,12 +4,13 @@
 //! into the same kind of text, with ONE function (`prepare`) so segmentation is identical at index
 //! and at query time. Two shapes exist:
 //!
-//! * `Runs`: the shipped identifier expansion (`expand_tokens(.., ascii_only = true)`) runs first,
-//!   then every maximal run of Han/Kana/Hangul/Thai is cut into classes (ideographic+kana, Hangul,
-//!   Thai). A run piece whose class the segmenter targets becomes the segmenter's words (plus the
-//!   shipped bigrams of the same piece when `union_bigrams`); every other piece goes through the
-//!   real `sch_docs::scripts::bigram_runs`, so languages and scripts an arm does not target keep
-//!   exactly the baseline text.
+//! * `Runs`: every maximal run of Han/Kana/Hangul/Thai is cut into classes (ideographic+kana,
+//!   Hangul, Thai). A run piece whose class the segmenter targets becomes the segmenter's words
+//!   (plus the shipped bigrams of the same piece when `union_bigrams`); every other piece goes
+//!   through the real `sch_docs::scripts::bigram_runs`, so languages and scripts an arm does not
+//!   target keep exactly the baseline text. The shipped identifier expansion
+//!   (`expand_identifiers`) runs after the segmentation, so an identifier glued to CJK text still
+//!   splits.
 //! * `Text`: a whole-text analyzer (charabia) whose lemma tokens replace the text for every
 //!   language, normalisation included.
 
@@ -145,17 +146,16 @@ impl Arm {
                 segs,
                 union_bigrams,
             } => {
-                let expanded = text;
-                let mut out = String::with_capacity(expanded.len() * 2);
+                let mut out = String::with_capacity(text.len() * 2);
                 let mut last = 0;
-                for m in run_pattern().find_iter(expanded) {
-                    out.push_str(&expanded[last..m.start()]);
+                for m in run_pattern().find_iter(text) {
+                    out.push_str(&text[last..m.start()]);
                     out.push(' ');
-                    out.push_str(&Self::run_text(segs, *union_bigrams, m.as_str(), expanded));
+                    out.push_str(&Self::run_text(segs, *union_bigrams, m.as_str(), text));
                     out.push(' ');
                     last = m.end();
                 }
-                out.push_str(&expanded[last..]);
+                out.push_str(&text[last..]);
                 expand_identifiers(&out)
             }
             Kind::Text { .. } => unreachable!("prepare_runs is for the run-based kinds"),
@@ -289,7 +289,7 @@ pub mod lindera_arm {
     use lindera::mode::{Mode, Penalty};
     use lindera::segmenter::Segmenter;
     use std::borrow::Cow;
-
+    use std::sync::atomic::{AtomicBool, Ordering};
     /// What a token contributes to the index.
     #[derive(Clone, Copy, Debug)]
     pub enum Out {
@@ -370,8 +370,17 @@ pub mod lindera_arm {
 
     impl RunWords for Lindera {
         fn words(&self, run: &str, _ctx: &str) -> Vec<String> {
-            let Ok(mut tokens) = self.seg.segment(Cow::Borrowed(run)) else {
-                return vec![run.to_string()];
+            let mut tokens = match self.seg.segment(Cow::Borrowed(run)) {
+                Ok(tokens) => tokens,
+                Err(e) => {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "lindera: segmentation failed ({e}); such a piece is kept as one word (this is logged once)"
+                        );
+                    }
+                    return vec![run.to_string()];
+                }
             };
             let mut out = Vec::new();
             for t in tokens.iter_mut() {
@@ -436,7 +445,8 @@ pub enum Rule {
     /// Kana anywhere in the text (passage or query) means Japanese.
     KanaInText,
     /// `whatlang` over the whole text, restricted to Mandarin and Japanese (the detector charabia
-    /// uses).
+    /// uses). Only built with the `charabia-core` feature, which brings `whatlang`.
+    #[cfg(feature = "charabia-core")]
     Detect,
 }
 
@@ -466,8 +476,6 @@ impl Dispatch {
                     .detect_lang(ctx)
                     == Some(whatlang::Lang::Jpn)
             }
-            #[cfg(not(feature = "charabia-core"))]
-            Rule::Detect => has_kana(ctx),
         }
     }
 }
@@ -493,11 +501,25 @@ fn ideo_seg(arm: &Arm) -> Result<Rc<dyn RunWords>, String> {
     }
 }
 
-/// Split `name(a|b)` into `("name", ["a", "b"])`.
+/// Split `name(a|b)` into `("name", ["a", "b"])`. A `|` inside a nested call belongs to that call:
+/// `multi(disp-kana-run(a|b)|c)` has the two arguments `disp-kana-run(a|b)` and `c`.
 fn call(name: &str) -> Option<(&str, Vec<&str>)> {
     let open = name.find('(')?;
     let inner = name[open + 1..].strip_suffix(')')?;
-    Some((&name[..open], inner.split('|').collect()))
+    let (mut args, mut depth, mut from) = (Vec::new(), 0usize, 0);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                args.push(&inner[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[from..]);
+    Some((&name[..open], args))
 }
 
 /// Build an arm by name. Names: `S2`; `icu-auto|icu-dict|icu-lstm`; `jieba-cut|jieba-search`;
@@ -547,7 +569,13 @@ pub fn build_arm(name: &str) -> Result<Arm, String> {
                 let rule = match rule {
                     "disp-kana-run" => Rule::KanaInRun,
                     "disp-kana-text" => Rule::KanaInText,
-                    _ => Rule::Detect,
+                    #[cfg(feature = "charabia-core")]
+                    "disp-detect" => Rule::Detect,
+                    other => {
+                        return Err(format!(
+                            "{name}: {other} needs the charabia-core cargo feature (whatlang language detection)"
+                        ));
+                    }
                 };
                 shared(
                     Rc::new(Dispatch {
@@ -568,6 +596,11 @@ pub fn build_arm(name: &str) -> Result<Arm, String> {
     let kind: Kind = match base {
         "S2" if !union_bigrams => Kind::Baseline,
         "S2ship" if !union_bigrams => Kind::Ship,
+        "S2" | "S2ship" => {
+            return Err(format!(
+                "arm {name}: +bi adds the shipped bigrams to a segmenter arm, and {base} already is the bigram text"
+            ));
+        }
         #[cfg(feature = "icu")]
         "icu-auto" => runs(Box::new(icu::Icu::auto()), &[Class::Ideo, Class::Thai]),
         #[cfg(feature = "icu")]
@@ -591,6 +624,12 @@ pub fn build_arm(name: &str) -> Result<Arm, String> {
             tok: Box::new(charabia_arm::Charabia),
             expand_first: true,
         },
+        #[cfg(feature = "charabia-core")]
+        "charabia" | "charabia-exp" => {
+            return Err(format!(
+                "arm {name}: +bi does not apply to charabia, which replaces the whole text instead of cutting runs"
+            ));
+        }
         other => {
             return lindera_kind(other, union_bigrams).map(|kind| Arm {
                 name: name.to_string(),
@@ -700,26 +739,55 @@ pub fn available_arm_names() -> Vec<&'static str> {
     #[cfg(feature = "lindera-jieba")]
     v.extend(["lindera-jieba"]);
     #[cfg(feature = "lindera-fs")]
-    v.extend([
-        "lindera-ipadic",
-        "lindera-ipadic-search",
-        "lindera-ipadic-base",
-        "lindera-ipadic-neologd",
-        "lindera-unidic",
-        "lindera-unidic-search",
-        "lindera-unidic-base",
-        "lindera-unidic-cwj",
-        "lindera-unidic-csj",
-        "lindera-jumandic",
-        "lindera-sudachidict",
-        "lindera-ko-dic",
-        "lindera-ko-nori",
-        "lindera-cc-cedict",
-        "lindera-jieba",
-    ]);
+    v.extend(lindera_fs_arms(
+        std::env::var_os("SEGEVAL_DICT_DIR")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    ));
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// The arms `lindera-fs` can run: those whose dictionary directory `<root>/lindera-<dict>` exists,
+/// where `root` is `SEGEVAL_DICT_DIR`. Without a root there are none, because an arm listed
+/// without its dictionary cannot be built.
+#[cfg(feature = "lindera-fs")]
+fn lindera_fs_arms(root: Option<&std::path::Path>) -> Vec<&'static str> {
+    const BY_DICTIONARY: &[(&str, &[&str])] = &[
+        (
+            "ipadic",
+            &[
+                "lindera-ipadic",
+                "lindera-ipadic-search",
+                "lindera-ipadic-base",
+            ],
+        ),
+        ("ipadic-neologd", &["lindera-ipadic-neologd"]),
+        (
+            "unidic",
+            &[
+                "lindera-unidic",
+                "lindera-unidic-search",
+                "lindera-unidic-base",
+            ],
+        ),
+        ("unidic-cwj", &["lindera-unidic-cwj"]),
+        ("unidic-csj", &["lindera-unidic-csj"]),
+        ("jumandic", &["lindera-jumandic"]),
+        ("sudachidict", &["lindera-sudachidict"]),
+        ("ko-dic", &["lindera-ko-dic", "lindera-ko-nori"]),
+        ("cc-cedict", &["lindera-cc-cedict"]),
+        ("jieba", &["lindera-jieba"]),
+    ];
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    BY_DICTIONARY
+        .iter()
+        .filter(|(dict, _)| root.join(format!("lindera-{dict}")).is_dir())
+        .flat_map(|(_, arms)| arms.iter().copied())
+        .collect()
 }
 
 #[cfg(test)]
@@ -908,6 +976,10 @@ mod tests {
 
     #[test]
     fn no_arm_panics_and_every_arm_is_deterministic_on_multibyte_edge_cases() {
+        #[cfg(feature = "lindera-fs")]
+        if std::env::var_os("SEGEVAL_DICT_DIR").is_none() {
+            eprintln!("lindera-fs arms skipped: SEGEVAL_DICT_DIR is not set");
+        }
         for name in available_arm_names() {
             let arm = build_arm(name).unwrap_or_else(|e| panic!("{name}: {e}"));
             for input in edge_inputs() {
@@ -922,6 +994,86 @@ mod tests {
                 assert_eq!(arm.query_terms(&input), arm.query_terms(&input), "{name}");
             }
         }
+    }
+
+    fn build_error(name: &str) -> String {
+        match build_arm(name) {
+            Err(e) => e,
+            Ok(_) => panic!("{name} was built but must be refused"),
+        }
+    }
+
+    #[test]
+    fn a_dispatch_inside_multi_keeps_its_own_pipe_separated_arguments() {
+        assert_eq!(
+            call("multi(disp-kana-run(x|y)|z)"),
+            Some(("multi", vec!["disp-kana-run(x|y)", "z"]))
+        );
+        assert_eq!(
+            call("disp-kana-run(x|y)"),
+            Some(("disp-kana-run", vec!["x", "y"]))
+        );
+    }
+
+    #[test]
+    fn plus_bi_on_the_bigram_baseline_says_what_is_wrong_not_that_a_feature_is_missing() {
+        for name in ["S2+bi", "S2ship+bi"] {
+            let err = build_error(name);
+            assert!(
+                err.contains("already") && !err.contains("not built into this binary"),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "charabia-core"))]
+    #[test]
+    fn language_detection_dispatch_is_refused_without_the_charabia_feature() {
+        let err = build_error("disp-detect(S2|S2)");
+        assert!(err.contains("charabia-core"), "{err}");
+    }
+
+    #[cfg(all(feature = "jieba", not(feature = "charabia-core")))]
+    #[test]
+    fn language_detection_dispatch_over_real_arms_is_refused_not_turned_into_kana_detection() {
+        let err = build_error("disp-detect(jieba-cut|jieba-search)");
+        assert!(err.contains("charabia-core"), "{err}");
+    }
+
+    #[cfg(feature = "charabia-core")]
+    #[test]
+    fn plus_bi_on_charabia_is_refused_because_it_replaces_the_whole_text() {
+        for name in ["charabia+bi", "charabia-exp+bi"] {
+            let err = build_error(name);
+            assert!(err.contains("does not apply"), "{name}: {err}");
+        }
+    }
+
+    #[cfg(feature = "lindera-fs")]
+    #[test]
+    fn lindera_fs_lists_only_the_arms_whose_dictionary_directory_exists() {
+        assert!(lindera_fs_arms(None).is_empty());
+        let root = tempfile::tempdir().unwrap();
+        assert!(lindera_fs_arms(Some(root.path())).is_empty());
+        std::fs::create_dir(root.path().join("lindera-ko-dic")).unwrap();
+        std::fs::create_dir(root.path().join("lindera-ipadic")).unwrap();
+        std::fs::write(
+            root.path().join("lindera-jieba"),
+            "a file, not a dictionary",
+        )
+        .unwrap();
+        let mut listed = lindera_fs_arms(Some(root.path()));
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            [
+                "lindera-ipadic",
+                "lindera-ipadic-base",
+                "lindera-ipadic-search",
+                "lindera-ko-dic",
+                "lindera-ko-nori"
+            ]
+        );
     }
 
     #[cfg(feature = "jieba")]
