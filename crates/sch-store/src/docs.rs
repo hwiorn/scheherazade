@@ -898,4 +898,15 @@ mod tests {
             s.doc_section_count().unwrap() + 1
         );
     }
+
+    #[test]
+    fn a_devanagari_word_is_one_token_so_its_adjacent_fragments_do_not_match() {
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "docs/hi.md",
+            "# Word\nनमस्ते दुनिया\n# Fragments\nनमस त दुनिया\n",
+        );
+        assert_eq!(headings(&s, "नमस्ते"), ["Word"]);
+    }
 }
