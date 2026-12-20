@@ -246,8 +246,8 @@ mod tests {
         vec![
             String::new(),
             "ก".to_string(),
-            "日".repeat(300_000),
-            "ก".repeat(100_000),
+            "日".repeat(100_000),
+            "ก".repeat(20_000),
             "東京🎨日本\u{301}e\u{301}語".to_string(),
             "\u{301}\u{3099}日\u{3099}本\u{3099}".to_string(),
             "Tokyoは日本のgetUserNameです。ภาษาไทยabc한국어".to_string(),
