@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use sch_docs::tokens::expand_identifiers;
+use sch_docs::tokens::expand_tokens;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tok {
@@ -46,7 +46,7 @@ impl Index {
         ))?;
         for (id, heading, body) in rows {
             let (h, b) = if variant.expand {
-                (expand_identifiers(heading), expand_identifiers(body))
+                (expand_tokens(heading, false), expand_tokens(body, false))
             } else {
                 (heading.clone(), body.clone())
             };
@@ -108,7 +108,7 @@ fn frozen_whole_word_match_query(
     prefix_min_chars: Option<usize>,
 ) -> Option<String> {
     let mut terms: Vec<String> = Vec::new();
-    for raw in expand_identifiers(text).split(|c: char| !c.is_alphanumeric()) {
+    for raw in expand_tokens(text, false).split(|c: char| !c.is_alphanumeric()) {
         let term = raw.to_lowercase();
         if term.chars().count() >= min_chars && !terms.contains(&term) {
             terms.push(term);
