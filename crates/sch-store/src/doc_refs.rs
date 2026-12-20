@@ -11,6 +11,11 @@
 //!   function (`token`, `raw`) needs the section chain to cite its defining file or another
 //!   symbol of that file.
 //!
+//! One deliberate departure: Graphify links every bare class mention without evidence. An
+//! independent audit of this index's links found single-English-word class names (`Review`,
+//! `Down`, `Skill`) linked from bare mentions with a precision of 0.48 [0.30, 0.67] (n = 25), so
+//! those need the same section evidence as a prose-like function (`SINGLE_WORD_*` below).
+//!
 //! Mentions are stored raw and resolved here, because re-parsing a code file replaces its symbol
 //! ids; the resolution is recomputed whenever documents or code changed.
 
@@ -21,6 +26,12 @@ use std::collections::{HashMap, HashSet};
 
 pub const EXTRACTED: &str = "EXTRACTED";
 pub const INFERRED: &str = "INFERRED";
+/// Meta key and value recording which link rules produced the stored `doc_refs`. The links are a
+/// pure function of the stored mentions and symbols, so a change of rule recomputes them in one
+/// pass without parsing any file again. "1": the Graphify port; "2": a bare single-word class
+/// also needs section evidence.
+pub const DOC_REF_RULE_KEY: &str = "doc_ref_rule_version";
+pub const DOC_REF_RULE_VERSION: &str = "2";
 const EXTRACTED_CONFIDENCE: f64 = 1.0;
 const INFERRED_CONFIDENCE: f64 = 0.95;
 
@@ -194,6 +205,24 @@ const NON_CALLABLE_KINDS: &[&str] = &[
     "namespace",
 ];
 const CLASS_LIKE_KINDS: &[&str] = &["class", "struct", "enum", "trait", "interface", "type"];
+
+/// A single capitalised English word (`Review`, `Down`, `Skill`) is also ordinary prose or a UI
+/// key name. The bounds are the population of the independent link audit (`^[A-Z][a-z]{2,11}$`).
+const SINGLE_WORD_MIN_CHARS: usize = 3;
+const SINGLE_WORD_MAX_CHARS: usize = 12;
+/// Another symbol of the target's file counts as section evidence only from this many characters
+/// on. Tuned on the audit's 25 labelled single-word pairs, after seeing the labels: with 5, 9 of
+/// the 13 wrong links went and 1 of the 12 right ones; shorter neighbours (`run`, `new`) are
+/// prose as often as identifiers. Treat it as a parameter, not a derived constant.
+const EVIDENCE_SYMBOL_MIN_CHARS: usize = 5;
+
+fn is_single_english_word(name: &str) -> bool {
+    let mut chars = name.chars();
+    let len = name.chars().count();
+    (SINGLE_WORD_MIN_CHARS..=SINGLE_WORD_MAX_CHARS).contains(&len)
+        && chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        && chars.all(|c| c.is_ascii_lowercase())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocRefStats {
@@ -910,12 +939,17 @@ fn compute(rs: &mut Resolver) -> Result<(RefMap, LinkTargets, usize)> {
     // functions are held for the section-evidence passes.
     let mut methods: Vec<(&Mention, Sym, Sym)> = Vec::new();
     let mut functions: Vec<(&Mention, Sym)> = Vec::new();
+    let mut single_words: Vec<(&Mention, Sym)> = Vec::new();
     for m in bare {
         let Some(t) = rs.bare_target(&m.names)? else {
             continue;
         };
         if t.class_like() {
-            edges.add(m.section_id, &t, INFERRED_CONFIDENCE, INFERRED, m.line);
+            if is_single_english_word(&t.name) {
+                single_words.push((m, t));
+            } else {
+                edges.add(m.section_id, &t, INFERRED_CONFIDENCE, INFERRED, m.line);
+            }
         } else if let Some(owner) = rs.method_owner(&t)? {
             methods.push((m, t, owner));
         } else {
@@ -934,6 +968,32 @@ fn compute(rs: &mut Resolver) -> Result<(RefMap, LinkTargets, usize)> {
             } else {
                 edges.add(m.section_id, &t, INFERRED_CONFIDENCE, INFERRED, m.line);
             }
+        }
+    }
+    // Pass 2a': a bare single-word class needs its defining file cited by the section chain, or
+    // another symbol of that file of at least EVIDENCE_SYMBOL_MIN_CHARS characters. Every
+    // decision is made before any edge is added, so one such link never vouches for another.
+    let accepted: Vec<bool> = single_words
+        .iter()
+        .map(|(m, t)| {
+            let chain = chain_of(m.section_id);
+            chain
+                .iter()
+                .any(|s| cited_files.get(s).is_some_and(|f| f.contains(&t.file_id)))
+                || chain.iter().any(|s| {
+                    edges.cited.get(s).is_some_and(|v| {
+                        v.iter().any(|c| {
+                            c.file_id == t.file_id
+                                && c.id != t.id
+                                && c.name.chars().count() >= EVIDENCE_SYMBOL_MIN_CHARS
+                        })
+                    })
+                })
+        })
+        .collect();
+    for ((m, t), keep) in single_words.iter().zip(accepted) {
+        if keep {
+            edges.add(m.section_id, t, INFERRED_CONFIDENCE, INFERRED, m.line);
         }
     }
     // Pass 2b: a bare method needs its owner type cited by the section chain.
@@ -1012,16 +1072,16 @@ mod tests {
         put_code(
             &mut s,
             "src/widget.rs",
-            vec![sym("src/widget.rs", "Widget", "struct", 1, 9)],
+            vec![sym("src/widget.rs", "WidgetPanel", "struct", 1, 9)],
         );
-        put_doc(&mut s, "docs/a.md", "# Design\nThe `Widget` draws.\n");
+        put_doc(&mut s, "docs/a.md", "# Design\nThe `WidgetPanel` draws.\n");
         let stats = s.resolve_doc_refs().unwrap();
         assert!(stats.changed);
         assert_eq!(
             refs(&s),
             vec![(
                 "Design".into(),
-                "Widget".into(),
+                "WidgetPanel".into(),
                 "src/widget.rs".into(),
                 0.95,
                 "INFERRED".into()
@@ -1123,21 +1183,21 @@ mod tests {
             &mut s,
             "src/w.rs",
             vec![
-                sym("src/w.rs", "Widget", "struct", 1, 3),
-                sym("src/w.rs", "Widget", "impl", 5, 20),
+                sym("src/w.rs", "WidgetPanel", "struct", 1, 3),
+                sym("src/w.rs", "WidgetPanel", "impl", 5, 20),
                 sym("src/w.rs", "render", "function", 7, 10),
             ],
         );
         put_doc(
             &mut s,
             "d.md",
-            "# Without\n`render`\n# With\nthe `Widget`: `render` paints\n",
+            "# Without\n`render`\n# With\nthe `WidgetPanel`: `render` paints\n",
         );
         s.resolve_doc_refs().unwrap();
         let got = names(&s);
         assert!(!got.contains(&"Without->render".to_string()), "{got:?}");
         assert!(got.contains(&"With->render".to_string()), "{got:?}");
-        assert!(got.contains(&"With->Widget".to_string()), "{got:?}");
+        assert!(got.contains(&"With->WidgetPanel".to_string()), "{got:?}");
     }
 
     #[test]
@@ -1222,15 +1282,15 @@ mod tests {
         put_code(
             &mut s,
             "src/w.rs",
-            vec![sym("src/w.rs", "Widget", "struct", 1, 3)],
+            vec![sym("src/w.rs", "WidgetPanel", "struct", 1, 3)],
         );
-        put_doc(&mut s, "d.md", "# T\n`Widget`\n");
+        put_doc(&mut s, "d.md", "# T\n`WidgetPanel`\n");
         assert!(s.resolve_doc_refs().unwrap().changed);
         assert!(!s.resolve_doc_refs().unwrap().changed);
         put_code(
             &mut s,
             "src/z.rs",
-            vec![sym("src/z.rs", "Widget", "struct", 1, 3)],
+            vec![sym("src/z.rs", "WidgetPanel", "struct", 1, 3)],
         );
         assert!(s.resolve_doc_refs().unwrap().changed);
         assert!(
@@ -1244,7 +1304,7 @@ mod tests {
         )
         .unwrap();
         s.resolve_doc_refs().unwrap();
-        assert_eq!(names(&s), vec!["T->Widget"]);
+        assert_eq!(names(&s), vec!["T->WidgetPanel"]);
     }
 
     #[test]
@@ -1253,13 +1313,17 @@ mod tests {
         put_code(
             &mut s,
             "src/w.rs",
-            vec![sym("src/w.rs", "Widget", "struct", 4, 9)],
+            vec![sym("src/w.rs", "WidgetPanel", "struct", 4, 9)],
         );
-        put_doc(&mut s, "d.md", "# A\n`Widget`\n# B\n`src/w.rs::Widget`\n");
+        put_doc(
+            &mut s,
+            "d.md",
+            "# A\n`WidgetPanel`\n# B\n`src/w.rs::WidgetPanel`\n",
+        );
         s.resolve_doc_refs().unwrap();
         let symbol_id: i64 = s
             .conn
-            .query_row("SELECT id FROM symbols WHERE name='Widget'", [], |r| {
+            .query_row("SELECT id FROM symbols WHERE name='WidgetPanel'", [], |r| {
                 r.get(0)
             })
             .unwrap();
@@ -1290,7 +1354,7 @@ mod tests {
                 syms[0].file_path.as_str(),
                 syms[0].start_line
             ),
-            ("Widget", "src/w.rs", 4)
+            ("WidgetPanel", "src/w.rs", 4)
         );
         assert_eq!(s.docs_for_symbol(symbol_id, 1).unwrap().len(), 1);
     }
@@ -1393,5 +1457,96 @@ mod tests {
         assert!(is_prose_like_label("token"));
         assert!(!is_prose_like_label("parse_config"));
         assert!(!is_prose_like_label("parseConfig"));
+    }
+
+    #[test]
+    fn a_bare_single_english_word_class_needs_section_evidence() {
+        let mut s = store();
+        put_code(
+            &mut s,
+            "sidecars/jcode/src/runtime_ssh_accounts.rs",
+            vec![sym(
+                "sidecars/jcode/src/runtime_ssh_accounts.rs",
+                "Review",
+                "struct",
+                1,
+                9,
+            )],
+        );
+        put_code(
+            &mut s,
+            "src/keys.rs",
+            vec![sym("src/keys.rs", "Down", "enum", 1, 4)],
+        );
+        put_doc(
+            &mut s,
+            "docs/specs/kanban.md",
+            "# Task status\nA task moves to `Review`, then `Done`.\n# Keys\nPress `Down` to move.\n",
+        );
+        s.resolve_doc_refs().unwrap();
+        assert_eq!(names(&s), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_single_word_class_links_when_the_section_chain_cites_its_file() {
+        let mut s = store();
+        put_code(
+            &mut s,
+            "src/replica.rs",
+            vec![sym("src/replica.rs", "Replica", "struct", 1, 9)],
+        );
+        put_doc(
+            &mut s,
+            "docs/plan.md",
+            "# Replication module\nCode lives in `src/replica.rs`.\n## Types\nThe `Replica` holds state.\n# Elsewhere\nThe `Replica` is mentioned here too.\n",
+        );
+        s.resolve_doc_refs().unwrap();
+        assert_eq!(names(&s), vec!["Replication module > Types->Replica"]);
+    }
+
+    #[test]
+    fn a_single_word_class_links_when_the_chain_cites_another_symbol_of_its_file() {
+        let mut s = store();
+        put_code(
+            &mut s,
+            "src/replica.rs",
+            vec![
+                sym("src/replica.rs", "Replica", "struct", 1, 9),
+                sym("src/replica.rs", "sync_replicas", "function", 10, 19),
+                sym("src/replica.rs", "a_bc", "function", 20, 29),
+            ],
+        );
+        put_doc(
+            &mut s,
+            "docs/plan.md",
+            "# Long name\nCall `sync_replicas` for groups.\nThe `Replica` is one member.\n# Short name\nCall `a_bc` here.\nThe `Replica` is one member.\n",
+        );
+        s.resolve_doc_refs().unwrap();
+        let got = names(&s);
+        assert!(got.contains(&"Long name->Replica".to_string()), "{got:?}");
+        assert!(
+            !got.contains(&"Short name->Replica".to_string()),
+            "a neighbour of 4 characters is too weak: {got:?}"
+        );
+    }
+
+    #[test]
+    fn qualified_and_multi_word_class_mentions_still_link_without_section_evidence() {
+        let mut s = store();
+        put_code(
+            &mut s,
+            "src/runtime.rs",
+            vec![
+                sym("src/runtime.rs", "Review", "struct", 1, 9),
+                sym("src/runtime.rs", "ReviewQueue", "struct", 10, 19),
+            ],
+        );
+        put_doc(
+            &mut s,
+            "docs/a.md",
+            "# Dotted\nSee `runtime::Review`.\n# Multi\nSee `ReviewQueue`.\n",
+        );
+        s.resolve_doc_refs().unwrap();
+        assert_eq!(names(&s), vec!["Dotted->Review", "Multi->ReviewQueue"]);
     }
 }

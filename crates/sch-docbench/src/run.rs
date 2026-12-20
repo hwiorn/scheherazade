@@ -81,12 +81,12 @@ fn score(ds: &Dataset, o: &Outcome) -> Value {
 }
 
 /// Build every system over `ds` inside `work` and score it. Index files stay in `work`.
-/// `only` limits the run to the named FTS5 variants (no A, no fusions): used to add one variant to
-/// results that already exist.
+/// `only` limits the run to the named systems (`A` is the shipped store path, the rest are FTS5
+/// variants; no fusions): used to add one system to results that already exist.
 pub fn run_dataset(name: &str, ds: &Dataset, work: &Path, only: Option<&[&str]>) -> Result<Value> {
     let mut outcomes: Vec<(String, Outcome)> = Vec::new();
 
-    if only.is_none() {
+    if only.is_none_or(|o| o.contains(&"A")) {
         let t = CpuTimer::start();
         let idx = StoreIndex::build(work, &ds.docs)?;
         let build_ms = t.elapsed_ms();

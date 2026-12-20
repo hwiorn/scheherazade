@@ -1,5 +1,5 @@
-//! `docbench run <dataset-dir> <result.json> <name> <work-dir> [only,variants]` runs every system (or just
-//! the listed FTS5 variants) over one dataset;
+//! `docbench run <dataset-dir> <result.json> <name> <work-dir> [only,systems]` runs every system (or just
+//! the listed systems: `A` is the shipped store path, the others are FTS5 variants) over one dataset;
 //! `docbench report <results-dir> <report.md>` renders the per-language results;
 //! `docbench techdocs <out-dir> <n-generated> <seed> <file.md>...` builds the technical-docs corpus
 //! (`corpus.jsonl`), a `sections.tsv` listing, and sentence queries (`queries.tsv`, `qrels.tsv`).

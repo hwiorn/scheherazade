@@ -6,7 +6,10 @@ use sch_core::{
 };
 use sch_graph::GraphEngine;
 use sch_graph::resolve::ResolutionIndex;
-use sch_store::{CodeFileBatchItem, DocFileBatchItem, Store, StoredEdgeHint};
+use sch_store::{
+    CodeFileBatchItem, DOC_REF_RULE_KEY, DOC_REF_RULE_VERSION, DocFileBatchItem, Store,
+    StoredEdgeHint,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -80,6 +83,9 @@ pub fn is_index_fresh_within_ttl(store: &Store) -> bool {
         .as_deref()
         != Some(current_extraction_policy_version())
     {
+        return false;
+    }
+    if store.get_meta(DOC_REF_RULE_KEY).ok().flatten().as_deref() != Some(DOC_REF_RULE_VERSION) {
         return false;
     }
     store
@@ -591,6 +597,8 @@ fn run_sync(
     };
     let graph_inconsistent =
         force_backfill || policy_mismatch || store.get_meta("graph_dirty")?.as_deref() == Some("1");
+    let doc_ref_rule_stale =
+        store.get_meta(DOC_REF_RULE_KEY)?.as_deref() != Some(DOC_REF_RULE_VERSION);
     let mut code_changed = graph_inconsistent;
     let mut docs_changed = false;
     // What the changed files defined before and define now, per name (a name defined twice
@@ -885,7 +893,8 @@ fn run_sync(
         }
     }
 
-    if code_changed || docs_changed {
+    let resolve_refs = code_changed || docs_changed || doc_ref_rule_stale;
+    if resolve_refs {
         let stats = store.resolve_doc_refs()?;
         tracing::debug!(
             refs = stats.refs,
@@ -912,6 +921,9 @@ fn run_sync(
     let mut end_meta: Vec<(&str, &str)> = Vec::with_capacity(6);
     if needs_write || was_in_progress {
         end_meta.push(("sync_in_progress", "0"));
+    }
+    if resolve_refs {
+        end_meta.push((DOC_REF_RULE_KEY, DOC_REF_RULE_VERSION));
     }
     if scope.is_none() {
         if !walk_had_errors {
@@ -1283,6 +1295,50 @@ mod tests {
         assert_eq!(sync_index_force(&cfg, &mut store).unwrap().synced_files, 0);
     }
 
+    fn doc_ref_count(store: &Store) -> i64 {
+        store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM doc_refs", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_index_resolved_under_an_older_link_rule_recomputes_its_links_without_re_extracting() {
+        let (_dir, cfg, mut store) = project(&[
+            ("src/review.rs", "pub struct Review;\n"),
+            ("docs/a.md", "# Status\nA task moves to `Review`.\n"),
+        ]);
+        sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(
+            doc_ref_count(&store),
+            0,
+            "a bare single word has no evidence"
+        );
+        assert_eq!(
+            store.get_meta("doc_ref_rule_version").unwrap().as_deref(),
+            Some("2")
+        );
+        // What the previous rule left behind: the link and no record of the new rule.
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO doc_refs (section_id, symbol_id, confidence, provenance, line)
+                     SELECT (SELECT id FROM doc_sections WHERE title = 'Status'),
+                            (SELECT id FROM symbols WHERE name = 'Review'), 0.95, 'INFERRED', 2;
+                 DELETE FROM sch_meta WHERE key = 'doc_ref_rule_version';",
+            )
+            .unwrap();
+        assert_eq!(doc_ref_count(&store), 1);
+
+        let f = sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(f.synced_files, 0, "no file is parsed again");
+        assert_eq!(doc_ref_count(&store), 0);
+        assert_eq!(
+            store.get_meta("doc_ref_rule_version").unwrap().as_deref(),
+            Some("2")
+        );
+    }
+
     #[test]
     fn resumed_conversion_builds_the_same_graph_as_an_uninterrupted_one() {
         let files = resume_fixture();
@@ -1536,11 +1592,11 @@ mod tests {
     #[test]
     fn doc_references_follow_code_and_doc_edits_through_scoped_sync() {
         let (dir, cfg, mut store) = project(&[
-            ("src/widget.rs", "pub struct Widget;\n"),
-            ("docs/a.md", "# Design\nThe `Widget` draws.\n"),
+            ("src/widget.rs", "pub struct WidgetPanel;\n"),
+            ("docs/a.md", "# Design\nThe `WidgetPanel` draws.\n"),
         ]);
         catch_up(&cfg, &mut store).unwrap();
-        let widget = store.get_symbols_by_exact_name("Widget", 5).unwrap();
+        let widget = store.get_symbols_by_exact_name("WidgetPanel", 5).unwrap();
         assert_eq!(widget.len(), 1);
         let cites = store.docs_for_symbol(widget[0].id, 5).unwrap();
         assert_eq!(cites.len(), 1);
@@ -1550,21 +1606,21 @@ mod tests {
         );
 
         // A second definition makes the bare name ambiguous: a guess is not an edge.
-        std::fs::write(dir.path().join("src/other.rs"), "pub struct Widget;\n").unwrap();
+        std::fs::write(dir.path().join("src/other.rs"), "pub struct WidgetPanel;\n").unwrap();
         sync_paths(&cfg, &mut store, &["src/other.rs".to_string()]).unwrap();
-        for sym in store.get_symbols_by_exact_name("Widget", 5).unwrap() {
+        for sym in store.get_symbols_by_exact_name("WidgetPanel", 5).unwrap() {
             assert!(store.docs_for_symbol(sym.id, 5).unwrap().is_empty());
         }
 
         std::fs::remove_file(dir.path().join("src/other.rs")).unwrap();
         sync_paths(&cfg, &mut store, &["src/other.rs".to_string()]).unwrap();
-        let widget = store.get_symbols_by_exact_name("Widget", 5).unwrap();
+        let widget = store.get_symbols_by_exact_name("WidgetPanel", 5).unwrap();
         assert_eq!(store.docs_for_symbol(widget[0].id, 5).unwrap().len(), 1);
 
         // Editing the document to name the file makes the mention path-qualified.
         std::fs::write(
             dir.path().join("docs/a.md"),
-            "# Design\nThe `src/widget.rs::Widget` draws.\n",
+            "# Design\nThe `src/widget.rs::WidgetPanel` draws.\n",
         )
         .unwrap();
         sync_paths(&cfg, &mut store, &["docs/a.md".to_string()]).unwrap();

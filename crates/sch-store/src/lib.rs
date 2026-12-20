@@ -9,7 +9,10 @@ mod routes;
 mod sibling;
 mod symbol_scan;
 mod xlink;
-pub use doc_refs::{DocRefStats, EXTRACTED as DOC_REF_EXTRACTED, INFERRED as DOC_REF_INFERRED};
+pub use doc_refs::{
+    DOC_REF_RULE_KEY, DOC_REF_RULE_VERSION, DocRefStats, EXTRACTED as DOC_REF_EXTRACTED,
+    INFERRED as DOC_REF_INFERRED,
+};
 pub use docs::{
     DEFAULT_SECTION_CHARS, DocCitation, DocSectionHit, DocSectionRef, SectionLookup, SectionSymbol,
     SectionText,
