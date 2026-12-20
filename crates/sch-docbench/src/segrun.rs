@@ -7,7 +7,7 @@ use crate::clock::CpuTimer;
 use crate::data::{Dataset, Query};
 use crate::run::{Outcome, score, timed_queries};
 use crate::systems::sizes;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -154,7 +154,14 @@ fn load_checkpoint(
     ds: &Dataset,
     expected: &str,
 ) -> Result<serde_json::Map<String, Value>> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading checkpoint {}", path.display()))?;
+    let v: Value = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "parsing checkpoint {} (truncated or not JSON?)",
+            path.display()
+        )
+    })?;
     let (n_queries, n_docs) = (ds.queries.len() as u64, ds.docs.len() as u64);
     let same = v["dataset"].as_str() == Some(dataset)
         && v["n_queries"].as_u64() == Some(n_queries)
@@ -250,8 +257,11 @@ pub fn run_arms_checkpointed(
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;
             }
+            // written beside the checkpoint and renamed over it, so a run killed in the middle
+            // leaves the previous checkpoint (or none), never half of a new one
+            let tmp = p.with_extension("json.tmp");
             std::fs::write(
-                &p,
+                &tmp,
                 serde_json::to_string(&json!({
                     "dataset": name,
                     "n_queries": ds.queries.len(),
@@ -259,7 +269,10 @@ pub fn run_arms_checkpointed(
                     "fingerprint": content,
                     "systems": mine,
                 }))?,
-            )?;
+            )
+            .with_context(|| format!("writing checkpoint {}", tmp.display()))?;
+            std::fs::rename(&tmp, &p)
+                .with_context(|| format!("renaming {} to {}", tmp.display(), p.display()))?;
         }
     }
     Ok(json!({
@@ -608,6 +621,57 @@ mod tests {
         b.field("a");
         b.field("bc");
         assert_ne!(a.0, b.0);
+    }
+
+    #[test]
+    fn a_truncated_checkpoint_fails_with_the_name_of_its_file() {
+        let (_keep, ds) = tiny();
+        let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(
+            ckpt.path().join("tiny.S2.json"),
+            r#"{"dataset":"tiny","n_q"#,
+        )
+        .unwrap();
+        let err = run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("tiny.S2.json") && err.contains("checkpoint"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_checkpoint_fails_with_the_name_of_its_file() {
+        let (_keep, ds) = tiny();
+        let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::create_dir(ckpt.path().join("tiny.S2.json")).unwrap();
+        let err = run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("tiny.S2.json") && err.contains("checkpoint"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_is_written_through_a_temporary_file_that_is_renamed_over_it() {
+        let (_keep, ds) = tiny();
+        let (work, ckpt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // what a run killed in the middle of writing leaves behind
+        fs::write(ckpt.path().join("tiny.S2.json.tmp"), "half a checkpoint").unwrap();
+        run_arms_checkpointed("tiny", &ds, work.path(), &["S2"], Some(ckpt.path())).unwrap();
+        let mut names: Vec<String> = fs::read_dir(ckpt.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["tiny.S2.json"], "no temporary file may remain");
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(ckpt.path().join("tiny.S2.json")).unwrap())
+                .unwrap();
+        assert!(saved["systems"]["S2"]["ndcg10"].is_array());
     }
 
     #[test]
