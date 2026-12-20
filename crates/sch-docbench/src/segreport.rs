@@ -255,3 +255,112 @@ fn against_reference(r: &Value, reference: &str) -> String {
     out.push('\n');
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// One result of an arm: every metric is the constant `v` over two queries.
+    fn arm(v: f64, changed: u64) -> Value {
+        json!({
+            "ndcg10": [v, v], "mrr10": [v, v], "recall10": [v, v], "recall100": [v, v],
+            "changed_docs": changed,
+            "cost": {"prep_cpu_ms": 2000.0, "build_ms": 3000.0, "build_wall_ms": 4000.0,
+                     "fts_bytes": 1048576.0, "db_bytes": 2097152.0, "p50_ms": 1.5, "p95_ms": 2.5},
+        })
+    }
+
+    fn result(name: &str, n_docs: u64, systems: Value) -> Value {
+        json!({"name": name, "n_queries": 2, "n_docs": n_docs, "systems": systems, "failed": {}})
+    }
+
+    #[test]
+    fn the_baselines_come_first_then_the_arms_in_name_order() {
+        let r = result(
+            "zh",
+            5,
+            json!({"zz": arm(1.0, 0), "S2": arm(1.0, 0), "aa": arm(1.0, 0), "S2ship": arm(1.0, 0)}),
+        );
+        assert_eq!(system_names(&r), ["S2ship", "S2", "aa", "zz"]);
+    }
+
+    #[test]
+    fn a_delta_is_arm_minus_baseline_and_is_starred_only_when_the_interval_excludes_zero() {
+        let base = [0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            delta(&base, &[1.0, 1.0, 1.0, 1.0]),
+            "+1.000 [+1.000, +1.000] *"
+        );
+        assert_eq!(
+            delta(&[1.0, 1.0, 1.0, 1.0], &base),
+            "-1.000 [-1.000, -1.000] *"
+        );
+        assert_eq!(delta(&base, &base), "+0.000 [+0.000, +0.000]");
+    }
+
+    #[test]
+    fn the_table_has_a_baseline_row_without_delta_and_an_arm_row_with_one() {
+        let r = result(
+            "zh",
+            5,
+            json!({"S2ship": arm(0.0, 0), "icu-auto": arm(1.0, 3), "icu-auto/nostar": arm(1.0, 3)}),
+        );
+        let out = render(&[r]);
+        assert!(out.contains("#### zh (n = 2 queries, 5 passages)"), "{out}");
+        let cell = "1.000 [1.000, 1.000]";
+        let zero = "0.000 [0.000, 0.000]";
+        let up = "+1.000 [+1.000, +1.000] *";
+        assert!(
+            out.contains(&format!(
+                "| S2ship | {zero} | — | {zero} | {zero} | {zero} | — | 0 |"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "| icu-auto | {cell} | {up} | {cell} | {cell} | {cell} | {up} | 3 |"
+            )),
+            "{out}"
+        );
+        // the cost table lists an arm once; its /nostar twin has no cost row
+        let cost = out.split("#### Cost per arm").nth(1).unwrap();
+        assert!(
+            cost.contains("| zh | icu-auto | 2.0 | 3.0 | 4.0 | 1.0 | 2.0 | 1.5 | 2.5 |"),
+            "{cost}"
+        );
+        assert!(!cost.contains("nostar"), "{cost}");
+    }
+
+    #[test]
+    fn a_result_without_a_baseline_is_named_and_arms_that_failed_are_listed() {
+        let lacks = result("ja", 5, json!({"icu-auto": arm(1.0, 0)}));
+        let mut has = result("ko", 5, json!({"S2ship": arm(0.0, 0)}));
+        has["failed"] = json!({"lindera-ko-dic": "dictionary missing"});
+        let out = render(&[lacks, has]);
+        assert!(out.contains("(no S2 in this result)"), "{out}");
+        assert!(
+            out.contains("- `lindera-ko-dic`: dictionary missing"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn result_files_of_one_language_merge_and_a_different_dataset_of_it_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, r: Value| {
+            std::fs::write(dir.path().join(file), serde_json::to_string(&r).unwrap()).unwrap();
+        };
+        write("a.json", result("zh", 5, json!({"S2ship": arm(0.0, 0)})));
+        write("b.json", result("zh", 5, json!({"icu-auto": arm(1.0, 3)})));
+        let merged = render_dir(dir.path()).unwrap();
+        assert_eq!(merged.matches("#### zh ").count(), 1, "{merged}");
+        assert!(
+            merged.contains("| icu-auto |") && merged.contains("| S2ship |"),
+            "{merged}"
+        );
+        write("b.json", result("zh", 6, json!({"icu-auto": arm(1.0, 3)})));
+        let err = render_dir(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("not the same dataset"), "{err}");
+    }
+}
