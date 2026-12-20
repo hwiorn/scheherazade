@@ -6,7 +6,7 @@
 //! file deletion, cascade). Mentions and links extracted from each section are kept raw so the
 //! doc-to-code resolution (`doc_refs.rs`) can be recomputed when code changes.
 
-use super::{Store, retry_busy, retry_busy_for};
+use super::{Store, is_busy_error, retry_busy, retry_busy_for};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sch_docs::sections::DocSection;
@@ -47,6 +47,15 @@ pub(super) mod rebuild_hook {
 
     thread_local! {
         static AT: Cell<Option<(usize, Action)>> = const { Cell::new(None) };
+        static WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set_wait(wait: Duration) {
+        WAIT.with(|c| c.set(Some(wait)));
+    }
+
+    pub(super) fn wait() -> Option<Duration> {
+        WAIT.with(Cell::get)
     }
 
     pub(crate) fn set(after_rows: usize, action: Action) {
@@ -305,9 +314,20 @@ fn best_line<'a>(text: &'a str, terms: &[String]) -> (usize, &'a str) {
     (best.0, text.lines().nth(best.0).unwrap_or(""))
 }
 
+fn rebuild_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = rebuild_hook::wait() {
+        return wait;
+    }
+    REBUILD_WAIT
+}
+
 impl Store {
     pub(super) fn migrate_doc_sections(&self) -> Result<()> {
         retry_busy(|| self.conn.execute_batch(DOC_SECTIONS_SCHEMA))?;
+        // Runs once more because the schema above has just created the table on a new index,
+        // and that table has to be stamped; on an existing one the early call in `migrate` has
+        // already done the work and this is a plain read.
         self.rebuild_stale_doc_fts()
     }
 
@@ -327,7 +347,7 @@ impl Store {
         if !self.doc_fts_is_stale(&self.conn)? {
             return Ok(());
         }
-        retry_busy_for(REBUILD_WAIT, || {
+        retry_busy_for(rebuild_wait(), || {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             if !self.doc_fts_is_stale(&tx)? {
                 return Ok(());
@@ -360,8 +380,14 @@ impl Store {
                 params![DOC_FTS_FORMAT_KEY, format!("{DOC_FTS_FORMAT}:{policy}")],
             )?;
             tx.commit()
-        })?;
-        Ok(())
+        })
+        .map_err(|e| {
+            if e.downcast_ref::<rusqlite::Error>().is_some_and(is_busy_error) {
+                e.context("waiting for another process to rebuild the document index")
+            } else {
+                e
+            }
+        })
     }
 
     /// Whether the FTS table must be rebuilt: it is declared with another tokenizer, or its rows
@@ -387,7 +413,8 @@ impl Store {
         let Some(stamp) = meta_in(conn, DOC_FTS_FORMAT_KEY)? else {
             return Ok(true);
         };
-        let policy = meta_in(conn, "extraction_policy_version")?.unwrap_or_default();
+        let policy_meta = meta_in(conn, "extraction_policy_version")?;
+        let policy = policy_meta.clone().unwrap_or_default();
         let target = meta_in(conn, "conversion_target_policy")?.unwrap_or_default();
         let writes_current_format = |p: &str| {
             p.split(':')
@@ -395,9 +422,14 @@ impl Store {
                 .and_then(|n| n.parse::<u32>().ok())
                 .is_some_and(|n| n >= FTS_FORMAT_MIN_POLICY)
         };
+        // A blank policy that is recorded, with a target that is not ours, is an older binary in
+        // the middle of a conversion: it may write rows at any moment, so nothing it leaves can
+        // be vouched for by a stamp, and the table is rebuilt on every open until it finishes.
+        let older_binary_converting =
+            policy_meta.as_deref() == Some("") && !writes_current_format(&target);
         let trusted = writes_current_format(&policy)
             || (policy.is_empty() && writes_current_format(&target))
-            || stamp == format!("{DOC_FTS_FORMAT}:{policy}");
+            || (!older_binary_converting && stamp == format!("{DOC_FTS_FORMAT}:{policy}"));
         Ok(!trusted)
     }
 
@@ -1223,5 +1255,63 @@ mod tests {
             headings(&s, "user name"),
             ["Comma", "Dash", "Han", "Kana", "Quotes"]
         );
+    }
+
+    #[test]
+    fn an_older_binarys_interrupted_conversion_is_rebuilt_on_every_open_until_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            s.set_meta("extraction_policy_version", "12:compact")
+                .unwrap();
+        }
+        drop(Store::open(&db).unwrap());
+        // The older binary blanks the policy, names its own as the target and rewrites rows
+        // unbigrammed; it is killed part-way, resumes later and is killed again.
+        for _ in 0..2 {
+            let s = Store::open(&db).unwrap();
+            s.set_meta("extraction_policy_version", "").unwrap();
+            s.set_meta("conversion_target_policy", "11:compact")
+                .unwrap();
+            s.conn
+                .execute_batch(
+                    "DELETE FROM fts_doc_sections;
+                     INSERT INTO fts_doc_sections(rowid, content)
+                         SELECT id, heading_path || char(10) || text FROM doc_sections;",
+                )
+                .unwrap();
+            assert!(
+                headings(&s, "首都").is_empty(),
+                "the old rows are not bigrammed"
+            );
+            drop(s);
+            let s = Store::open(&db).unwrap();
+            assert_eq!(headings(&s, "首都"), ["世界", "日本語"]);
+        }
+    }
+
+    #[test]
+    fn waiting_too_long_for_another_processs_rebuild_says_what_was_awaited() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("idx.db");
+        {
+            let mut s = Store::open(&db).unwrap();
+            put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+            downgrade_fts(&s);
+        }
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        rebuild_hook::set_wait(std::time::Duration::from_millis(700));
+        let err = Store::open(&db)
+            .err()
+            .expect("the lock is held, the open must give up");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("waiting for another process to rebuild the document index"),
+            "{text}"
+        );
+        assert!(text.contains("locked"), "{text}");
     }
 }
