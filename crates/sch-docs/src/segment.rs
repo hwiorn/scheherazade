@@ -12,7 +12,7 @@
 //! Cutting a run into script pieces before the call is the benchmark's design
 //! (`segment-eval` branch, `arms.rs`, `Arm::run_text`).
 
-use crate::scripts::{Scripts, unit_pattern};
+use crate::scripts::{Scripts, bigram_runs, run_pattern, unit_pattern};
 use icu_segmenter::{WordSegmenter, options::WordBreakOptions};
 use regex::Regex;
 use std::cell::OnceCell;
@@ -139,6 +139,28 @@ fn words_with<'a, E: Display>(
         );
     }
     words
+}
+
+/// `text` with each Han/Kana/Thai/Hangul run replaced by its bigrams (exactly what
+/// `scripts::bigram_runs` makes of it) followed by the words of its Han/Kana and Thai pieces, and
+/// the rest of the text kept. A run without such a piece, or with no segmenter, comes out as
+/// `bigram_runs` makes it. Whitespace collapses to single spaces, as in `bigram_runs`.
+pub fn bigram_and_word_runs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut last = 0;
+    for run in run_pattern(Scripts::CjkThai).find_iter(text) {
+        out.push_str(&text[last..run.start()]);
+        out.push(' ');
+        out.push_str(&bigram_runs(run.as_str(), Scripts::CjkThai));
+        for word in segment_words(run.as_str()) {
+            out.push(' ');
+            out.push_str(word);
+        }
+        out.push(' ');
+        last = run.end();
+    }
+    out.push_str(&text[last..]);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

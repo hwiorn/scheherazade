@@ -2,19 +2,18 @@
 //! and query time: `getUserName`, `read_file_sync` and `crates/sch-store/src/lib.rs` match their
 //! words while the original token stays searchable, and Han, Kana, Hangul and Thai runs become
 //! overlapping character bigrams (Lucene `CJKBigramFilter` style) because the FTS5 `unicode61`
-//! tokenizer cannot find a word inside a run of text written without spaces.
+//! tokenizer cannot find a word inside a run of text written without spaces. Han, Kana and Thai
+//! runs also contribute the words an ICU dictionary finds in them ([`crate::segment`]).
 //!
 //! The FTS table must be declared `unicode61 categories 'L* N* Co M*'` so combining marks (Thai
 //! vowel signs, Devanagari matras, Russian stress marks) stay inside their word; the query-side
 //! split here ([`crate::scripts::split_terms`] with marks kept) must agree with it.
 
-use crate::scripts::{Scripts, bigram_runs, script_units, split_terms};
+use crate::scripts::{script_units, split_terms};
+use crate::segment::bigram_and_word_runs;
 use std::collections::HashSet;
 
-/// Scripts turned into bigrams, for index text and queries alike.
-const BIGRAM_SCRIPTS: Scripts = Scripts::CjkThai;
-
-/// Most distinct bigram terms a query keeps, in query order (see [`query_terms`]).
+/// Most distinct script terms (bigrams and words) a query keeps, in query order (see [`query_terms`]).
 const MAX_SCRIPT_TERMS: usize = 64;
 
 /// Index text is cut here (before the bigram transform) so one huge section stays bounded.
@@ -62,12 +61,12 @@ pub fn expand_tokens(text: &str, ascii_only: bool) -> String {
     out
 }
 
-/// Bigram the script runs first, then expand identifiers. The bigram pass puts a space on both
-/// sides of each run, so an identifier written against CJK text (`getUserName을`, `调用Store::open`)
+/// Turn the script runs into bigrams and words first, then expand identifiers. That pass puts a
+/// space on both sides of each run, so an identifier written against CJK text (`getUserName을`, `调用Store::open`)
 /// becomes an all-ASCII token (the guard also lets the ASCII segments of a token through when
 /// punctuation of another script is glued to it).
 fn prepare(raw: &str) -> String {
-    expand_identifiers(&bigram_runs(raw, BIGRAM_SCRIPTS))
+    expand_identifiers(&bigram_and_word_runs(raw))
 }
 
 /// The text stored in the FTS table for a section: heading path and body, CJK/Thai runs turned
@@ -131,7 +130,8 @@ fn split_segment(segment: &str, words: &mut Vec<String>) {
     words.push(chars[start..].iter().collect::<String>().to_lowercase());
 }
 
-/// The terms of a free-text query: bigrammed where the text is Han/Kana/Hangul/Thai, identifiers
+/// The terms of a free-text query: bigrammed (and for Han/Kana/Thai also cut into words) where the
+/// text is Han/Kana/Hangul/Thai, identifiers
 /// expanded, split where the index tokenizer splits (combining marks stay inside words),
 /// lowercased, deduplicated, keeping only terms of at least `min_chars` characters. A query of
 /// those scripts yields one term per character, and every term costs the database a posting list
@@ -191,6 +191,7 @@ pub fn fts_match_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scripts::{Scripts, bigram_runs};
 
     #[test]
     fn camel_acronym_snake_kebab_and_paths_split_and_keep_the_original() {
@@ -257,18 +258,77 @@ mod tests {
 
     #[test]
     fn cjk_runs_in_a_query_become_overlapping_bigram_terms() {
-        assert_eq!(
-            fts_match_query("东京是日本", 1, Some(2)).unwrap(),
-            "\"东京\" OR \"京是\" OR \"是日\" OR \"日本\""
-        );
+        // Hangul is not segmented: its terms are the bigrams, exactly as in 0.6.0.
         assert_eq!(
             fts_match_query("수도입니다", 1, Some(2)).unwrap(),
             "\"수도\" OR \"도입\" OR \"입니\" OR \"니다\""
         );
+        // Han and Kana keep every bigram, in text order, ahead of the words the dictionary adds.
+        let han = query_terms("东京是日本", 1);
+        assert_eq!(han[..4], ["东京", "京是", "是日", "日本"]);
+        let kana = query_terms("日本のテキスト", 1);
+        assert_eq!(kana[..6], ["日本", "本の", "のテ", "テキ", "キス", "スト"]);
+        assert!(kana.contains(&"テキスト".to_string()), "{kana:?}");
+    }
+
+    #[test]
+    fn a_han_run_yields_its_words_and_its_bigrams() {
         assert_eq!(
-            fts_match_query("日本のテキスト", 1, None).unwrap(),
-            "\"日本\" OR \"本の\" OR \"のテ\" OR \"テキ\" OR \"キス\" OR \"スト\""
+            query_terms("こんにちは世界", 1),
+            ["こん", "んに", "にち", "ちは", "は世", "世界", "こんにちは"]
         );
+        let thai = query_terms("ทุกสองสัปดาห์", 1);
+        for word in ["ทุก", "สอง", "สัปดาห์"] {
+            assert!(thai.contains(&word.to_string()), "{word}: {thai:?}");
+        }
+        let indexed = index_text("", "我爱北京天安门");
+        for term in [
+            "我爱",
+            "爱北",
+            "北京",
+            "京天",
+            "天安",
+            "安门",
+            "北京",
+            "天安门",
+        ] {
+            assert!(indexed.split(' ').any(|t| t == term), "{term}: {indexed}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_only_hangul_or_other_scripts_is_byte_identical_to_the_bigram_output() {
+        for text in [
+            "수도입니다 서울은 한국의",
+            "Tokyo는 서울 getUserName을",
+            "Привет мир naïve",
+            "rust 1.0 release",
+            "",
+        ] {
+            assert_eq!(
+                prepare(text),
+                expand_identifiers(&bigram_runs(text, Scripts::CjkThai)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_and_index_text_use_the_same_preparation() {
+        // A short section of script text only: its index tokens and the terms of the same text
+        // used as a query are the same set.
+        for section in [
+            "东京是日本的首都",
+            "こんにちは世界",
+            "ทุกสองสัปดาห์",
+            "东京是日本的首都 こんにちは世界 수도입니다",
+        ] {
+            let indexed: HashSet<String> = split_terms(&index_text("", section), true)
+                .into_iter()
+                .collect();
+            let queried: HashSet<String> = query_terms(section, 1).into_iter().collect();
+            assert_eq!(indexed, queried, "{section}");
+        }
     }
 
     #[test]
@@ -317,7 +377,7 @@ mod tests {
     fn index_text_joins_heading_and_body_expanded_with_bigrams() {
         assert_eq!(
             index_text("Guide > getUserName", "东京是日本 and ไทย"),
-            "Guide > getUserName get user name 东京 京是 是日 日本 and ไท ทย"
+            "Guide > getUserName get user name 东京 京是 是日 日本 东京 是 日本 and ไท ทย ไทย"
         );
         let huge = "word ".repeat(crate::sections::MAX_SECTION_CHARS);
         assert!(index_text("h", &huge).len() <= crate::sections::MAX_SECTION_CHARS * 2);
@@ -353,7 +413,7 @@ mod tests {
 
     #[test]
     fn the_ascii_guard_survives_bigramming_first() {
-        assert_eq!(index_text("", "КакДела 东京"), "КакДела 东京");
+        assert_eq!(index_text("", "КакДела 东京"), "КакДела 东京 东京");
         assert_eq!(index_text("", "naïveBayes"), "naïveBayes");
     }
 
