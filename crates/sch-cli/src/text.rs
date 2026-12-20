@@ -368,19 +368,6 @@ pub fn render_explore(
 ) -> String {
     let full = layout(query, symbols, total_matches, usize::MAX, 0);
     let needed = preface.len() + full.text.len();
-    if needed <= budget && total_matches <= symbols.len() {
-        // Citations are an extra: they take whatever room the symbols leave and never cause a cut.
-        for docs_for in (1..=symbols.len()).rev() {
-            if symbols[..docs_for].iter().all(|s| s.docs.is_empty()) {
-                continue;
-            }
-            let cited = layout(query, symbols, total_matches, usize::MAX, docs_for);
-            if preface.len() + cited.text.len() <= budget {
-                return format!("{preface}{}", cited.text);
-            }
-        }
-        return format!("{preface}{}", full.text);
-    }
     let compose = |fit: &Layout| -> String {
         let mut fixes: Vec<String> = Vec::new();
         if needed > budget {
@@ -400,6 +387,27 @@ pub fn render_explore(
             fixes.join(" and ")
         )
     };
+    if needed <= budget {
+        // Citations are an extra: they take whatever room the symbols and the banner leave and
+        // never cause a cut.
+        let banner = if total_matches > symbols.len() {
+            compose(&full)
+        } else {
+            String::new()
+        };
+        for docs_for in (1..=symbols.len()).rev() {
+            if symbols[..docs_for].iter().all(|s| s.docs.is_empty()) {
+                continue;
+            }
+            let cited = layout(query, symbols, total_matches, usize::MAX, docs_for);
+            if preface.len() + banner.len() + cited.text.len() <= budget {
+                return format!("{preface}{banner}{}", cited.text);
+            }
+        }
+        if banner.is_empty() {
+            return format!("{preface}{}", full.text);
+        }
+    }
     // Lay out once under a guessed banner size, then again under the banner's real size.
     let mut fit = if needed <= budget {
         full
@@ -712,6 +720,36 @@ mod tests {
         assert!(first_only.contains("doc: docs/guide.md:2"), "{first_only}");
         assert!(!first_only.contains("docs/guide.md:30"), "{first_only}");
         assert!(first_only.len() <= plain_len + 90);
+    }
+
+    #[test]
+    fn documented_in_rows_are_kept_when_more_symbols_matched_than_are_shown() {
+        let mut documented = sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}");
+        documented.docs = vec!["docs/guide.md:2 (Rendering)".into()];
+        let symbols = vec![documented, sym(2, "src/a.rs", "beta", 40, "fn beta() {}")];
+        let out = render_explore("a", &symbols, 9, 20_000, "");
+        assert!(
+            out.starts_with("[!] TRUNCATED: showing 2 of 9 symbols; max_symbols=9 returns all\n"),
+            "{out}"
+        );
+        assert!(out.contains("doc: docs/guide.md:2 (Rendering)\n"), "{out}");
+        let bare = render_explore(
+            "a",
+            &[
+                sym(1, "src/a.rs", "alpha", 1, "fn alpha() {}"),
+                sym(2, "src/a.rs", "beta", 40, "fn beta() {}"),
+            ],
+            9,
+            20_000,
+            "",
+        );
+        // The rows yield to the budget and the banner, as when every match is shown.
+        for budget in bare.len()..out.len() {
+            let tight = render_explore("a", &symbols, 9, budget, "");
+            assert!(tight.len() <= budget, "{budget}: {tight}");
+            assert!(!tight.contains("doc: "), "{budget}: {tight}");
+            assert_eq!(tight, bare, "nothing else changes: {budget}");
+        }
     }
 
     #[test]
