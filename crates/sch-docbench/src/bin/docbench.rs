@@ -1,8 +1,10 @@
 //! `docbench run <dataset-dir> <result.json> <name> <work-dir>` runs every system over one dataset;
-//! `docbench report <results-dir> <report.md>` renders the per-language results.
+//! `docbench report <results-dir> <report.md>` renders the per-language results;
+//! `docbench techdocs <out-dir> <n-generated> <seed> <file.md>...` builds the technical-docs corpus
+//! (`corpus.jsonl`), a `sections.tsv` listing, and sentence queries (`queries.tsv`, `qrels.tsv`).
 
 use anyhow::{Context, Result, bail};
-use sch_docbench::{data::Dataset, report::render, run::run_dataset};
+use sch_docbench::{data::Dataset, report::render, run::run_dataset, techdocs};
 use std::path::Path;
 
 const BOOTSTRAP_ITERS: usize = 2000;
@@ -34,6 +36,34 @@ fn main() -> Result<()> {
             std::fs::write(out, render(&results, BOOTSTRAP_ITERS, BOOTSTRAP_SEED))?;
             Ok(())
         }
-        _ => bail!("usage: docbench run <dataset-dir> <result.json> <name> <work-dir> | docbench report <results-dir> <report.md>"),
+        ["techdocs", out, n, seed, files @ ..] if !files.is_empty() => {
+            let out = Path::new(out);
+            std::fs::create_dir_all(out)?;
+            let mut docs = Vec::new();
+            for f in files {
+                let md = std::fs::read_to_string(f).with_context(|| f.to_string())?;
+                let rel = Path::new(f).file_name().and_then(|n| n.to_str()).context("file name")?;
+                docs.extend(techdocs::sections_from_markdown(rel, &md)?);
+            }
+            let mut corpus = String::new();
+            let mut listing = String::new();
+            for d in &docs {
+                corpus.push_str(&serde_json::json!({"docid": d.id, "title": d.title, "text": d.text}).to_string());
+                corpus.push('\n');
+                listing.push_str(&format!("{}\t{}\t{}\n", d.id, d.text.chars().count(), d.title));
+            }
+            std::fs::write(out.join("corpus.jsonl"), corpus)?;
+            std::fs::write(out.join("sections.tsv"), listing)?;
+            let generated = techdocs::generate_sentence_queries(&docs, n.parse()?, seed.parse()?);
+            let (mut q, mut r) = (String::new(), String::new());
+            for (i, g) in generated.iter().enumerate() {
+                q.push_str(&format!("g{i}\t{}\n", g.text.replace(['\t', '\n'], " ")));
+                r.push_str(&format!("g{i}\t{}\t1\n", g.gold));
+            }
+            std::fs::write(out.join("queries.tsv"), q)?;
+            std::fs::write(out.join("qrels.tsv"), r)?;
+            Ok(())
+        }
+        _ => bail!("usage: docbench run|report|techdocs ... (see the file header)"),
     }
 }
