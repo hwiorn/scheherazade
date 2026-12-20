@@ -4,8 +4,8 @@ use crate::stats::{Interval, bootstrap_mean_ci, mean, paired_bootstrap_diff};
 use serde_json::Value;
 use std::fmt::Write;
 
-const ORDER: [&str; 19] = [
-    "A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "S2", "E_A+DT",
+const ORDER: [&str; 20] = [
+    "A", "B", "B_nat", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "S2", "E_A+DT",
     "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3", "E_S2+C3",
 ];
 const LOW_CONFIDENCE_N: usize = 100;
@@ -79,7 +79,7 @@ pub fn render(results: &[Value], iters: usize, seed: u64) -> String {
         if r["systems"].get("B").is_none() {
             continue;
         }
-        for v in ["B_pfx", "B_marks", "B_rd0", "B_rd2"] {
+        for v in ["B_nat", "B_pfx", "B_marks", "B_rd0", "B_rd2"] {
             if r["systems"].get(v).is_none() {
                 continue;
             }

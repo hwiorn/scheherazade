@@ -73,18 +73,22 @@ fn score(ds: &Dataset, o: &Outcome) -> Value {
 }
 
 /// Build every system over `ds` inside `work` and score it. Index files stay in `work`.
-pub fn run_dataset(name: &str, ds: &Dataset, work: &Path) -> Result<Value> {
+/// `only` limits the run to the named FTS5 variants (no A, no fusions): used to add one variant to
+/// results that already exist.
+pub fn run_dataset(name: &str, ds: &Dataset, work: &Path, only: Option<&[&str]>) -> Result<Value> {
     let mut outcomes: Vec<(String, Outcome)> = Vec::new();
 
-    let t = CpuTimer::start();
-    let idx = StoreIndex::build(work, &ds.docs)?;
-    let build_ms = t.elapsed_ms();
-    let (rankings, millis) = timed_queries(ds, |q| idx.search(q, DEPTH))?;
-    drop(idx);
-    let (db_bytes, fts_bytes) = sizes(&work.join("A.db"), "fts_doc_sections")?;
-    outcomes.push(("A".into(), Outcome { rankings, millis, build_ms, db_bytes, fts_bytes }));
+    if only.is_none() {
+        let t = CpuTimer::start();
+        let idx = StoreIndex::build(work, &ds.docs)?;
+        let build_ms = t.elapsed_ms();
+        let (rankings, millis) = timed_queries(ds, |q| idx.search(q, DEPTH))?;
+        drop(idx);
+        let (db_bytes, fts_bytes) = sizes(&work.join("A.db"), "fts_doc_sections")?;
+        outcomes.push(("A".into(), Outcome { rankings, millis, build_ms, db_bytes, fts_bytes }));
+    }
 
-    for spec in specs() {
+    for spec in specs().into_iter().filter(|s| only.is_none_or(|o| o.contains(&s.name))) {
         let t = CpuTimer::start();
         let idx = FtsIndex::build(work, &spec, &ds.docs)?;
         let build_ms = t.elapsed_ms();
@@ -95,7 +99,7 @@ pub fn run_dataset(name: &str, ds: &Dataset, work: &Path) -> Result<Value> {
         outcomes.push((spec.name.into(), Outcome { rankings, millis, build_ms, db_bytes, fts_bytes }));
     }
 
-    for (fname, parts) in FUSIONS {
+    for &(fname, parts) in FUSIONS.iter().filter(|_| only.is_none()) {
         let comps: Vec<&Outcome> = parts
             .iter()
             .map(|p| &outcomes.iter().find(|(n, _)| n == p).expect("component ran first").1)
@@ -153,14 +157,23 @@ mod tests {
     }
 
     #[test]
+    fn an_only_list_runs_just_those_variants() {
+        let (_keep, ds) = tiny();
+        let work = tempfile::tempdir().unwrap();
+        let out = run_dataset("tiny", &ds, work.path(), Some(&["B_nat"])).unwrap();
+        let names: Vec<&String> = out["systems"].as_object().unwrap().keys().collect();
+        assert_eq!(names, vec!["B_nat"]);
+    }
+
+    #[test]
     fn every_system_reports_per_query_metrics_and_costs() {
         let (_keep, ds) = tiny();
         let work = tempfile::tempdir().unwrap();
-        let out = run_dataset("tiny", &ds, work.path()).unwrap();
+        let out = run_dataset("tiny", &ds, work.path(), None).unwrap();
         assert_eq!(out["n_queries"], 2);
         assert_eq!(out["n_docs"], 4);
         let systems = out["systems"].as_object().unwrap();
-        for name in ["A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "S2", "E_A+DT", "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3", "E_S2+C3"] {
+        for name in ["A", "B", "B_nat", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "S2", "E_A+DT", "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3", "E_S2+C3"] {
             let s = &systems[name];
             assert_eq!(s["mrr10"].as_array().unwrap().len(), 2, "{name}");
             assert!(s["cost"]["build_ms"].as_f64().is_some(), "{name}");

@@ -12,7 +12,9 @@ use rusqlite::{Connection, params};
 use sch_core::{DocLine, FileKind, FileStat};
 use sch_docs::sections::DocSection;
 use sch_store::{DocFileBatchItem, Store};
+use regex::Regex;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -36,6 +38,9 @@ enum QueryXf {
     /// Terms OR-ed; `marks` keeps combining marks inside terms; `prefix` adds `*` to 2+ char terms.
     Or { marks: bool, prefix: bool },
     And { marks: bool },
+    /// Whole whitespace-delimited words, trimmed of outer punctuation, OR-ed and handed to FTS5 to
+    /// tokenize itself (a word that splits into several tokens becomes a phrase).
+    NativeOr,
     /// Whole terms of 3+ characters, OR-ed (substring match against the trigram index).
     TrigramTerms,
     /// All overlapping character trigrams of every term, OR-ed.
@@ -62,6 +67,7 @@ pub fn specs() -> Vec<Spec> {
     let s = |name, description, tokenizer, index, query| Spec { name, description, tokenizer, index, query };
     vec![
         s("B", "plain unicode61, terms OR-ed (baseline)", "unicode61", IndexXf::Plain, QueryXf::Or { marks: false, prefix: false }),
+        s("B_nat", "plain unicode61, whole words handed to FTS5 (multi-token words become phrases), OR-ed", "unicode61", IndexXf::Plain, QueryXf::NativeOr),
         s("B_and", "plain unicode61, all terms required", "unicode61", IndexXf::Plain, QueryXf::And { marks: false }),
         s("B_pfx", "unicode61 + OR + prefix on 2+ char terms (A without identifier expansion)", "unicode61", IndexXf::Plain, QueryXf::Or { marks: false, prefix: true }),
         s("B_marks", "unicode61 with combining marks as token characters, OR", MARKS, IndexXf::Plain, QueryXf::Or { marks: true, prefix: false }),
@@ -74,6 +80,17 @@ pub fn specs() -> Vec<Spec> {
         s("S", "ship candidate: A's identifier expansion + prefix, plus CJK/Thai bigrams and combining marks", MARKS, IndexXf::ExpandBigram { scripts: Scripts::CjkThai, ascii_only: false }, QueryXf::ExpandBigramPrefix { scripts: Scripts::CjkThai, ascii_only: false }),
         s("S2", "S with identifier expansion restricted to all-ASCII tokens (the proposed fix)", MARKS, IndexXf::ExpandBigram { scripts: Scripts::CjkThai, ascii_only: true }, QueryXf::ExpandBigramPrefix { scripts: Scripts::CjkThai, ascii_only: true }),
     ]
+}
+
+/// Lowercased whitespace-delimited words with leading/trailing non-word characters (anything but
+/// letters, numbers and combining marks) removed and embedded double quotes turned into spaces.
+pub fn native_terms(text: &str) -> Vec<String> {
+    static EDGES: OnceLock<Regex> = OnceLock::new();
+    let edges = EDGES.get_or_init(|| Regex::new(r"^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}]+$").unwrap());
+    text.split_whitespace()
+        .map(|w| edges.replace_all(&w.to_lowercase(), "").replace('"', " ").trim().to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 fn quote_join(terms: &[String], sep: &str, prefix: bool) -> Option<String> {
@@ -94,6 +111,7 @@ fn match_expr(query: &str, xf: QueryXf) -> Option<String> {
     match xf {
         QueryXf::Or { marks, prefix } => quote_join(&split_terms(query, marks), " OR ", prefix),
         QueryXf::And { marks } => quote_join(&split_terms(query, marks), " AND ", false),
+        QueryXf::NativeOr => quote_join(&native_terms(query), " OR ", false),
         QueryXf::TrigramTerms => {
             let terms: Vec<String> = split_terms(query, true)
                 .into_iter()
@@ -441,6 +459,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let idx = StoreIndex::build(dir.path(), &docs).unwrap();
         assert_eq!(idx.search("Моско\u{301}вский", 10).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn native_terms_keep_each_whitespace_chunk_and_trim_only_outer_punctuation() {
+        assert_eq!(native_terms("(Foo) bar-baz, \"q\"? है"), vec!["foo", "bar-baz", "q", "है"]);
+        assert!(native_terms(" ?! ").is_empty());
+    }
+
+    #[test]
+    fn b_nat_hands_whole_words_to_fts5_as_phrases_so_split_fragments_do_not_match() {
+        // unicode61 splits Devanagari at vowel signs; as a phrase the fragments must be adjacent.
+        let docs = [doc("d1", "x", "नमस्ते दुनिया"), doc("d2", "x", "नमस और त अलग अलग")];
+        let fragments = ids(&spec("B"), &docs, "नमस्ते");
+        assert_eq!(fragments.len(), 2, "OR-ed fragments match both: {fragments:?}");
+        assert_eq!(ids(&spec("B_nat"), &docs, "नमस्ते"), vec!["d1"]);
     }
 
     #[test]

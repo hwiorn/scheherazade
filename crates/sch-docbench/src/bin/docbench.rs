@@ -1,4 +1,5 @@
-//! `docbench run <dataset-dir> <result.json> <name> <work-dir>` runs every system over one dataset;
+//! `docbench run <dataset-dir> <result.json> <name> <work-dir> [only,variants]` runs every system (or just
+//! the listed FTS5 variants) over one dataset;
 //! `docbench report <results-dir> <report.md>` renders the per-language results;
 //! `docbench techdocs <out-dir> <n-generated> <seed> <file.md>...` builds the technical-docs corpus
 //! (`corpus.jsonl`), a `sections.tsv` listing, and sentence queries (`queries.tsv`, `qrels.tsv`).
@@ -13,10 +14,11 @@ const BOOTSTRAP_SEED: u64 = 20260;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["run", dataset, out, name, work] => {
+        ["run", dataset, out, name, work, rest @ ..] if rest.len() <= 1 => {
             let ds = Dataset::load(Path::new(dataset))?;
             std::fs::create_dir_all(work)?;
-            let result = run_dataset(name, &ds, Path::new(work))?;
+            let only: Option<Vec<&str>> = rest.first().map(|s| s.split(',').collect());
+            let result = run_dataset(name, &ds, Path::new(work), only.as_deref())?;
             std::fs::write(out, serde_json::to_string(&result)?)?;
             Ok(())
         }
