@@ -16,7 +16,7 @@ over the same corpus per language. Content = title, newline, text.
 
 | name | what |
 |---|---|
-| A | the shipped implementation, driven through `sch_store::Store::commit_file_batch` and `search_doc_sections`. Since 0.6.0 this is S2 (see the S2 row); the `A` columns in `RESULTS.md` and `results/` are the code before that change: `unicode61`, identifier expansion of every token, OR-ed terms, prefix match on 2+ character terms |
+| A | the shipped implementation, driven through `sch_store::Store::commit_file_batch` and `search_doc_sections`. Since 0.6.0 this is S2 (see the S2 row), and since the ICU change S2 plus the ICU words of Han, Kana and Thai runs (`sch_docs::segment`; S2 stays the frozen bigram-only reference); the `A` columns in `RESULTS.md` and `results/` are the code before that change: `unicode61`, identifier expansion of every token, OR-ed terms, prefix match on 2+ character terms |
 | B | plain `unicode61`, query terms OR-ed |
 | B_and | as B, every term required |
 | B_pfx | B plus prefix match on 2+ character terms (A without identifier expansion) |

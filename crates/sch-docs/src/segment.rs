@@ -2,17 +2,17 @@
 //!
 //! The text of these scripts has no spaces, so the FTS5 tokenizer cannot find a word inside it.
 //! `scripts::bigram_runs` already makes overlapping character bigrams; this module adds the words
-//! that ICU4X `icu_segmenter` finds, so a query word matches the same
-//! word in a section as one token. Hangul is not segmented here: Korean keeps its bigrams only.
+//! that ICU4X `icu_segmenter` finds, so a query word matches the same word in a section as one
+//! token. Hangul is not segmented here: Korean keeps its bigrams only.
 //!
 //! The model is `WordSegmenter::try_new_auto`, the fallible form of `new_auto` (icu_segmenter-2.4.0
-//! `src/word.rs:316`; `load_auto` `:903`): the Chinese/Japanese dictionary, and for Thai, Lao, Khmer and Burmese an
-//! LSTM model, all compiled into the binary. Why the LSTM and not the Thai dictionary (the
-//! `try_new_dictionary` model): it is better on short lookups and worse on questions, see the
-//! README, "Document search". `segment_str` returns byte offsets of the break points, starting at
-//! 0 and ending at the string length (`word.rs:722`).
-//! Cutting a run into script pieces before the call is the benchmark's design
-//! (`segment-eval` branch, `arms.rs`, `Arm::run_text`).
+//! `src/word.rs:316`; `load_auto` `:903`): the Chinese/Japanese dictionary, and for Thai, Lao,
+//! Khmer and Burmese an LSTM model, all compiled into the binary. Thai uses the LSTM and not the
+//! dictionary (`try_new_dictionary`) because it is better on short lookups and a smaller binary,
+//! and worse on questions; the numbers are in the README, "Words beside the bigrams".
+//! `segment_str` returns byte offsets of the break points, starting at 0 and ending at the string
+//! length (`word.rs:722`). Cutting a run into script pieces before the call is the benchmark's
+//! design (`segment-eval` branch, `arms.rs`, `Arm::run_text`).
 
 use crate::scripts::{Scripts, bigram_runs, run_pattern, unit_pattern};
 use icu_segmenter::{WordSegmenter, options::WordBreakOptions};
