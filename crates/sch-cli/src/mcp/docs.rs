@@ -385,6 +385,7 @@ fn expand_arg(args: &Value) -> Result<usize> {
 /// The `search_documents` answer for `args` (`query`, `max_results`, `expand`, `section`,
 /// `max_chars`).
 pub fn search_documents(store: &Store, args: &Value, limit: usize) -> Result<DocsAnswer> {
+    let expand = expand_arg(args)?;
     if let Some(key) = args["section"].as_str().filter(|k| !k.trim().is_empty()) {
         let max_chars = args["max_chars"]
             .as_u64()
@@ -395,7 +396,7 @@ pub fn search_documents(store: &Store, args: &Value, limit: usize) -> Result<Doc
     if query.trim().is_empty() {
         anyhow::bail!("provide query, or section to read one section");
     }
-    query_answer(store, query, limit, expand_arg(args)?)
+    query_answer(store, query, limit, expand)
 }
 
 #[cfg(test)]
@@ -736,6 +737,12 @@ mod tests {
         }
         let sec = ask(&s, json!({"section": "Rendering", "expand": 3}));
         assert!(sec.body.starts_with("Section: Rendering"), "{}", sec.body);
+        for bad in [json!("3"), json!(-1), json!(1.5)] {
+            let err = search_documents(&s, &json!({"section": "Rendering", "expand": bad}), 20)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} must be rejected with section= too"));
+            assert!(err.to_string().contains("expand"), "{err}");
+        }
     }
 
     /// The fallback rows for `query` over one document, as text.
