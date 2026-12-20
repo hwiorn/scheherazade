@@ -5,6 +5,7 @@
 //! `remove_diacritics 0|1|2` options) and `trigram` (indexes every three-character sequence, so
 //! queries need at least three characters to match; `case_sensitive`, `remove_diacritics`).
 
+use sch_docs::tokens::expand_identifiers;
 use crate::tokenize::{Scripts, bigram_runs, char_ngrams, split_terms};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -25,6 +26,8 @@ pub struct Doc {
 enum IndexXf {
     Plain,
     Bigram(Scripts),
+    /// The shipped identifier expansion first, then the bigram transform.
+    ExpandBigram(Scripts),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +41,8 @@ enum QueryXf {
     TrigramGrams,
     /// The query run through the same bigram transform as the index, OR-ed.
     Bigram { scripts: Scripts, marks: bool },
+    /// Shipped identifier expansion + bigram transform + prefix on 2+ character terms.
+    ExpandBigramPrefix(Scripts),
 }
 
 /// One FTS5 variant: how the table is declared, how documents are transformed, how queries are built.
@@ -65,6 +70,7 @@ pub fn specs() -> Vec<Spec> {
         s("C3", "trigram, query decomposed into overlapping trigrams OR-ed", "trigram", IndexXf::Plain, QueryXf::TrigramGrams),
         s("D", "unicode61 + Lucene-style CJK bigrams (Han/Hiragana/Katakana/Hangul)", "unicode61", IndexXf::Bigram(Scripts::Cjk), QueryXf::Bigram { scripts: Scripts::Cjk, marks: false }),
         s("DT", "D + Thai bigrams + combining marks as token characters", MARKS, IndexXf::Bigram(Scripts::CjkThai), QueryXf::Bigram { scripts: Scripts::CjkThai, marks: true }),
+        s("S", "ship candidate: A's identifier expansion + prefix, plus CJK/Thai bigrams and combining marks", MARKS, IndexXf::ExpandBigram(Scripts::CjkThai), QueryXf::ExpandBigramPrefix(Scripts::CjkThai)),
     ]
 }
 
@@ -103,6 +109,11 @@ fn match_expr(query: &str, xf: QueryXf) -> Option<String> {
         QueryXf::Bigram { scripts, marks } => {
             quote_join(&split_terms(&bigram_runs(query, scripts), marks), " OR ", false)
         }
+        QueryXf::ExpandBigramPrefix(scripts) => quote_join(
+            &split_terms(&bigram_runs(&expand_identifiers(query), scripts), true),
+            " OR ",
+            true,
+        ),
     }
 }
 
@@ -111,6 +122,10 @@ fn index_text(doc_title: &str, text: &str, xf: IndexXf) -> String {
     match xf {
         IndexXf::Plain => raw,
         IndexXf::Bigram(scripts) => bigram_runs(&raw, scripts),
+        IndexXf::ExpandBigram(scripts) => bigram_runs(
+            &format!("{}\n{}", expand_identifiers(doc_title), expand_identifiers(text)),
+            scripts,
+        ),
     }
 }
 
@@ -366,6 +381,21 @@ mod tests {
         assert_eq!(idx.search("東京", 10).unwrap(), vec![1]);
         // The whole unsegmented run is the only thing that matches.
         assert_eq!(idx.search("东京是日本的首都", 10).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn the_ship_candidate_keeps_identifier_expansion_and_prefix_and_adds_cjk_and_thai_bigrams() {
+        let docs = [
+            doc("p1", "Indexer", "the watcher reindexes changed files"),
+            doc("p2", "Tokens", "getUserName splits into words"),
+            doc("zh1", "地理", "东京是日本的首都"),
+            doc("ko1", "서울", "서울은 대한민국의 수도입니다"),
+        ];
+        let s = spec("S");
+        assert_eq!(ids(&s, &docs, "user name"), vec!["p2"]); // identifier expansion survives
+        assert_eq!(ids(&s, &docs, "reindex"), vec!["p1"]); // prefix on Latin words
+        assert_eq!(ids(&s, &docs, "日本"), vec!["zh1"]); // CJK bigrams
+        assert_eq!(ids(&s, &docs, "수도"), vec!["ko1"]);
     }
 
     #[test]

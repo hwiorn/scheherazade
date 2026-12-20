@@ -13,11 +13,12 @@ use std::time::Instant;
 const DEPTH: usize = 100;
 
 /// The fusion candidates fixed in advance (reciprocal-rank fusion of their components).
-pub const FUSIONS: [(&str, &[&str]); 4] = [
+pub const FUSIONS: [(&str, &[&str]); 5] = [
     ("E_A+DT", &["A", "DT"]),
     ("E_A+C3", &["A", "C3"]),
     ("E_DT+C3", &["DT", "C3"]),
     ("E_A+DT+C3", &["A", "DT", "C3"]),
+    ("E_S+C3", &["S", "C3"]),
 ];
 
 struct Outcome {
@@ -157,7 +158,7 @@ mod tests {
         assert_eq!(out["n_queries"], 2);
         assert_eq!(out["n_docs"], 4);
         let systems = out["systems"].as_object().unwrap();
-        for name in ["A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "E_A+DT", "E_A+C3", "E_DT+C3", "E_A+DT+C3"] {
+        for name in ["A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "E_A+DT", "E_A+C3", "E_DT+C3", "E_A+DT+C3", "E_S+C3"] {
             let s = &systems[name];
             assert_eq!(s["mrr10"].as_array().unwrap().len(), 2, "{name}");
             assert!(s["cost"]["build_ms"].as_f64().is_some(), "{name}");

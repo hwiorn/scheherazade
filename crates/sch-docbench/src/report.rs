@@ -4,9 +4,9 @@ use crate::stats::{Interval, bootstrap_mean_ci, mean, paired_bootstrap_diff};
 use serde_json::Value;
 use std::fmt::Write;
 
-const ORDER: [&str; 15] = [
-    "A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "E_A+DT", "E_A+C3", "E_DT+C3",
-    "E_A+DT+C3",
+const ORDER: [&str; 17] = [
+    "A", "B", "B_and", "B_pfx", "B_marks", "B_rd0", "B_rd2", "C", "C3", "D", "DT", "S", "E_A+DT", "E_A+C3",
+    "E_DT+C3", "E_A+DT+C3", "E_S+C3",
 ];
 const LOW_CONFIDENCE_N: usize = 100;
 
@@ -70,6 +70,25 @@ pub fn render(results: &[Value], iters: usize, seed: u64) -> String {
         };
         if let (Some(a), Some(b), Some(c), Some(d)) = (per("mrr10"), per("ndcg10"), per("recall10"), per("recall100")) {
             let _ = writeln!(out, "| {sys} | {a:.3} | {b:.3} | {c:.3} | {d:.3} |");
+        }
+    }
+
+    out.push_str("\n## Ablations against plain unicode61 (B)\n\nPaired difference of each variant minus B (default `remove_diacritics 1`, no prefix, default token categories); `*` = interval excludes zero.\n\n| language | variant | Δ nDCG@10 | Δ Recall@100 |\n|---|---|---|---|\n");
+    for r in results {
+        let name = r["name"].as_str().unwrap_or("?");
+        if r["systems"].get("B").is_none() {
+            continue;
+        }
+        for v in ["B_pfx", "B_marks", "B_rd0", "B_rd2"] {
+            if r["systems"].get(v).is_none() {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "| {name} | {v} | {} | {} |",
+                delta(&series(&r["systems"]["B"], "ndcg10"), &series(&r["systems"][v], "ndcg10"), iters, seed),
+                delta(&series(&r["systems"]["B"], "recall100"), &series(&r["systems"][v], "recall100"), iters, seed),
+            );
         }
     }
 
@@ -155,6 +174,17 @@ mod tests {
         let en = md.split("### en").nth(1).unwrap();
         let d_row = en.lines().find(|l| l.starts_with("| D ")).unwrap();
         assert!(d_row.contains("+0.000") && !d_row.contains('*'), "{d_row}");
+    }
+
+    #[test]
+    fn ablation_section_compares_variants_with_plain_unicode61_b() {
+        let mut r = result("fr", 40, 0.5, 0.5);
+        r["systems"]["B"] = system(&vec![0.4; 40], 10.0, &vec![1; 40]);
+        r["systems"]["B_rd0"] = system(&vec![0.3; 40], 10.0, &vec![1; 40]);
+        let md = render(&[r], 1000, 1);
+        let part = md.split("## Ablations against plain unicode61 (B)").nth(1).unwrap();
+        let row = part.lines().find(|l| l.starts_with("| fr | B_rd0 ")).unwrap();
+        assert!(row.contains("-0.100") && row.contains('*'), "{row}");
     }
 
     #[test]
