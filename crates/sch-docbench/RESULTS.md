@@ -662,16 +662,23 @@ headings, gains +0.005 to +0.009 and its intervals contain zero. A per-script we
 and was not tried. Not measured: real agent queries over project docs (no such set exists here), the effect of a
 weight below 1, latency (the host was at load average 45 to 95 during the runs).
 
-## Word segmentation study (branch `segment-eval`)
+## Word segmentation study (merged from branch `segment-eval`)
 
-Measured against 0.6.0 (S2 bigrams); 0.7.0 ships the ICU words arm, described in the repository `README.md` ("Words beside the bigrams"; this file has no separate ICU section).
+Historical, measured before 0.7.0, against 0.6.0 (S2 bigrams). 0.7.0 adopted ICU words for Han, Kana and Thai
+with the Thai LSTM model (`WordSegmenter::new_auto`) and a 64+64 term cap (64 bigram terms and 64 word terms),
+and did not adopt lindera ko-dic or charabia; see the repository `README.md`, "Words beside the bigrams" (this
+file has no separate ICU section). 0.7.0 does not ship this study's `icu-dict+bi` arm for Thai: it ships the LSTM
+there, because short title lookups are what an agent types (`README.md`, "Why the Thai LSTM and not the
+dictionary"). Where a recommendation below differs, the repository `README.md` is authoritative. Recommendations
+that 0.7.0 did not follow carry the tag "(superseded in 0.7.0)"; no measured number below was altered.
 
 Question: do dictionary-based word segmenters beat the overlapping character bigrams of S2 for Han, Kana,
 Hangul and Thai text, per language, and at what cost? Hypothesis under test: zh and th score low because
 bigrams do not know word boundaries. Everything below was produced by `segeval` (`src/bin/segeval.rs`,
 `src/arms.rs`, `src/segrun.rs`, `src/segreport.rs`) on MIRACL v1.0 subsets re-prepared for this study
 (`scripts/prep_miracl.py`, seed 42, 1000 queries and 35,000 passages per language, 305 queries for de).
-Nothing in `sch-docs`, `sch-store`, `sch-cli` or `sch-core` was changed.
+Nothing in `sch-docs`, `sch-store`, `sch-cli` or `sch-core` was changed by the study itself (superseded in 0.7.0:
+the 0.7.0 release changed `sch-docs` and `sch-store` to ship ICU words).
 
 ### Verdicts (the rest of the section is the evidence)
 
@@ -679,8 +686,8 @@ Nothing in `sch-docs`, `sch-store`, `sch-cli` or `sch-core` was changed.
 |---|---|---|---|---|
 | zh | adopt | `icu-dict+bi` (ICU4X dictionary words UNION the shipped bigrams) | +0.017 [+0.011, +0.025] on MIRACL questions, +0.004 [+0.000, +0.007] on short title lookups (lookup run used `icu-auto+bi`; `icu-auto` and `icu-dict` give identical zh and ja numbers on questions) | +3.3 MiB binary, Unicode-3.0 data in the crate, no network |
 | ja | adopt | `icu-dict+bi` (same arm as zh) | +0.015 [+0.007, +0.022] questions, +0.007 [+0.002, +0.012] short lookups | same crate, no extra dictionary; the best specialised dictionary (unidic lemma, +0.035) costs +190 MiB |
-| th | adopt | `icu-dict+bi` | +0.063 [+0.053, +0.074] questions (words only: +0.064 [+0.047, +0.080]) | same crate; short-lookup run for dict+bi is missing (see Not verified) |
-| ko | adopt | `lindera-ko-nori+bi` (mecab-ko-dic morphemes, Nori stop tags, UNION bigrams) | +0.027 [+0.019, +0.034] questions, +0.015 [+0.010, +0.021] short lookups; words-only nori is +0.067 [+0.051, +0.083] on questions but -0.021 [-0.032, -0.010] on lookups | +82 MiB binary (15.7 MB if the dictionary is shipped zstd-compressed), Apache-2.0 data, build downloads the dictionary |
+| th | adopt (superseded in 0.7.0: ships the Thai LSTM, not `icu-dict+bi`) | `icu-dict+bi` | +0.063 [+0.053, +0.074] questions (words only: +0.064 [+0.047, +0.080]) | same crate; short-lookup run for dict+bi is missing (see Not verified) |
+| ko | adopt (superseded in 0.7.0: not adopted, +82 MiB and a build-time download) | `lindera-ko-nori+bi` (mecab-ko-dic morphemes, Nori stop tags, UNION bigrams) | +0.027 [+0.019, +0.034] questions, +0.015 [+0.010, +0.021] short lookups; words-only nori is +0.067 [+0.051, +0.083] on questions but -0.021 [-0.032, -0.010] on lookups | +82 MiB binary (15.7 MB if the dictionary is shipped zstd-compressed), Apache-2.0 data, build downloads the dictionary |
 | en ru de es fr ar hi | keep S2 | none of the CJK/Thai arms touches them (`changed passages` column) | 0.000 within 0.002 for every arm of icu, jieba, lindera; charabia moves ar +0.038, ru +0.005, hi +0.004 (normalisation, not segmentation; not adopted here) | none |
 
 Where the data says no: `jieba-rs` plain `cut` does not beat bigrams in zh (-0.002 [-0.016, +0.014]); `charabia`
@@ -1805,6 +1812,7 @@ workload (or where the loss on one is covered by the union form), and the cost i
   that is a lead for a normalisation-only change (Arabic article split and letter folding), not a reason to take
   charabia, which brings a 276 MiB dictionary set with the Japanese and Korean features and an LGPL German word list.
 
+(Superseded in 0.7.0: only `icu_segmenter` was adopted, with the Thai LSTM; the Korean dictionary was not.)
 Combined set recommended: `icu_segmenter` (zh, ja, th) + `lindera` with the ko-dic dictionary only (ko): measured
 binary delta icu +3.3 MiB and ko-dic +82.1 MiB; the two together were not built in one binary (additive by the
 single-feature sizes: about +85.4 MiB; not measured). Without Korean the whole change is +3.3 MiB.
@@ -1812,9 +1820,13 @@ Smallest set that wins: ICU alone covers zh, ja and th within the interval of ev
 except the unidic family in ja (and charabia words-only in zh, which fails on lookups); the only second dependency
 that earns its size is the Korean dictionary.
 
-### Integration plan (not implemented; `sch-docs` and `sch-store` are untouched)
+### Integration plan (written before 0.7.0; superseded in 0.7.0, which implemented the ICU part differently)
 
-`crates/sch-docs/src/tokens.rs` and `scripts.rs`:
+This plan was written when `sch-docs` and `sch-store` were untouched (0.6.0). 0.7.0 changed both and did not follow
+it on Korean (no lindera), on Thai (LSTM, not the dictionary) or on the cap (64 bigram terms plus 64 word terms);
+the file and line references below are as of 0.6.0.
+
+`crates/sch-docs/src/tokens.rs` and `scripts.rs` (as of 0.6.0):
 
 1. `scripts.rs`: expose the class of each unit (Ideo = Han/Hiragana/Katakana/U+30FC/U+FF70, Hangul, Thai) next to
    `bigram_runs`; add `segment_runs(text, &Segmenters) -> String` that is `bigram_runs` with a per-class word list in
@@ -1834,21 +1846,23 @@ that earns its size is the Korean dictionary.
 4. Segmenter dispatch: none is needed for zh/ja/th with ICU. Korean is selected by script class (Hangul), not by
    language detection, so index time and query time agree for the same text.
 
-`crates/sch-store/src/docs.rs` stamp (the stamp is the only thing that forces a reindex):
+`crates/sch-store/src/docs.rs` stamp (the stamp is the only thing that forces a reindex; line numbers as of 0.6.0):
 
-5. `docs.rs:29` `DOC_FTS_FORMAT = "2"` and the stamp written at `docs.rs:380` as `"{DOC_FTS_FORMAT}:{policy}"` must
+5. `docs.rs:29` `DOC_FTS_FORMAT = "2"` and the stamp written at `docs.rs:380` (as of 0.6.0) as `"{DOC_FTS_FORMAT}:{policy}"` must
    change to `"3"` and `"{DOC_FTS_FORMAT}:{SEGMENTER_ID}:{policy}"`, where
    `sch_docs::tokens::SEGMENTER_ID` is a `&'static str` such as
    `icu_segmenter-2.4.0+icu_segmenter_data-2.4.0;lindera-7.4.2:mecab-ko-dic-2.1.1-20180720:nori-stoptags-1:union-bigrams-1`
    (crate versions, dictionary names and versions, the Nori stop-tag list revision, the union flag). Any dictionary,
    ICU data or stop-tag change then changes the stamp.
-6. The check at `docs.rs:413-432` trusts a table without comparing the stamp whenever the extraction policy number is
+6. The check at `docs.rs:413-432` (as of 0.6.0) trusts a table without comparing the stamp whenever the extraction policy number is
    at least `FTS_FORMAT_MIN_POLICY` (12): `writes_current_format(&policy)` short-circuits before `stamp == ...`. That
    shortcut would keep an old bigram-only table after the segmenter change, so either bump the extraction policy past
    the current one or drop the shortcut for tables whose stamp lacks the current `SEGMENTER_ID`
    (`trusted = stamp == format!(".. {SEGMENTER_ID} ..")` first). The rebuild path (`rebuild_stale_doc_fts`,
    `REBUILD_WAIT` 300 s) already refills rows through `index_text`, so the rebuild itself needs no change; its time
-   grows by 1.9 to 3.5 times for the segmented scripts (index CPU table above) and the Thai LSTM must not be used.
+   grows by 1.9 to 3.5 times for the segmented scripts (index CPU table above) and the Thai LSTM must not be used (superseded in 0.7.0: it ships the Thai LSTM, because the
+LSTM wins short title lookups by +0.047 and loses questions by -0.011; see `README.md`, "Why the Thai LSTM and not
+the dictionary").
 7. Tests to add with the change: a stamp mismatch rebuilds; the identifier-glued-to-Hangul tests of this study; the
    edge-case panic/determinism test over the production segmenters; a golden Korean case
    (`서울은 대한민국의 수도입니다` -> `서울 대한 민국 수도 이` plus bigrams) pinned to the dictionary version.
