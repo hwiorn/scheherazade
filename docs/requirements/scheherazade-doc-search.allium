@@ -137,7 +137,7 @@ system SchehrazadeDocSearch {
   //        bookkeeping_writes_are_skipped_while_the_rebuild_holds_the_write_lock
 
   invariant DS17_ProgressAndEta:
-    "The rebuild counts the sections it has refilled and weighs them by their text (bytes of heading path and text, summed once up front inside the transaction), because a long section costs more than a short one and Thai or Chinese text more than English of the same length. It publishes the count per row and the weighted progress per batch of 200 rows or 250 ms, through atomics and a poison-tolerant mutex, never per row under a lock. The estimate says 'estimating...' until 2 s have passed and 2% of the work is done, then 'about <time> left (estimate)' from the remaining weight over an exponentially smoothed rate (weight 0.3 for the newest batch), rounded to whole seconds (at least 1), minutes or hours, 'finishing...' from 99%, and 'no progress for <N> s' instead of an estimate once nothing has moved for more than 30 s. The estimate is always labelled an estimate and never zero or negative while the rebuild runs."
+    "The rebuild counts the sections it has refilled and weighs them by their text (bytes of heading path and text, summed once up front inside the transaction), because a long section costs more than a short one and Thai or Chinese text more than English of the same length. It publishes the count per row and the weighted progress per batch of 200 rows or 250 ms, through atomics and a poison-tolerant mutex, never per row under a lock. The estimate says 'estimating...' until 2 s have passed and 2% of the work is done, then 'about <time> left (estimate)' from the remaining weight over an exponentially smoothed rate (weight 0.3 for the newest batch), rounded to whole seconds (at least 1), minutes or hours, 'finishing...' from 99%, and 'no progress for <N> s' instead of an estimate once nothing has moved for more than 30 s of the copy itself: while the attempt waits for a write lock another process holds the line says 'waiting for another process', and while it sums the weights up front 'measuring the work', never 'no progress'. A retry starts again from zero (no percent of the attempt before) and keeps counting the elapsed time from the first start. A time left of any size is rounded without overflow. The estimate is always labelled an estimate and never zero or negative while the rebuild runs."
   // proof: sch_store::doc_rebuild_eta_tests::nothing_is_estimated_before_two_seconds_and_two_percent,
   //        a_steady_rate_gives_the_time_left_and_the_counts_in_the_status_line,
   //        a_burst_moves_the_estimate_less_than_the_burst_itself,
@@ -145,23 +145,41 @@ system SchehrazadeDocSearch {
   //        a_rebuild_that_stops_moving_says_so_instead_of_a_stale_estimate,
   //        the_last_percent_says_finishing_and_an_estimate_is_never_zero,
   //        the_time_left_is_rounded_to_a_human_unit_and_labelled_an_estimate,
+  //        waiting_for_a_lock_or_measuring_the_work_is_not_reported_as_no_progress,
+  //        waiting_again_forgets_the_progress_of_the_attempt_before,
+  //        an_estimate_of_any_size_is_rounded_without_overflow,
+  //        sch_store::doc_rebuild::tests::a_time_left_of_any_size_is_rounded_without_overflow,
+  //        sch_store::doc_rebuild_tests::a_retry_that_waits_for_the_lock_says_so_and_does_not_show_the_attempt_before,
   //        sch_store::doc_rebuild_tests::the_progress_of_a_running_rebuild_counts_the_rows_refilled
 
   invariant DS18_FinishWithoutRestart:
-    "When the rebuild commits, the status line disappears with no restart, the next syncs and the file watcher catch up (the watcher records edits as pending while it waits and runs one catch-up after), and the first document answer after the finish starts with one line 'status: document index rebuilt (<N> sections in <T> s)'; later answers do not repeat it. index_status carries a rebuild object (state idle, running, done or failed; done; total; started_at; eta_seconds or null; error or null) for a client that polls."
+    "When the rebuild commits, the status line disappears with no restart, the next syncs and the file watcher catch up (the watcher records edits as pending while it waits and runs one catch-up after, on every attempt of the rebuild including the retries after a failure: a sync that is held back by the rebuild is deferred, not done, so it keeps every pending edit, owes its full scan again and spends no retry; the catch-up at start waits again when a rebuild begins between its wait and its run; and the communities are not refreshed against the held lock), and the first document answer after the finish starts with one line 'status: document index rebuilt (<N> sections in <T> s)'; later answers do not repeat it, and a process whose rebuild found the work already done by another process announces nothing. index_status carries a rebuild object (state idle, running, done or failed; done; total; started_at; eta_seconds or null; error or null) for a client that polls."
   // proof: sch-cli src/mcp/rebuild_status_tests.rs::when_it_finishes_the_status_goes_away_and_a_one_line_notice_comes_once,
   //        index_status_reports_the_rebuild_for_a_client_that_polls,
   //        a_sync_request_while_it_runs_does_not_wait_for_the_lock_and_catches_up_after,
   //        sch-cli tests/mcp_rebuild_status.rs::the_servers_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_after,
-  //        sch_store::doc_rebuild_tests::a_finished_rebuild_announces_itself_once_and_the_report_says_done
+  //        sch_store::doc_rebuild_tests::a_finished_rebuild_announces_itself_once_and_the_report_says_done,
+  //        a_process_that_finds_the_work_done_by_another_announces_nothing,
+  //        sch-cli src/mcp/rebuild_status_tests.rs::an_edit_saved_while_a_retry_of_the_rebuild_runs_is_indexed_after_it_not_lost,
+  //        sch-cli src/watcher.rs::tests::a_sync_held_back_by_the_rebuild_is_neither_done_nor_a_lock_wait,
+  //        a_deferred_sync_keeps_every_pending_edit_and_spends_no_retry,
+  //        a_deferred_full_scan_is_asked_for_again,
+  //        a_catch_up_deferred_by_a_rebuild_that_began_after_the_wait_waits_again_and_runs,
+  //        a_stop_while_waiting_out_the_rebuild_ends_the_catch_up_without_running_it
 
   invariant DS19_FailureAndInterruption:
-    "A failed attempt leaves the old table untouched and reads 'status: document index rebuild failed: <reason>; run scheherazade index'; it is tried again after 30 s, 2 min and 10 min (no tight loop), reads '<reason>; trying again in <N> s' while it waits, with no lock held and no second worker started, and stays failed after the last until the next open or scheherazade index. A process killed in the middle of the rebuild leaves the old index whole (the transaction never committed) and the next start rebuilds again from the beginning: the rebuild is not resumable. A failure left in the state is forgotten once the table is current again."
+    "A failed attempt leaves the old table untouched and reads 'status: document index rebuild failed: <reason>; run scheherazade index'; it is tried again after 30 s, 2 min and 10 min (no tight loop), reads '<reason>; trying again in <N> s' while it waits, with no lock held and no second worker started, and stays failed after the last until the next open or scheherazade index. A process killed in the middle of the rebuild leaves the old index whole (the transaction never committed) and the next start rebuilds again from the beginning: the rebuild is not resumable. A failure left in the state is forgotten only once nothing is left to rebuild by the same rule that starts a rebuild (a table whose format is current but whose rows the policy rules do not trust is still stale), and a question the connection cannot answer keeps it. A reason is one line: control characters become spaces and it is cut at 300 characters, in the status line and in index_status. A panic on the rebuild thread is a failure like any other (the old table stays whole, nothing a reader touches is poisoned, no tight loop, the tools keep answering), and the next open starts over. The kill test holds a rebuild that cannot finish before the kill."
   // proof: sch_store::doc_rebuild_tests::a_failed_rebuild_reports_why_keeps_the_old_table_and_the_next_open_rebuilds_again,
   //        a_failed_rebuild_retries_after_the_backoff_and_stops_after_the_last_delay,
   //        a_rebuild_waiting_to_retry_is_failed_to_readers_and_is_not_started_twice,
   //        a_failed_report_carries_the_reason_and_the_status_line_says_what_to_run,
   //        sch-cli src/mcp/rebuild_status_tests.rs::a_failed_rebuild_is_reported_with_what_to_run_and_the_old_table_stays,
+  //        sch_store::doc_rebuild_tests::a_failure_is_forgotten_once_another_process_has_made_the_table_current,
+  //        a_final_failure_stays_reported_while_the_trust_rules_still_call_the_table_stale,
+  //        a_failure_reason_is_one_clean_line_of_at_most_300_characters,
+  //        a_panic_on_the_rebuild_thread_fails_the_rebuild_and_poisons_nothing,
+  //        sch_store::doc_rebuild::tests::a_reason_loses_its_control_characters_and_is_cut_at_300_characters,
+  //        sch-cli src/mcp/rebuild_status_tests.rs::a_panic_on_the_rebuild_thread_leaves_the_tools_answering_and_reports_the_failure,
   //        sch-cli tests/mcp_rebuild_status.rs::killing_the_server_in_the_middle_of_the_rebuild_leaves_the_old_index_whole
 
   invariant DS20_CliShowsTheSameLine:
@@ -173,4 +191,10 @@ system SchehrazadeDocSearch {
   invariant DS21_NoShadowTableSwap:
     "The rebuild is not a shadow table swapped in with RENAME: FTS5 does rename, but a sync that writes into the live table while the shadow is filled is lost by the swap, and keeping the two in step needs a change log and a catch-up of its own. Nor is it chunked and resumable: a half-filled table could be served, and the stamp could not say so. The single transaction stays; what changed is who waits for it."
   // proof: sch_store::doc_rebuild_tests::an_fts5_table_renames_but_a_swap_loses_what_was_written_during_the_shadow_build
+
+  invariant DS22_StatusKeepsTheExploreBudget:
+    "explore's hard budget_chars holds with a status line in the answer: the finished notice is counted before the document fallback is fitted (and consumed only then), and while the rebuild runs the whole status line is replaced by a short one ('status: rebuilding the document index (<pct>%); document search is unavailable') when the long one does not fit. search_documents with section= answers normally during the rebuild, and with expand= it carries the status like any query."
+  // proof: sch-cli src/mcp/rebuild_status_tests.rs::explore_holds_its_hard_budget_with_the_rebuild_status_in_the_answer,
+  //        explore_holds_its_hard_budget_when_the_finished_notice_and_the_fallback_share_it,
+  //        reading_one_section_works_during_the_rebuild_and_expand_carries_the_status
 }

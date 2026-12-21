@@ -250,7 +250,7 @@ fn the_servers_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_aft
 /// Sections of Thai text, the script whose rebuild is slowest, in enough numbers that the
 /// rebuild is still running when the test looks.
 fn write_thai_docs(root: &Path, files: usize, per_file: usize) -> usize {
-    let line = "กรุงเทพมหานครเป็นเมืองหลวงของประเทศไทยและเป็นศูนย์กลางการปกครอง ".repeat(6);
+    let line = "กรุงเทพมหานครเป็นเมืองหลวงของประเทศไทยและเป็นศูนย์กลางการปกครอง ".repeat(60);
     for f in 0..files {
         let mut text = String::new();
         for s in 0..per_file {

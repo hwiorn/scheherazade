@@ -289,16 +289,26 @@ impl McpServer {
                 if let Some(hint) = suggestion_line(&eng, query) {
                     out.push_str(&hint);
                 }
+                let banner_len = text::pending_banner(&freshness).map_or(0, |b| b.len());
                 match store.doc_index_unavailable() {
-                    // Not an answer that no section matched: say the documents were not searched.
-                    Some(why) => doc_status = format!("{}\n", why.status_line()),
+                    // Not an answer that no section matched: say the documents were not searched,
+                    // in the short form when the whole line does not fit the budget.
+                    Some(why) => {
+                        let room = opts.budget.saturating_sub(out.len() + banner_len);
+                        let full = why.status_line();
+                        doc_status = if full.len() < room {
+                            format!("{full}\n")
+                        } else {
+                            format!("{}\n", why.short_status_line())
+                        };
+                    }
                     None => {
+                        let notice_len = self.finished_line_len();
                         let rows = fallback_rows(&store, query).unwrap_or_else(|e| {
                             tracing::warn!("explore: the document fallback failed: {e:#}");
                             Vec::new()
                         });
-                        let banner_len = text::pending_banner(&freshness).map_or(0, |b| b.len());
-                        append_fallback(&mut out, &rows, opts.budget, banner_len);
+                        append_fallback(&mut out, &rows, opts.budget, banner_len + notice_len);
                         doc_status = self.rebuilt_line();
                     }
                 }

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const GUIDE: &str = "# 首都\n东京是日本的首都。\n\n# Zebra\nquuxzebra is a note about zebras.\n\n# Third\nplain closing section\n";
+const GUIDE: &str = "# 首都\n东京是日本的首都。\n\n# Zebra\nquuxzebra is a long note about zebras, which keeps the one fallback row of the explore budget tests wide enough to matter, so that a notice line has to be fitted beside it.\n\n# Third\nplain closing section\n";
 
 /// A project with a code file and a document, indexed, and then left as 0.6.0 left an index:
 /// the document FTS table declared with the old tokenizer. Returns its config.
@@ -424,4 +424,118 @@ fn an_edit_saved_while_a_retry_of_the_rebuild_runs_is_indexed_after_it_not_lost(
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(watcher);
+}
+
+#[tokio::test]
+async fn explore_holds_its_hard_budget_with_the_rebuild_status_in_the_answer() {
+    let paused = Paused::new().await;
+    for budget in [300usize, 301, 320, 360, 420, 500, 700] {
+        let out = call(
+            &paused.srv,
+            "explore",
+            json!({"query": "quuxzebra", "budget_chars": budget}),
+        )
+        .await;
+        assert!(
+            out.len() <= budget,
+            "budget {budget}: {} chars: {out}",
+            out.len()
+        );
+        assert!(out.starts_with("status: "), "{out}");
+        assert!(out.contains("no symbols match"), "{out}");
+    }
+    paused.finish();
+}
+
+#[tokio::test]
+async fn explore_holds_its_hard_budget_when_the_finished_notice_and_the_fallback_share_it() {
+    let mut with_fallback = 0;
+    for budget in (300..=460usize).step_by(8) {
+        let paused = Paused::new().await;
+        paused.finish();
+        let out = call(
+            &paused.srv,
+            "explore",
+            json!({"query": "quuxzebra", "budget_chars": budget}),
+        )
+        .await;
+        assert!(
+            out.len() <= budget,
+            "budget {budget}: {} chars: {out}",
+            out.len()
+        );
+        assert!(out.starts_with("status: document index rebuilt ("), "{out}");
+        with_fallback += usize::from(out.contains("docs fallback"));
+        let again = call(
+            &paused.srv,
+            "explore",
+            json!({"query": "quuxzebra", "budget_chars": budget}),
+        )
+        .await;
+        assert!(!again.contains("status:"), "announced once: {again}");
+    }
+    assert!(with_fallback > 0, "some budget has room for both");
+}
+
+#[tokio::test]
+async fn reading_one_section_works_during_the_rebuild_and_expand_carries_the_status() {
+    let paused = Paused::new().await;
+    let section = call(&paused.srv, "search_documents", json!({"section": "Zebra"})).await;
+    assert!(section.contains("quuxzebra"), "{section}");
+    assert!(!section.contains("status:"), "{section}");
+    let expanded = call(
+        &paused.srv,
+        "search_documents",
+        json!({"query": "zebra", "expand": 2}),
+    )
+    .await;
+    assert!(expanded.starts_with(RUNNING_PREFIX), "{expanded}");
+    assert!(expanded.contains("no document results"), "{expanded}");
+    paused.finish();
+}
+
+#[tokio::test]
+async fn a_panic_on_the_rebuild_thread_leaves_the_tools_answering_and_reports_the_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = seeded(dir.path());
+    let hook: RowHook = Arc::new(|done| {
+        if done == 1 {
+            panic!("injected panic on the rebuild thread");
+        }
+        Ok(())
+    });
+    let srv = McpServer::open_with(
+        cfg.clone(),
+        true,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: vec![Duration::from_millis(50); 3],
+            ..RebuildOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        srv.rebuild
+            .as_ref()
+            .unwrap()
+            .wait_while_running(Duration::from_secs(30))
+    );
+    let docs = call(&srv, "search_documents", json!({"query": "zebra"})).await;
+    assert!(
+        docs.starts_with("status: document index rebuild failed: ")
+            && docs.contains("panicked")
+            && docs.contains("; run scheherazade index\n"),
+        "{docs}"
+    );
+    let code = call(&srv, "find_symbol", json!({"query": "alpha"})).await;
+    assert!(code.contains("alpha"), "{code}");
+    let status: Value = serde_json::from_str(&call(&srv, "index_status", json!({})).await).unwrap();
+    assert_eq!(status["rebuild"]["state"], "failed");
+    assert!(
+        status["rebuild"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("panicked")
+    );
 }

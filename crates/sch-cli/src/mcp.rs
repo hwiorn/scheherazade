@@ -105,6 +105,14 @@ impl McpServer {
         }))
     }
 
+    /// Bytes the finished notice will take in the next document answer, without consuming it.
+    fn finished_line_len(&self) -> usize {
+        self.rebuild
+            .as_ref()
+            .and_then(DocRebuild::peek_finished_line)
+            .map_or(0, |line| line.len() + 1)
+    }
+
     /// The one line that tells a waiting client its rebuild is over, for the first document
     /// answer after it; empty when there is nothing to announce.
     fn rebuilt_line(&self) -> String {
