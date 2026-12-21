@@ -359,9 +359,11 @@ mod tests {
         }
     }
 
+    type FileFixture<'a> = (&'a str, &'a [Sym<'a>], &'a [(&'a str, &'a str)]);
+
     /// An index of Python files, each with its functions and the call hints written under a
     /// function name. No edge is resolved: tests add the edges they want.
-    fn index(files: &[(&str, &[Sym<'_>], &[(&str, &str)])]) -> Store {
+    fn index(files: &[FileFixture<'_>]) -> Store {
         let mut store = Store::open_in_memory().unwrap();
         for (path, symbols, hints) in files {
             let records: Vec<SymbolRecord> = symbols

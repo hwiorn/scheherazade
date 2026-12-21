@@ -19,6 +19,7 @@ pub fn mean(xs: &[f64]) -> f64 {
 pub struct Rng(pub u64);
 
 impl Rng {
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -28,7 +29,7 @@ impl Rng {
     }
     pub fn below(&mut self, n: usize) -> usize {
         // Lemire's multiply-shift range reduction; the bias is below 2^-32 for the sizes used here.
-        ((self.next() >> 32) * n as u64 >> 32) as usize
+        (((self.next() >> 32) * n as u64) >> 32) as usize
     }
 }
 

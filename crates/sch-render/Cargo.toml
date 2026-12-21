@@ -6,6 +6,5 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-sch-core = { path = "../sch-core" }
 serde.workspace = true
 serde_json.workspace = true

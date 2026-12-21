@@ -119,10 +119,10 @@ fn actix_resource(call: Node<'_>, src: &[u8], out: &mut Vec<RouteHit>) {
         }
         cur = outer;
     }
-    if bindings.is_empty() {
-        if let Some(h) = direct {
-            bindings.push((ANY_METHOD.to_string(), Some(h), "actix"));
-        }
+    if bindings.is_empty()
+        && let Some(h) = direct
+    {
+        bindings.push((ANY_METHOD.to_string(), Some(h), "actix"));
     }
     for (method, handler, framework) in bindings {
         out.push(hit_at(call, src, &method, path.clone(), framework, handler));

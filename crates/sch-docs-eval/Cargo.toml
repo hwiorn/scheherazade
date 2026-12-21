@@ -13,4 +13,6 @@ rusqlite.workspace = true
 sch-core = { path = "../sch-core" }
 sch-docs = { path = "../sch-docs" }
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true

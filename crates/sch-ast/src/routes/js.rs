@@ -224,8 +224,7 @@ fn route(call: Node<'_>, src: &[u8], verb: &str, path: String, rest: &[Node<'_>]
     while parts.len() > 1 && parts.last().is_some_and(|n| n.kind() == "object") {
         parts.pop();
     }
-    if parts.last().is_some_and(|n| n.kind() == "array") {
-        let array = parts.pop().expect("checked");
+    if let Some(array) = parts.pop_if(|n| n.kind() == "array") {
         let mut cursor = array.walk();
         if let Some(last) = array.named_children(&mut cursor).last() {
             parts.push(last);

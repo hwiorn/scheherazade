@@ -988,7 +988,6 @@ fn run_sync(
         extract_failed,
         extract_failed_count,
         deletions_refused,
-        ..Default::default()
     })
 }
 
@@ -1731,7 +1730,8 @@ mod tests {
         assert_matches_full_recompute(dir.path(), &store, "initial");
 
         let root = dir.path();
-        let steps: Vec<(&str, Box<dyn Fn()>, Vec<&str>)> = vec![
+        type ScopedStep<'a> = (&'a str, Box<dyn Fn() + 'a>, Vec<&'a str>);
+        let steps: Vec<ScopedStep<'_>> = vec![
             (
                 "a new definition satisfies a pending reference",
                 Box::new(|| std::fs::write(root.join("z.rs"), "pub fn helper_two() {}\n").unwrap()),
@@ -1927,7 +1927,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         };
-        let steps: Vec<(&str, Box<dyn Fn()>, Vec<&str>)> = vec![
+        type ScopedStep<'a> = (&'a str, Box<dyn Fn() + 'a>, Vec<&'a str>);
+        let steps: Vec<ScopedStep<'_>> = vec![
             (
                 "a second module of the same name makes the path ambiguous",
                 Box::new(|| {

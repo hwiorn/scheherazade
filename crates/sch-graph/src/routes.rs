@@ -464,7 +464,10 @@ mod tests {
             sym(2, "ctrl.js", "show", "function", (0, 9)),
         ];
         let h = hint("routes.js", "GET /a", "express:show");
-        assert_eq!(one(&syms, &[h.clone()]).handler_symbol_id, Some(2));
+        assert_eq!(
+            one(&syms, std::slice::from_ref(&h)).handler_symbol_id,
+            Some(2)
+        );
         syms.push(sym(3, "ctrl2.js", "show", "function", (0, 9)));
         let b = one(&syms, &[h]);
         assert_eq!(b.status, RouteStatus::Unresolved);

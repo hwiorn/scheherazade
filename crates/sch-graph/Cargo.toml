@@ -10,7 +10,6 @@ anyhow.workspace = true
 sch-core = { path = "../sch-core" }
 sch-store = { path = "../sch-store" }
 serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

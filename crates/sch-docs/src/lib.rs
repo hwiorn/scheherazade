@@ -156,10 +156,8 @@ fn extract_xml_text_nodes(
                     in_text = true;
                 }
             }
-            Ok(Event::Text(e)) => {
-                if in_text && let Ok(t) = e.unescape() {
-                    current.push_str(&t);
-                }
+            Ok(Event::Text(e)) if in_text && let Ok(t) = e.unescape() => {
+                current.push_str(&t);
             }
             Ok(Event::CData(e)) => {
                 if in_text {
