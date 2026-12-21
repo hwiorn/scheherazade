@@ -31,28 +31,51 @@
 
 ## Installation
 
-### Prebuilt Binary (macOS, Linux, Windows)
+### 1. One-Liner Auto-Install (Binary + MCP + AI Skill)
 
-Download the latest release from [GitHub Releases](https://github.com/hwiorn/scheherazade/releases/latest) and place it on your `PATH` (e.g. `~/.local/bin/scheherazade`):
+Downloads the latest prebuilt binary (with SHA-256 verification to `~/.local/bin/scheherazade`), installs the `SKILL.md` agent guide, and automatically registers the MCP server for **Claude Code**, **Gemini CLI / Antigravity**, **Cursor**, and **Codex**:
 
 ```bash
-# Example: Linux x86_64
-curl -fL "https://github.com/hwiorn/scheherazade/releases/latest/download/scheherazade-x86_64-unknown-linux-gnu" \
-  -o ~/.local/bin/scheherazade && chmod +x ~/.local/bin/scheherazade
+# Register for all supported AI clients
+curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/install-mcp.sh | bash
+
+# Or target a single client: claude | gemini | agy | cursor | codex
+curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/install-mcp.sh | bash -s -- claude
 ```
 
-Available targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc.exe`, `aarch64-pc-windows-msvc.exe` (with `SHA256SUMS.txt`).
+If you already cloned the repo, run `./scripts/install-mcp.sh [claude|gemini|agy|cursor|codex|all]` directly.
 
-### Build from Source
+### 2. Per-Client MCP CLI / Manual Binary
 
 ```bash
+# Binary-only installer (macOS & Linux, x86_64 / arm64)
+curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/install.sh | bash
+
+# Or build from source
 cargo install --path crates/sch-cli
 ```
 
-### Emacs & Agent Guidance
+Then register with your client's CLI (or add to `mcp.json` below):
 
-- **Emacs**: Install via `elpaca` pointing at `hwiorn/scheherazade` (`:files ("elisp/*.el")`).
-- **AI Agents / Subagents**: Run `scheherazade hint` to print a compact 6-line marker-fenced snippet for `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`, or see [skills/](skills/).
+```bash
+claude mcp add scheherazade -- scheherazade mcp
+codex mcp add scheherazade -- scheherazade mcp
+gemini mcp add scheherazade scheherazade mcp
+```
+
+Prebuilt binaries for macOS, Linux, and Windows (`x86_64` / `aarch64`, with `SHA256SUMS.txt`) are also available on [GitHub Releases](https://github.com/hwiorn/scheherazade/releases/latest).
+
+### 3. Emacs (Auto-Binary Download)
+
+```elisp
+(use-package scheherazade
+  :ensure (:host github :repo "hwiorn/scheherazade" :files ("elisp/*.el"))
+  :config
+  (scheherazade-ensure-binary-async)
+  (scheherazade-setup-mason-path))
+```
+
+For subagent prompt snippets (`AGENTS.md` / `CLAUDE.md` / `GEMINI.md`), run `scheherazade hint` or see [skills/](skills/).
 
 ## CLI Quick Reference
 

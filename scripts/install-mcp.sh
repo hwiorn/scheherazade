@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
+  ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+else
+  ROOT=""
+fi
 BIN="${SCHEHERAZADE_BIN:-$(command -v scheherazade || echo "$HOME/.local/bin/scheherazade")}"
 CLIENT="${1:-all}"
 
@@ -59,7 +64,7 @@ download_release_binary() {
 }
 
 if [ ! -x "$BIN" ]; then
-  if [ -x "$ROOT/target/release/scheherazade" ]; then
+  if [ -n "$ROOT" ] && [ -x "$ROOT/target/release/scheherazade" ]; then
     mkdir -p "$HOME/.local/bin"
     cp "$ROOT/target/release/scheherazade" "$HOME/.local/bin/scheherazade"
     chmod +x "$HOME/.local/bin/scheherazade"
@@ -71,8 +76,13 @@ fi
 
 install_skill() {
   local dest="$1"
+  local repo="${SCHEHERAZADE_GITHUB_REPO:-hwiorn/scheherazade}"
   mkdir -p "$dest"
-  cp "$ROOT/skills/scheherazade/SKILL.md" "$dest/SKILL.md"
+  if [ -n "$ROOT" ] && [ -f "$ROOT/skills/scheherazade/SKILL.md" ]; then
+    cp "$ROOT/skills/scheherazade/SKILL.md" "$dest/SKILL.md"
+  else
+    curl -fsSL "https://raw.githubusercontent.com/${repo}/main/skills/scheherazade/SKILL.md" -o "$dest/SKILL.md"
+  fi
   echo "  [skill] installed -> $dest/SKILL.md"
 }
 
@@ -157,7 +167,11 @@ case "$CLIENT" in
     ;;
 esac
 
-echo "Done! For Emacs integration, add to your init.el:"
-echo "  (add-to-list 'load-path \"$ROOT/elisp\")"
-echo "  (require 'scheherazade)"
-echo "  (scheherazade-setup-mason-path)"
+if [ -n "$ROOT" ]; then
+  echo "Done! For Emacs integration, add to your init.el:"
+  echo "  (add-to-list 'load-path \"$ROOT/elisp\")"
+  echo "  (require 'scheherazade)"
+  echo "  (scheherazade-setup-mason-path)"
+else
+  echo "Done! For Emacs integration, install hwiorn/scheherazade via elpaca (see README.md)."
+fi
