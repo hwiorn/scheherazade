@@ -290,51 +290,6 @@ async fn a_failed_rebuild_is_reported_with_what_to_run_and_the_old_table_stays()
 }
 
 #[tokio::test]
-async fn the_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_after() {
-    let paused = Paused::new().await;
-    let root = paused.cfg.project_root.clone();
-    let watcher = crate::watcher::spawn(
-        &paused.cfg,
-        crate::watcher::WatchOptions {
-            debounce: Duration::from_millis(100),
-        },
-    )
-    .expect("watcher starts");
-    // The watches are installed on the watcher's own thread: write again until it has seen one.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut round = 0;
-    while crate::watcher::pending_edits(&root).1 == 0 {
-        assert!(Instant::now() < deadline, "the watcher never saw the edit");
-        round += 1;
-        std::fs::write(
-            root.join("src/lib.rs"),
-            format!("pub fn alpha() -> i32 {{ 1 }}\npub fn gamma() -> i32 {{ 3 }}\n// {round}\n"),
-        )
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let reader = Store::open_readonly(&paused.cfg.db_path).unwrap();
-    let names = |s: &Store| -> Vec<String> {
-        s.all_symbols()
-            .unwrap()
-            .into_iter()
-            .map(|x| x.name)
-            .collect()
-    };
-    assert!(
-        !names(&reader).iter().any(|n| n == "gamma"),
-        "no sync ran while the rebuild held the lock"
-    );
-    paused.finish();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !names(&reader).iter().any(|n| n == "gamma") {
-        assert!(Instant::now() < deadline, "the catch-up sync never ran");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    drop(watcher);
-}
-
-#[tokio::test]
 async fn an_ediff_review_is_refused_while_the_rebuild_holds_the_lock_and_leaves_no_file() {
     let paused = Paused::new().await;
     let before = std::fs::read_dir(std::env::temp_dir())

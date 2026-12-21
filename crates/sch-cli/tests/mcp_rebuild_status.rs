@@ -21,11 +21,18 @@ struct Server {
 
 impl Server {
     fn start(root: &Path) -> Self {
-        let mut child = Command::new(BIN)
-            .arg("--project")
-            .arg(root)
-            .arg("mcp")
-            .env("SCHEHERAZADE_NO_WATCH", "1")
+        Self::start_with(root, true)
+    }
+
+    fn start_with(root: &Path, no_watch: bool) -> Self {
+        let mut command = Command::new(BIN);
+        command.arg("--project").arg(root).arg("mcp");
+        if no_watch {
+            command.env("SCHEHERAZADE_NO_WATCH", "1");
+        } else {
+            command.env_remove("SCHEHERAZADE_NO_WATCH");
+        }
+        let mut child = command
             .env("SCHEHERAZADE_SYNC_TTL_SECS", "0")
             .env("SCHEHERAZADE_TOOL_PROFILE", "full")
             .env_remove("RUST_LOG")
@@ -172,6 +179,72 @@ fn the_server_answers_and_reports_the_rebuild_while_another_process_holds_the_wr
     let again = server.call("search_documents", json!({"query": "zebra"}));
     assert!(!again.contains("status:"), "{again}");
     assert_eq!(notices, 1, "the finished notice comes once: {done}");
+}
+
+#[test]
+fn the_servers_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("guide.md"), "# 首都\n东京是日本的首都。\n").unwrap();
+    std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+    index(&root);
+    let holder = Store::open(&db(&root)).unwrap();
+    holder
+        .connection()
+        .execute_batch(&format!(
+            "UPDATE sch_meta SET value = '{OLD_STAMP}' WHERE key = 'doc_fts_format';
+             BEGIN IMMEDIATE;"
+        ))
+        .unwrap();
+    let mut server = Server::start_with(&root, false);
+    server.request("initialize", json!({}), Duration::from_secs(10));
+
+    // The watches are installed on the watcher's own thread: write again until it has seen one.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut round = 0;
+    loop {
+        round += 1;
+        std::fs::write(
+            root.join("b.rs"),
+            format!("pub fn gamma_symbol() {{}}\n// {round}\n"),
+        )
+        .unwrap();
+        let seen = server.call("find_symbol", json!({"query": "alpha"}));
+        if seen.contains("<document index rebuilding>") && seen.contains("b.rs") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the edit was never reported as pending: {seen}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    {
+        let reader = Store::open_readonly(&db(&root)).unwrap();
+        assert!(
+            reader
+                .get_symbols_by_exact_name("gamma_symbol", 5)
+                .unwrap()
+                .is_empty(),
+            "no sync ran while the rebuild held the lock"
+        );
+    }
+
+    holder.connection().execute_batch("ROLLBACK").unwrap();
+    // No tool call from here on: only the watcher can bring the edit into the index.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let reader = Store::open_readonly(&db(&root)).unwrap();
+        if !reader
+            .get_symbols_by_exact_name("gamma_symbol", 5)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the watcher never caught up");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Sections of Thai text, the script whose rebuild is slowest, in enough numbers that the

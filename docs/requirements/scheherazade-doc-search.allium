@@ -128,12 +128,12 @@ system SchehrazadeDocSearch {
   //        sch-cli tests/mcp_rebuild_status.rs::the_server_answers_and_reports_the_rebuild_while_another_process_holds_the_write_lock
 
   invariant DS16_StatusLineInsteadOfPartialAnswers:
-    "While the rebuild runs, a document search (search_documents with query, and the document fallback of explore when no symbol matches) answers with a first line 'status: rebuilding the document index (one time after an upgrade): <done> of <total> sections (<pct>%), <elapsed> elapsed, <eta>; document search is unavailable until it finishes; code tools are unaffected' and no results: never the old table, never a partial or empty-looking result. The same refusal holds for a store opened without a rebuild handle (the read-only paths) whenever its table is in another format. search_documents with section= reads doc_sections, not the table, and answers normally; every code tool answers normally and carries only the pending banner, which names '<document index rebuilding>' because its sync is held back. Bookkeeping writes (seen marks, savings) are skipped and an ediff review is refused while the rebuild holds the lock, instead of waiting out a deadline."
+    "While the rebuild runs, a document search (search_documents with query, and the document fallback of explore when no symbol matches) answers with a first line 'status: rebuilding the document index (one time after an upgrade): <done> of <total> sections (<pct>%), <elapsed> elapsed, <eta>; document search is unavailable until it finishes; code tools are unaffected' and no results: never the old table, never a partial or empty-looking result. A store opened without a rebuild handle (the read-only paths of the query command) is not part of a rebuild and keeps answering from the table it finds, as DS9 says. search_documents with section= reads doc_sections, not the table, and answers normally; every code tool answers normally and carries only the pending banner, which names '<document index rebuilding>' because its sync is held back. Bookkeeping writes (seen marks, savings) are skipped and an ediff review is refused while the rebuild holds the lock, instead of waiting out a deadline."
   // proof: sch-cli src/mcp/rebuild_status_tests.rs::a_document_search_while_it_runs_says_so_and_shows_no_results,
   //        explore_with_no_symbol_match_says_the_documents_were_not_searched,
   //        a_code_tool_answers_normally_while_the_rebuild_runs,
   //        an_ediff_review_is_refused_while_the_rebuild_holds_the_lock_and_leaves_no_file,
-  //        sch_store::doc_rebuild_tests::a_search_on_a_stale_table_is_refused_even_by_a_store_with_no_rebuild_handle,
+  //        sch_store::doc_rebuild_tests::a_store_with_no_rebuild_handle_still_answers_from_the_table_it_finds,
   //        bookkeeping_writes_are_skipped_while_the_rebuild_holds_the_write_lock
 
   invariant DS17_ProgressAndEta:
@@ -152,7 +152,7 @@ system SchehrazadeDocSearch {
   // proof: sch-cli src/mcp/rebuild_status_tests.rs::when_it_finishes_the_status_goes_away_and_a_one_line_notice_comes_once,
   //        index_status_reports_the_rebuild_for_a_client_that_polls,
   //        a_sync_request_while_it_runs_does_not_wait_for_the_lock_and_catches_up_after,
-  //        the_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_after,
+  //        sch-cli tests/mcp_rebuild_status.rs::the_servers_file_watcher_holds_its_sync_during_the_rebuild_and_catches_up_after,
   //        sch_store::doc_rebuild_tests::a_finished_rebuild_announces_itself_once_and_the_report_says_done
 
   invariant DS19_FailureAndInterruption:

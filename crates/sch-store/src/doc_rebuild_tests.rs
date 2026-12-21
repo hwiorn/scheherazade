@@ -341,13 +341,14 @@ fn bookkeeping_writes_are_skipped_while_the_rebuild_holds_the_write_lock() {
 }
 
 #[test]
-fn a_search_on_a_stale_table_is_refused_even_by_a_store_with_no_rebuild_handle() {
+fn a_store_with_no_rebuild_handle_still_answers_from_the_table_it_finds() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("idx.db");
     old_index(&db);
     let ro = Store::open_readonly(&db).unwrap();
-    let err = ro.search_doc_sections("首都", 10).unwrap_err();
-    assert!(is_unavailable(&err), "{err:#}");
+    assert!(ro.doc_index_unavailable().is_none());
+    ro.search_doc_sections("首都", 10)
+        .expect("the read-only path of the query command is not part of a rebuild");
 }
 
 #[test]
@@ -530,4 +531,32 @@ fn a_rebuild_waiting_to_retry_is_failed_to_readers_and_is_not_started_twice() {
         DocRebuildState::Failed { reason } => assert!(!reason.contains("trying again"), "{reason}"),
         other => panic!("expected the final Failed, got {other:?}"),
     }
+}
+
+#[test]
+fn a_failure_is_forgotten_once_another_process_has_made_the_table_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    old_index(&db);
+    let hook: RowHook = Arc::new(|_| Err("disk full".to_string()));
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: Vec::new(),
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    settle(&rebuild);
+    assert!(
+        store.doc_index_unavailable().is_some(),
+        "failed while the table is old"
+    );
+    // `scheherazade index`, in another process, rebuilds it.
+    drop(Store::open(&db).unwrap());
+    assert!(store.doc_index_unavailable().is_none());
+    assert_eq!(rebuild.state(), DocRebuildState::Idle);
+    assert_eq!(headings(&store, "首都"), ["世界", "日本語"]);
 }

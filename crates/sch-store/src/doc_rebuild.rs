@@ -188,7 +188,7 @@ fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -214,7 +214,7 @@ fn about(d: Duration) -> String {
         60..=3569 => format!("about {} min", (s + 30) / 60),
         _ if s < 36_000 => {
             let minutes = (s + 30) / 60;
-            if minutes % 60 == 0 {
+            if minutes.is_multiple_of(60) {
                 format!("about {} h", minutes / 60)
             } else {
                 format!("about {} h {} min", minutes / 60, minutes % 60)
@@ -489,8 +489,6 @@ impl DocRebuild {
 pub enum DocIndexUnavailable {
     Rebuilding(ProgressView),
     Failed(String),
-    /// Its rows are in an older format and nothing in this process is rebuilding them.
-    Outdated,
 }
 
 impl DocIndexUnavailable {
@@ -499,9 +497,6 @@ impl DocIndexUnavailable {
         match self {
             Self::Rebuilding(view) => view.text(),
             Self::Failed(reason) => failed_text(reason),
-            Self::Outdated => {
-                "the document index is in an older format; run scheherazade index".to_string()
-            }
         }
     }
 
@@ -693,25 +688,24 @@ impl super::Store {
 
     /// `Some` when a document search cannot be answered right now, with the reason.
     pub fn doc_index_unavailable(&self) -> Option<DocIndexUnavailable> {
+        // A store with no handle (the read-only paths) is not part of a rebuild: it answers from
+        // whatever table it finds, as DS9 documents.
+        let handle = self.rebuild.as_ref()?;
+        if let Some(view) = handle.progress() {
+            return Some(DocIndexUnavailable::Rebuilding(view));
+        }
+        let DocRebuildState::Failed { reason } = handle.state() else {
+            return None;
+        };
         let outdated = matches!(
             super::docs::fts_format(&self.conn),
             Ok(super::docs::FtsFormat::Outdated)
         );
-        let Some(handle) = &self.rebuild else {
-            return outdated.then_some(DocIndexUnavailable::Outdated);
-        };
-        if let Some(view) = handle.progress() {
-            return Some(DocIndexUnavailable::Rebuilding(view));
-        }
-        match handle.state() {
-            DocRebuildState::Failed { reason } if outdated => {
-                Some(DocIndexUnavailable::Failed(reason))
-            }
-            DocRebuildState::Failed { .. } => {
-                handle.forget_failure();
-                None
-            }
-            _ => outdated.then_some(DocIndexUnavailable::Outdated),
+        if outdated {
+            Some(DocIndexUnavailable::Failed(reason))
+        } else {
+            handle.forget_failure();
+            None
         }
     }
 
