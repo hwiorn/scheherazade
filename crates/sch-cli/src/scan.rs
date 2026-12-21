@@ -69,7 +69,9 @@ const SECRET_DOTFILES: &[&str] = &[
 const SSH_KEY_NAMES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 
 pub fn is_noise_name(name: &str) -> bool {
-    NOISE_NAMES.contains(&name) || CREDENTIAL_STORE_DIRS.contains(&name)
+    NOISE_NAMES.contains(&name)
+        || CREDENTIAL_STORE_DIRS.contains(&name)
+        || name.starts_with(".scheherazade-")
 }
 
 fn is_env_file(lower: &str) -> bool {

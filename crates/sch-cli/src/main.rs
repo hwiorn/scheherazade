@@ -1,3 +1,4 @@
+mod census;
 mod coverage_cmd;
 #[cfg(test)]
 mod edge_types_e2e;
@@ -75,6 +76,8 @@ enum Commands {
     },
     /// Print a compact marker-fenced agent guidance snippet for AGENTS.md / CLAUDE.md
     Hint,
+    /// Inspect repository composition (code/test/fixture/generated, languages, SCIP hints) before indexing
+    Census,
     /// Build or incrementally synchronize the SQLite code & document index
     Index {
         /// Apply deletions even when they would remove more than half of the indexed files
@@ -285,6 +288,14 @@ async fn main() -> Result<()> {
                 );
             } else {
                 println!("{}", tools::SUBAGENT_HINT);
+            }
+        }
+        Commands::Census => {
+            let report = census::run_census(&config.project_root, &config.db_path);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_text());
             }
         }
         Commands::Mcp { enable_basic_tools } => {

@@ -285,10 +285,33 @@ pub struct Config {
     pub workspace_allow_file: Option<PathBuf>,
 }
 
+/// Resolve the project-local data directory name from `SCHEHERAZADE_DIR`, defaulting to
+/// `.scheherazade`. Only `.scheherazade` or a single `.scheherazade-<suffix>` segment is
+/// accepted (no slashes, colons, `..`, or control characters), guaranteeing the scanner and
+/// watcher always exclude it.
+pub fn resolve_data_dir_name(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim) else {
+        return ".scheherazade".to_string();
+    };
+    let valid_prefix = s == ".scheherazade"
+        || (s.starts_with(".scheherazade-") && s.len() > ".scheherazade-".len());
+    if !valid_prefix
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains(':')
+        || s.contains("..")
+        || s.chars().any(char::is_control)
+    {
+        return ".scheherazade".to_string();
+    }
+    s.to_string()
+}
+
 impl Config {
     pub fn for_project(project_root: impl AsRef<Path>) -> Self {
         let root = project_root.as_ref().to_path_buf();
-        let db_path = root.join(".scheherazade").join("index.db");
+        let data_dir = resolve_data_dir_name(std::env::var("SCHEHERAZADE_DIR").ok().as_deref());
+        let db_path = root.join(data_dir).join("index.db");
         let mason_root = default_mason_root();
         Self {
             project_root: root,
@@ -798,5 +821,29 @@ error[E0425]: cannot find value `x` in this scope
         assert_eq!(detect_language(Path::new("flake.nix")).1, "nix");
         assert_eq!(detect_language(Path::new("deploy.sh")).1, "bash");
         assert_eq!(detect_language(Path::new("ci.yml")).1, "yaml");
+    }
+
+    #[test]
+    fn resolve_data_dir_name_accepts_single_segment_and_rejects_traversal() {
+        assert_eq!(resolve_data_dir_name(None), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some("")), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some("..")), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some(".")), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some("a/b")), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some("a\\b")), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some("C:foo")), ".scheherazade");
+        assert_eq!(resolve_data_dir_name(Some("sch_data")), ".scheherazade");
+        assert_eq!(
+            resolve_data_dir_name(Some(".scheherazade-")),
+            ".scheherazade"
+        );
+        assert_eq!(
+            resolve_data_dir_name(Some(".scheherazade-a:b")),
+            ".scheherazade"
+        );
+        assert_eq!(
+            resolve_data_dir_name(Some(".scheherazade-wsl")),
+            ".scheherazade-wsl"
+        );
     }
 }
