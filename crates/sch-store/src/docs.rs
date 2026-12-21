@@ -30,7 +30,7 @@ const DOC_FTS_FORMAT_KEY: &str = "doc_fts_format";
 /// What the FTS table was filled with: the tokenization format (`3`: ICU words beside the
 /// bigrams of Han, Kana and Thai) and the segmenter that cut the words, so a new ICU version or
 /// data forces one rebuild. `2` was 0.6.0: bigrams only.
-fn doc_fts_format() -> &'static str {
+pub(super) fn doc_fts_format() -> &'static str {
     static FORMAT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FORMAT.get_or_init(|| format!("3-{}", sch_docs::segment::segmenter_format()))
 }
@@ -657,6 +657,7 @@ pub(super) fn refill_stale_fts(conn: &rusqlite::Connection, refill: &mut Refill)
             return Ok(());
         }
         let policy = meta_in(&tx, "extraction_policy_version")?.unwrap_or_default();
+        refill.measuring();
         let sections: i64 = tx.query_row("SELECT COUNT(*) FROM doc_sections", [], |r| r.get(0))?;
         let weight: i64 = tx.query_row(
             "SELECT COALESCE(SUM(LENGTH(CAST(heading_path AS BLOB)) + LENGTH(CAST(text AS BLOB))), 0)

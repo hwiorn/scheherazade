@@ -20,6 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Called with the number of rows refilled so far before each row; `Err` fails the attempt.
+#[doc(hidden)]
 pub type RowHook = Arc<dyn Fn(usize) -> Result<(), String> + Send + Sync>;
 
 /// Receives the status line of a rebuild that `Store::open` runs inline.
@@ -49,6 +50,7 @@ const RATE_SMOOTHING: f64 = 0.3;
 
 #[derive(Clone)]
 pub struct RebuildOptions {
+    #[doc(hidden)]
     pub row_hook: Option<RowHook>,
     pub retry_delays: Vec<Duration>,
     pub progress_interval: Duration,
@@ -74,6 +76,17 @@ pub enum Eta {
     Finishing,
     /// No progress for this long.
     Stalled(Duration),
+    /// The write lock is held by another process: nothing to estimate yet, and nothing stalled.
+    Waiting,
+    /// Summing the text to be refilled, up front, before the first row.
+    Measuring,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Waiting,
+    Measuring,
+    Copying,
 }
 
 /// The progress of one rebuild, the clock passed in. The work done is weighed by the text each
@@ -91,6 +104,7 @@ pub struct ProgressTracker {
     last_progress: Instant,
     /// Smoothed weight per second.
     rate: Option<f64>,
+    stage: Stage,
 }
 
 impl ProgressTracker {
@@ -104,7 +118,25 @@ impl ProgressTracker {
             last_sample: started,
             last_progress: started,
             rate: None,
+            stage: Stage::Copying,
         }
+    }
+
+    /// An attempt starts, or starts again: it waits for the write lock, and what an earlier
+    /// attempt had done is void. The elapsed time keeps counting from the first start.
+    pub fn waiting(&mut self, now: Instant) {
+        self.stage = Stage::Waiting;
+        self.done_sections = 0;
+        self.done_weight = 0;
+        self.last_sample = now;
+        self.last_progress = now;
+        self.rate = None;
+    }
+
+    /// The lock is held: the work is being summed up.
+    pub fn measuring(&mut self, now: Instant) {
+        self.stage = Stage::Measuring;
+        self.last_progress = now;
     }
 
     /// The work is now known (and starts over: an earlier attempt's progress is void).
@@ -116,6 +148,7 @@ impl ProgressTracker {
         self.last_sample = now;
         self.last_progress = now;
         self.rate = None;
+        self.stage = Stage::Copying;
     }
 
     pub fn record(&mut self, now: Instant, done_sections: usize, done_weight: u64) {
@@ -152,7 +185,11 @@ impl ProgressTracker {
         let elapsed = now.saturating_duration_since(self.started);
         let silent = now.saturating_duration_since(self.last_progress);
         let share = self.share();
-        let eta = if silent > STALL_AFTER {
+        let eta = if self.stage == Stage::Waiting {
+            Eta::Waiting
+        } else if self.stage == Stage::Measuring {
+            Eta::Measuring
+        } else if silent > STALL_AFTER {
             Eta::Stalled(Duration::from_secs(silent.as_secs()))
         } else if share >= FINISHING_SHARE {
             Eta::Finishing
@@ -220,7 +257,7 @@ fn about(d: Duration) -> String {
                 format!("about {} h {} min", minutes / 60, minutes % 60)
             }
         }
-        _ => format!("about {} h", (s + 1800) / 3600),
+        _ => format!("about {} h", s.saturating_add(1800) / 3600),
     }
 }
 
@@ -233,7 +270,8 @@ impl ProgressView {
         if self.total_sections == 0 {
             return 0;
         }
-        (self.done_sections * 100 / self.total_sections).min(100)
+        let share = self.done_sections as u128 * 100 / self.total_sections as u128;
+        usize::try_from(share).map_or(100, |n| n.min(100))
     }
 
     /// The line without its `status: ` label.
@@ -243,6 +281,8 @@ impl ProgressView {
             Eta::Remaining(left) => format!("{} left (estimate)", about(*left)),
             Eta::Finishing => "finishing...".to_string(),
             Eta::Stalled(silent) => format!("no progress for {} s", silent.as_secs()),
+            Eta::Waiting => "waiting for another process".to_string(),
+            Eta::Measuring => "measuring the work".to_string(),
         };
         format!(
             "rebuilding the document index (one time after an upgrade): {} of {} sections \
@@ -348,6 +388,7 @@ impl DocRebuild {
     }
 
     /// Whether the state is anything but `Running`, waiting at most `wait` for it to stop.
+    #[doc(hidden)]
     pub fn wait_while_running(&self, wait: Duration) -> bool {
         let state = guard(&self.0.state);
         let (state, _) = self
@@ -378,6 +419,14 @@ impl DocRebuild {
                 *announced = true;
                 Some(rebuilt_line(*sections, *took))
             }
+            _ => None,
+        }
+    }
+
+    /// The announcement `take_finished_line` would return, without consuming it.
+    pub fn peek_finished_line(&self) -> Option<String> {
+        match &*guard(&self.0.finished) {
+            Some((sections, took, false)) => Some(rebuilt_line(*sections, *took)),
             _ => None,
         }
     }
@@ -438,7 +487,7 @@ impl DocRebuild {
             Ordering::Relaxed,
         );
         let mut tracker = ProgressTracker::new(now);
-        tracker.begin(now, sections, 0);
+        tracker.waiting(now);
         *guard(&self.0.tracker) = tracker;
         *guard(&self.0.finished) = None;
         *state = DocRebuildState::Running {
@@ -463,6 +512,8 @@ impl DocRebuild {
     /// Running again after the wait for a retry.
     fn resume(&self) {
         let (started, sections) = *guard(&self.0.claimed);
+        self.0.done.store(0, Ordering::Relaxed);
+        guard(&self.0.tracker).waiting(Instant::now());
         self.settle(DocRebuildState::Running {
             started,
             sections,
@@ -502,6 +553,19 @@ impl DocIndexUnavailable {
 
     pub fn status_line(&self) -> String {
         format!("status: {}", self.text())
+    }
+
+    /// For an answer with no room for the whole line.
+    pub fn short_status_line(&self) -> String {
+        match self {
+            Self::Rebuilding(view) => format!(
+                "status: rebuilding the document index ({}%); document search is unavailable",
+                view.percent()
+            ),
+            Self::Failed(_) => {
+                "status: document index rebuild failed; run scheherazade index".to_string()
+            }
+        }
     }
 }
 
@@ -565,6 +629,8 @@ pub(super) struct Refill {
     last_batch: Instant,
     last_batch_rows: usize,
     sections: usize,
+    /// Set when this refill committed the rebuild itself: how many sections, and how long.
+    rebuilt: Option<(usize, Duration)>,
 }
 
 impl Refill {
@@ -574,6 +640,7 @@ impl Refill {
     }
 
     fn background(handle: DocRebuild, options: &RebuildOptions) -> Self {
+        guard(&handle.0.tracker).waiting(Instant::now());
         Self::with(
             Some(handle),
             options.row_hook.clone(),
@@ -603,7 +670,13 @@ impl Refill {
             last_batch: now,
             last_batch_rows: 0,
             sections: 0,
+            rebuilt: None,
         }
+    }
+
+    /// The lock is held and the work is being measured.
+    pub(super) fn measuring(&mut self) {
+        guard(&self.shared).measuring(Instant::now());
     }
 
     pub(super) fn started(&mut self, sections: usize, weight: u64) {
@@ -650,6 +723,7 @@ impl Refill {
 
     /// The transaction committed.
     pub(super) fn finished(&mut self, sections: usize, took: Duration) {
+        self.rebuilt = Some((sections, took));
         if let Some((_, sink)) = &self.sink {
             sink(&rebuilt_line(sections, took));
         }
@@ -697,11 +771,10 @@ impl super::Store {
         let DocRebuildState::Failed { reason } = handle.state() else {
             return None;
         };
-        let outdated = matches!(
-            super::docs::fts_format(&self.conn),
-            Ok(super::docs::FtsFormat::Outdated)
-        );
-        if outdated {
+        // The same rule that starts a rebuild: a failure is forgotten only when nothing is left to
+        // rebuild. A question the connection cannot answer keeps the failure.
+        let stale = super::docs::doc_fts_is_stale(&self.conn).unwrap_or(true);
+        if stale {
             Some(DocIndexUnavailable::Failed(reason))
         } else {
             handle.forget_failure();
@@ -731,47 +804,71 @@ impl super::Store {
             .spawn(move || run_background(&path, &worker, &options));
         if let Err(e) = spawned {
             handle.retire(DocRebuildState::Failed {
-                reason: format!("cannot start the rebuild thread: {e}"),
+                reason: clean_reason(&format!("cannot start the rebuild thread: {e}")),
             });
         }
         Ok(())
     }
 }
 
+/// A reason as one short line: control characters (a newline, an escape) become spaces, runs of
+/// spaces one space, and the text is cut at 300 characters.
+fn clean_reason(raw: &str) -> String {
+    const MAX_CHARS: usize = 300;
+    const CUT: &str = "...";
+    let mut out = String::new();
+    let mut space = true;
+    for c in raw.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if c == ' ' && space {
+            continue;
+        }
+        space = c == ' ';
+        out.push(c);
+    }
+    out.truncate(out.trim_end().len());
+    if out.chars().count() > MAX_CHARS {
+        let keep = out
+            .char_indices()
+            .nth(MAX_CHARS - CUT.len())
+            .map_or(out.len(), |(i, _)| i);
+        out.truncate(keep);
+        out.push_str(CUT);
+    }
+    out
+}
+
 fn run_background(path: &Path, handle: &DocRebuild, options: &RebuildOptions) {
-    let began = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut delays = options.retry_delays.iter();
         loop {
             match attempt(path, handle, options) {
-                Ok(()) => return Ok(()),
+                Ok(rebuilt) => return Ok(rebuilt),
                 Err(e) => match delays.next() {
                     Some(delay) => {
+                        let reason = clean_reason(&format!("{e:#}"));
                         tracing::warn!(
-                            "document index rebuild failed ({e:#}); trying again in {} s",
+                            "document index rebuild failed ({reason}); trying again in {} s",
                             delay.as_secs()
                         );
                         // Failed to readers while it waits: no lock is held then, so the sync
                         // and the bookkeeping writes may go on.
                         handle.settle(DocRebuildState::Failed {
-                            reason: format!("{e:#}; trying again in {} s", delay.as_secs()),
+                            reason: format!("{reason}; trying again in {} s", delay.as_secs()),
                         });
                         std::thread::sleep(*delay);
                         handle.resume();
                     }
-                    None => return Err(format!("{e:#}")),
+                    None => return Err(clean_reason(&format!("{e:#}"))),
                 },
             }
         }
     }))
     .unwrap_or_else(|_| Err("the rebuild thread panicked".to_string()));
     match outcome {
-        Ok(()) => {
-            let sections = match handle.state() {
-                DocRebuildState::Running { sections, .. } => sections,
-                _ => 0,
-            };
-            *guard(&handle.0.finished) = Some((sections, began.elapsed(), false));
+        Ok(rebuilt) => {
+            // Only a rebuild this process did is announced: another process may have done it.
+            *guard(&handle.0.finished) = rebuilt.map(|(sections, took)| (sections, took, false));
             handle.retire(DocRebuildState::Idle);
         }
         Err(reason) => {
@@ -781,8 +878,47 @@ fn run_background(path: &Path, handle: &DocRebuild, options: &RebuildOptions) {
     }
 }
 
-fn attempt(path: &Path, handle: &DocRebuild, options: &RebuildOptions) -> anyhow::Result<()> {
+/// One attempt, on a connection of its own; `Some` when it did the rebuild.
+fn attempt(
+    path: &Path,
+    handle: &DocRebuild,
+    options: &RebuildOptions,
+) -> anyhow::Result<Option<(usize, Duration)>> {
     let conn = rusqlite::Connection::open(path)?;
-    conn.execute_batch("PRAGMA busy_timeout = 1000;")?;
-    super::docs::refill_stale_fts(&conn, &mut Refill::background(handle.clone(), options))
+    // The pragmas of the main connection that matter to a long refill: its page cache and its
+    // temporary tables.
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 1000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;",
+    )?;
+    let mut refill = Refill::background(handle.clone(), options);
+    super::docs::refill_stale_fts(&conn, &mut refill)?;
+    Ok(refill.rebuilt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{about, clean_reason};
+    use std::time::Duration;
+
+    #[test]
+    fn a_time_left_of_any_size_is_rounded_without_overflow() {
+        assert_eq!(
+            about(Duration::from_secs(u64::MAX)).split(' ').next(),
+            Some("about")
+        );
+        assert_eq!(about(Duration::from_secs(59)), "about 59 s");
+        assert_eq!(about(Duration::from_secs(120)), "about 2 min");
+    }
+
+    #[test]
+    fn a_reason_loses_its_control_characters_and_is_cut_at_300_characters() {
+        assert_eq!(clean_reason("a\n\n b\u{1b}[0m\tc  "), "a b [0m c");
+        let long = "é".repeat(500);
+        let cut = clean_reason(&long);
+        assert_eq!(cut.chars().count(), 300);
+        assert!(cut.ends_with("..."));
+        assert_eq!(clean_reason(&"x".repeat(300)).chars().count(), 300);
+    }
 }

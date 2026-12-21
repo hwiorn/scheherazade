@@ -145,3 +145,61 @@ fn a_failure_and_a_finish_have_their_own_one_line_texts() {
         "status: document index rebuilt (57,976 sections in 61.3 s)"
     );
 }
+
+#[test]
+fn waiting_for_a_lock_or_measuring_the_work_is_not_reported_as_no_progress() {
+    let t0 = Instant::now();
+    let mut tracker = ProgressTracker::new(t0);
+    tracker.waiting(t0);
+    let waiting = tracker.view(t0 + secs(300));
+    assert_eq!(
+        waiting.eta(),
+        &Eta::Waiting,
+        "five minutes of waiting is not a stall"
+    );
+    assert!(
+        waiting
+            .status_line()
+            .contains("waiting for another process"),
+        "{}",
+        waiting.status_line()
+    );
+    assert!(!waiting.status_line().contains("no progress"));
+
+    tracker.measuring(t0 + secs(300));
+    let measuring = tracker.view(t0 + secs(400));
+    assert_eq!(measuring.eta(), &Eta::Measuring);
+    assert!(measuring.status_line().contains("measuring the work"));
+
+    tracker.begin(t0 + secs(400), 1000, 1000);
+    assert_eq!(tracker.view(t0 + secs(401)).eta(), &Eta::Estimating);
+    assert!(
+        matches!(tracker.view(t0 + secs(450)).eta(), Eta::Stalled(_)),
+        "a copy that stops moving is still a stall"
+    );
+}
+
+#[test]
+fn waiting_again_forgets_the_progress_of_the_attempt_before() {
+    let t0 = Instant::now();
+    let mut tracker = started(t0, 1000);
+    tracker.record(t0 + secs(5), 600, 600);
+    tracker.waiting(t0 + secs(6));
+    let view = tracker.view(t0 + secs(7));
+    assert_eq!(view.done_sections, 0);
+    assert_eq!(view.percent(), 0);
+    assert_eq!(
+        view.elapsed,
+        secs(7),
+        "the elapsed time keeps counting from the first start"
+    );
+}
+
+#[test]
+fn an_estimate_of_any_size_is_rounded_without_overflow() {
+    let t0 = Instant::now();
+    let mut tracker = started(t0, usize::MAX / 2);
+    tracker.record(t0 + secs(3), usize::MAX / 20, u64::MAX / 20);
+    let line = tracker.view(t0 + secs(3)).status_line();
+    assert!(line.contains("left (estimate)"), "{line}");
+}

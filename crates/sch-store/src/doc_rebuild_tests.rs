@@ -560,3 +560,220 @@ fn a_failure_is_forgotten_once_another_process_has_made_the_table_current() {
     assert_eq!(rebuild.state(), DocRebuildState::Idle);
     assert_eq!(headings(&store, "首都"), ["世界", "日本語"]);
 }
+
+fn poll_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_retry_that_waits_for_the_lock_says_so_and_does_not_show_the_attempt_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    old_index(&db);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hook: RowHook = {
+        let attempts = attempts.clone();
+        Arc::new(move |done| {
+            if done == 3 && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("first attempt fails at row 3".to_string());
+            }
+            Ok(())
+        })
+    };
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: vec![Duration::from_secs(3)],
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    poll_until("the first attempt to fail", || {
+        matches!(rebuild.state(), DocRebuildState::Failed { .. })
+    });
+    // Another process takes the write lock before the retry starts.
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    poll_until("the retry to start", || rebuild.is_running());
+    let view = rebuild.progress().expect("running");
+    assert_eq!(
+        view.eta(),
+        &super::doc_rebuild::Eta::Waiting,
+        "{}",
+        view.status_line()
+    );
+    assert_eq!(
+        view.done_sections, 0,
+        "not the 3 rows of the failed attempt"
+    );
+    assert_eq!(rebuild.report().done, 0);
+    assert!(view.status_line().contains("waiting for another process"));
+    other.execute_batch("ROLLBACK").unwrap();
+    settle(&rebuild);
+    assert_eq!(rebuild.report().state, "done");
+}
+
+#[test]
+fn a_failure_reason_is_one_clean_line_of_at_most_300_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    old_index(&db);
+    let reason = format!("bad\nsecond line \u{1b}[31mred\u{7} {}", "x".repeat(1000));
+    let hook: RowHook = Arc::new(move |_| Err(reason.clone()));
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: Vec::new(),
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    settle(store.doc_rebuild().unwrap());
+    let report = store.doc_rebuild().unwrap().report();
+    let error = report.error.expect("a failure reason");
+    assert!(
+        error.chars().count() <= 300,
+        "{} chars",
+        error.chars().count()
+    );
+    assert!(error.starts_with("bad second line"), "{error}");
+    let line = store.doc_index_unavailable().unwrap().status_line();
+    assert_eq!(line.lines().count(), 1, "{line:?}");
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(line.ends_with("; run scheherazade index"), "{line}");
+}
+
+#[test]
+fn a_final_failure_stays_reported_while_the_trust_rules_still_call_the_table_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    {
+        let mut s = Store::open(&db).unwrap();
+        put_doc(&mut s, "docs/multi.md", MULTILINGUAL);
+        // The current format, but rows last known good only under policy 12, while the recorded
+        // policy is 11: not trusted, so the table is stale although its format is current.
+        s.set_meta(
+            "doc_fts_format",
+            &format!("{}:12:compact", super::docs::doc_fts_format()),
+        )
+        .unwrap();
+        s.set_meta("extraction_policy_version", "11:compact")
+            .unwrap();
+    }
+    let hook: RowHook = Arc::new(|_| Err("injected".to_string()));
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: Vec::new(),
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    settle(store.doc_rebuild().unwrap());
+    assert!(
+        matches!(
+            store.doc_index_unavailable(),
+            Some(DocIndexUnavailable::Failed(_))
+        ),
+        "the failure must not be forgotten while the table is still stale"
+    );
+    assert!(matches!(
+        store.doc_rebuild().unwrap().state(),
+        DocRebuildState::Failed { .. }
+    ));
+}
+
+#[test]
+fn a_process_that_finds_the_work_done_by_another_announces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    old_index(&db);
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let first = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            super::docs::rebuild_hook::set(
+                1,
+                super::docs::rebuild_hook::Action::Sleep(Duration::from_secs(3)),
+            );
+            locked_tx.send(()).unwrap();
+            Store::open(&db).map(|_| ())
+        })
+    };
+    locked_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let store = Store::open_deferred(&db, RebuildOptions::default()).unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    assert!(rebuild.is_running());
+    first.join().unwrap().unwrap();
+    settle(&rebuild);
+    assert_eq!(
+        rebuild.take_finished_line(),
+        None,
+        "this process did not rebuild anything"
+    );
+    assert_eq!(rebuild.report().state, "idle");
+    assert_eq!(headings(&store, "首都"), ["世界", "日本語"]);
+}
+
+#[test]
+fn a_panic_on_the_rebuild_thread_fails_the_rebuild_and_poisons_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("idx.db");
+    let sections = old_index(&db);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hook: RowHook = {
+        let attempts = attempts.clone();
+        Arc::new(move |done| {
+            if done == 2 {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                panic!("injected panic on the rebuild thread");
+            }
+            Ok(())
+        })
+    };
+    let store = Store::open_deferred(
+        &db,
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: vec![Duration::from_millis(50); 5],
+            ..RebuildOptions::default()
+        },
+    )
+    .unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    settle(&rebuild);
+    std::thread::sleep(Duration::from_millis(400));
+    match rebuild.state() {
+        DocRebuildState::Failed { reason } => assert!(reason.contains("panicked"), "{reason}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a panic is not retried in a loop"
+    );
+    // Nothing a reader touches is poisoned.
+    assert_eq!(rebuild.report().state, "failed");
+    assert!(rebuild.progress().is_none());
+    assert_eq!(rebuild.take_finished_line(), None);
+    assert!(store.doc_index_unavailable().is_some());
+    assert_eq!(store.doc_section_count().unwrap(), sections);
+    assert_eq!(
+        store.doc_fts_row_count().unwrap(),
+        sections,
+        "the old table is whole"
+    );
+    // And the next open can start over.
+    let again = Store::open_deferred(&db, RebuildOptions::default()).unwrap();
+    settle(again.doc_rebuild().unwrap());
+    assert_eq!(headings(&again, "首都"), ["世界", "日本語"]);
+}
