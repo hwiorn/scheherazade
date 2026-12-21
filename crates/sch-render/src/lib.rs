@@ -41,7 +41,7 @@ fn full_confidence() -> f32 {
 /// Provenances that name a verified relation. Anything else (inferred, ambiguous, unknown) is drawn
 /// dashed, as Graphify does for every non-EXTRACTED edge (`exporters/html.py:813`). `LSP_RESOLVED`
 /// is compiler-verified, so unlike Graphify's INFERRED it stays solid.
-pub(crate) const SOLID_PROVENANCES: [&str; 2] = ["EXTRACTED", "LSP_RESOLVED"];
+pub(crate) const SOLID_PROVENANCES: [&str; 3] = ["EXTRACTED", "LSP_RESOLVED", "SCIP"];
 
 /// Dash pattern (on, off) in pixels for dashed edges.
 pub(crate) const DASH_ON: f32 = 6.0;

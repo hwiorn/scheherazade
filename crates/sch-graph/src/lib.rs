@@ -416,6 +416,7 @@ impl GraphEngine {
         if rivals > 0 {
             EdgeConfidence::Ambiguous
         } else if e.provenance == EdgeProvenance::LspResolved
+            || e.provenance == EdgeProvenance::Scip
             || e.confidence >= EXTRACTED_MIN_CONFIDENCE
         {
             EdgeConfidence::Extracted
@@ -1914,11 +1915,26 @@ mod tests {
             edges.push(call(100, k, 0.98, EdgeProvenance::Extracted));
         }
         let eng_hub = GraphEngine::from_parts(syms, edges);
-        let fair: Vec<i64> = eng_hub
-            .auto_flow(&[100, 1, 2, 3], 7, 1, 24)
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
-        assert_eq!(fair, [1, 2, 3]);
+        assert_eq!(
+            eng_hub
+                .auto_flow(&[100, 1, 2, 3], 7, 1, 24)
+                .into_iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn scip_provenance_edge_is_classified_as_extracted() {
+        let syms = vec![
+            sym(1, "src/a.rs", "caller", false),
+            sym(2, "src/b.rs", "callee", false),
+        ];
+        let edges = vec![call(1, 2, 0.5, EdgeProvenance::Scip)];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let callees = eng.callees(1, 1);
+        assert_eq!(callees.len(), 1);
+        assert_eq!(callees[0].confidence, Some(EdgeConfidence::Extracted));
     }
 }

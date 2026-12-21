@@ -8,6 +8,7 @@ mod mcp;
 #[cfg(test)]
 mod routes_e2e;
 mod scan;
+mod scip;
 mod text;
 mod tools;
 mod treesit;
@@ -83,6 +84,12 @@ enum Commands {
         /// Apply deletions even when they would remove more than half of the indexed files
         #[arg(long)]
         allow_mass_delete: bool,
+        /// Overlay compiler-exact edges from one or more .scip files or directories
+        #[arg(long = "scip")]
+        scip: Vec<PathBuf>,
+        /// Allow a non-SCIP index run to overwrite an index that previously had SCIP coverage
+        #[arg(long)]
+        no_scip_guard: bool,
     },
     /// Query indexed symbols, documents, or graph analytics
     Query {
@@ -304,17 +311,34 @@ async fn main() -> Result<()> {
             let srv = mcp::McpServer::new(config).await?;
             srv.serve_stdio().await?;
         }
-        Commands::Index { allow_mass_delete } => {
+        Commands::Index {
+            allow_mass_delete,
+            scip,
+            no_scip_guard,
+        } => {
             report_rebuild_progress_on_stderr();
             let mut store = Store::open(&config.db_path)?;
+            let drop_scip = scip::check_scip_guard(&store, &scip, no_scip_guard)?;
             let freshness = if allow_mass_delete {
                 indexer::sync_index_allow_mass_delete(&config, &mut store)?
             } else {
                 indexer::sync_index_force(&config, &mut store)?
             };
+            if drop_scip {
+                scip::drop_scip_and_rebuild(&mut store)?;
+            }
+            let scip_stats = if !scip.is_empty() {
+                Some(scip::apply_scip_overlay(&mut store, &scip)?)
+            } else {
+                None
+            };
             let stats = store.get_stats()?;
             let _ = store.wal_heal()?;
-            let out = json!({ "freshness": freshness, "stats": stats });
+            let out = if let Some(scip_overlay) = scip_stats {
+                json!({ "freshness": freshness, "stats": stats, "scip": scip_overlay })
+            } else {
+                json!({ "freshness": freshness, "stats": stats })
+            };
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Commands::Query { kind } => {

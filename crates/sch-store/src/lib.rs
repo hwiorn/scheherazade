@@ -1309,6 +1309,85 @@ impl Store {
         })
     }
 
+    /// Atomically replace all SCIP edges, clear prior heuristic call/reference/implements edges
+    /// originating from `covered_file_ids`, insert the compiler-exact SCIP overlay edges, and
+    /// update SCIP + community-staleness metadata in one transaction.
+    pub fn replace_scip_overlay_edges(
+        &mut self,
+        covered_file_ids: &[i64],
+        edges: &[EdgeRecord],
+        inputs_hash: &str,
+    ) -> Result<usize> {
+        let covered_str = covered_file_ids.len().to_string();
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM edges WHERE provenance = 'SCIP'", [])?;
+            let mut del_heuristic = tx.prepare(
+                "DELETE FROM edges
+                 WHERE provenance IN ('EXTRACTED', 'INFERRED')
+                   AND kind IN ('calls', 'references', 'implements')
+                   AND src_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+            )?;
+            for &file_id in covered_file_ids {
+                del_heuristic.execute(params![file_id])?;
+            }
+            drop(del_heuristic);
+
+            let mut ins = tx.prepare(
+                "INSERT OR REPLACE INTO edges (src_id, dst_id, kind, provenance, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for e in edges {
+                ins.execute(params![
+                    e.src_id,
+                    e.dst_id,
+                    e.kind.as_str(),
+                    e.provenance.as_str(),
+                    e.confidence,
+                ])?;
+            }
+            drop(ins);
+            for (k, v) in [
+                ("scip_covered_files", covered_str.as_str()),
+                ("scip_inputs_hash", inputs_hash),
+                ("communities_stale", "1"),
+            ] {
+                tx.execute(
+                    "INSERT INTO sch_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )?;
+            }
+            tx.commit()?;
+            Ok(edges.len())
+        })
+    }
+
+    /// Atomically clear all SCIP edges and reset SCIP metadata + mark communities stale.
+    pub fn clear_scip_edges_and_meta(&mut self) -> Result<usize> {
+        retry_busy(|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let removed = tx.execute("DELETE FROM edges WHERE provenance = 'SCIP'", [])?;
+            for (k, v) in [
+                ("scip_covered_files", "0"),
+                ("scip_inputs_hash", ""),
+                ("communities_stale", "1"),
+            ] {
+                tx.execute(
+                    "INSERT INTO sch_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )?;
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
     pub fn upsert_file(
         &self,
         rel_path: &str,

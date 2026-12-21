@@ -180,7 +180,7 @@ fn count_names(counts: &mut HashMap<String, usize>, names: impl IntoIterator<Ite
 }
 
 /// Re-resolve every edge from scratch and recompute the communities.
-fn rebuild_graph(store: &mut Store) -> Result<()> {
+pub fn rebuild_graph(store: &mut Store) -> Result<()> {
     let t_start = std::time::Instant::now();
     let syms = store.all_symbols()?;
     let index = ResolutionIndex::build(&syms);

@@ -328,7 +328,7 @@ function draw() {
       drawArrow(a.x, a.y, b.x, b.y, b.r, col, 1.8 / Math.sqrt(scale));
       ctx.setLineDash([]);
     } else {
-      const path = dashed ? batches.dashed : (e.provenance === 'LSP_RESOLVED' ? batches.lsp : batches.solid);
+      const path = dashed ? batches.dashed : ((e.provenance === 'LSP_RESOLVED' || e.provenance === 'SCIP') ? batches.lsp : batches.solid);
       path.moveTo(a.x, a.y);
       path.lineTo(b.x, b.y);
     }

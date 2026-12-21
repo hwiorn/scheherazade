@@ -125,6 +125,7 @@ impl EdgeKind {
 pub enum EdgeProvenance {
     Extracted,
     LspResolved,
+    Scip,
     Inferred,
 }
 
@@ -133,6 +134,7 @@ impl EdgeProvenance {
         match self {
             Self::Extracted => "EXTRACTED",
             Self::LspResolved => "LSP_RESOLVED",
+            Self::Scip => "SCIP",
             Self::Inferred => "INFERRED",
         }
     }
@@ -140,6 +142,7 @@ impl EdgeProvenance {
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
             "LSP_RESOLVED" => Self::LspResolved,
+            "SCIP" => Self::Scip,
             "INFERRED" => Self::Inferred,
             _ => Self::Extracted,
         }
