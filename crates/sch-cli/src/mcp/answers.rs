@@ -269,6 +269,126 @@ pub(super) fn test_rows(
         .collect()
 }
 
+const INDIRECT_TEST_MAX_HOPS: usize = 3;
+const INDIRECT_TEST_BUDGET: usize = 64;
+const INDIRECT_TEST_SHOWN: usize = 2;
+
+/// Indirect test callers (hop 2..=3) when a symbol has callers but no direct tests.
+/// Distinguishes "none within 3 caller hops" from "caller cap reached" so callers are never
+/// falsely told a symbol is untested.
+pub(super) fn indirect_test_rows(root: &Path, eng: &GraphEngine, target_id: i64) -> Vec<String> {
+    indirect_test_rows_with_budget(
+        root,
+        eng,
+        target_id,
+        INDIRECT_TEST_MAX_HOPS,
+        INDIRECT_TEST_BUDGET,
+    )
+}
+
+fn indirect_test_rows_with_budget(
+    root: &Path,
+    eng: &GraphEngine,
+    target_id: i64,
+    max_hops: usize,
+    budget: usize,
+) -> Vec<String> {
+    let (callers, capped) = eng.bounded_callers(target_id, max_hops, budget);
+    let mut cfg_lines: std::collections::HashMap<String, Option<u32>> =
+        std::collections::HashMap::new();
+    let mut found: Vec<String> = Vec::new();
+    for (node, depth) in callers {
+        if depth < 2 {
+            continue;
+        }
+        let is_test = eng.is_test_node(node.id)
+            || cfg_lines
+                .entry(node.file_path.clone())
+                .or_insert_with(|| cfg_test_line(root, &node.file_path))
+                .is_some_and(|first| node.start_line > first);
+        if is_test {
+            let label = format!("{}:{} {}", node.file_path, node.start_line, node.name);
+            if !found.contains(&label) {
+                found.push(label);
+            }
+        }
+    }
+    if found.is_empty() {
+        return vec![if capped {
+            "none directly (caller cap reached)".to_string()
+        } else {
+            format!("none within {max_hops} caller hops")
+        }];
+    }
+    let extra = found.len().saturating_sub(INDIRECT_TEST_SHOWN);
+    let mut shown: Vec<String> = found.into_iter().take(INDIRECT_TEST_SHOWN).collect();
+    if let Some(first) = shown.first_mut() {
+        *first = format!("via callers: {first}");
+    }
+    if extra > 0 {
+        shown.push(format!("+{extra} more"));
+    }
+    shown
+}
+
+#[cfg(test)]
+mod indirect_tests {
+    use super::*;
+    use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
+
+    fn sym(id: i64, path: &str, name: &str, is_test: bool) -> SymbolRecord {
+        SymbolRecord {
+            id,
+            file_id: id,
+            file_path: path.into(),
+            name: name.into(),
+            fqname: format!("{path}::{name}"),
+            kind: "function".into(),
+            start_line: 1,
+            end_line: 10,
+            byte_start: 0,
+            byte_end: 0,
+            signature: String::new(),
+            parent_id: None,
+            is_test,
+            deprioritize_weight: 1.0,
+        }
+    }
+
+    fn call(src_id: i64, dst_id: i64) -> EdgeRecord {
+        EdgeRecord {
+            src_id,
+            dst_id,
+            kind: EdgeKind::Calls,
+            provenance: EdgeProvenance::Extracted,
+            confidence: 0.98,
+        }
+    }
+
+    #[test]
+    fn finds_indirect_tests_across_caller_hops_and_reports_honest_empty_states() {
+        let syms = vec![
+            sym(1, "src/core.rs", "leaf", false),
+            sym(2, "src/svc.rs", "mid", false),
+            sym(3, "tests/e2e.rs", "test_e2e", true),
+            sym(4, "src/orphan.rs", "untested_leaf", false),
+            sym(5, "src/caller.rs", "prod_caller", false),
+        ];
+        let edges = vec![call(2, 1), call(3, 2), call(5, 4)];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let root = Path::new(".");
+
+        let found = indirect_test_rows_with_budget(root, &eng, 1, 3, 64);
+        assert_eq!(found, ["via callers: tests/e2e.rs:1 test_e2e"]);
+
+        let none = indirect_test_rows_with_budget(root, &eng, 4, 3, 64);
+        assert_eq!(none, ["none within 3 caller hops"]);
+
+        let capped = indirect_test_rows_with_budget(root, &eng, 1, 3, 1);
+        assert_eq!(capped, ["none directly (caller cap reached)"]);
+    }
+}
+
 /// Tests that really ran `sym`, from the stored coverage (`sch_coverage::select::tests_for`):
 /// `test_id (covered)`, or `(covered, stale: collected before HEAD)` when the run predates HEAD.
 /// Empty when no coverage run touched the symbol; a failure is reported as a row, not dropped.

@@ -306,6 +306,48 @@ impl GraphEngine {
         self.bfs_neighbors(target_id, max_depth, false)
     }
 
+    /// Callers up to `max_depth` with a hard visit budget, returning `(node, hop_depth)` pairs
+    /// and whether the traversal stopped early because `node_budget` was exhausted.
+    pub fn bounded_callers(
+        &self,
+        target_id: i64,
+        max_depth: usize,
+        node_budget: usize,
+    ) -> (Vec<(GraphNodeSummary, usize)>, bool) {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(target_id);
+        queue.push_back((target_id, 0usize, EdgeConfidence::Extracted));
+        let mut results = Vec::new();
+        let mut capped = false;
+
+        while let Some((cur, depth, path_conf)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            if let Some(edges) = self.incoming.get(&cur) {
+                for e in edges {
+                    let next = e.src_id;
+                    if visited.contains(&next) {
+                        continue;
+                    }
+                    if results.len() >= node_budget {
+                        capped = true;
+                        return (results, capped);
+                    }
+                    visited.insert(next);
+                    let conf = path_conf.min(self.classify_edge(e));
+                    if let Some(mut sum) = self.summarize(next) {
+                        sum.confidence = Some(conf);
+                        results.push((sum, depth + 1));
+                    }
+                    queue.push_back((next, depth + 1, conf));
+                }
+            }
+        }
+        (results, capped)
+    }
+
     /// Route symbols bound to a handler by a `Route` edge: the URL patterns and methods that
     /// reach it. Depth one only; routes never chain.
     pub fn routes_to(&self, handler_id: i64) -> Vec<GraphNodeSummary> {
@@ -635,6 +677,12 @@ impl GraphEngine {
             .into_iter()
             .filter(|n| is_test_path(&n.file_path) || self.is_test_symbol(n.id))
             .collect()
+    }
+
+    pub fn is_test_node(&self, id: i64) -> bool {
+        self.symbols
+            .get(&id)
+            .is_some_and(|s| is_test_path(&s.file_path) || self.is_test_symbol(id))
     }
 
     /// A symbol the extractor flagged as a test, or one nested in a module named `tests`/`test`
@@ -1679,5 +1727,31 @@ mod tests {
         let eng = GraphEngine::from_parts(syms, edges);
         let names: Vec<String> = eng.tests_for(1, 1).into_iter().map(|n| n.name).collect();
         assert_eq!(names, ["checks_it"]);
+    }
+
+    #[test]
+    fn bounded_callers_returns_depth_and_honors_node_budget() {
+        let syms = vec![
+            sym(1, "src/core.rs", "leaf", false),
+            sym(2, "src/svc.rs", "mid1", false),
+            sym(3, "src/api.rs", "mid2", false),
+            sym(4, "tests/e2e.rs", "test_e2e", true),
+        ];
+        let edges = vec![
+            call(2, 1, 0.98, EdgeProvenance::Extracted),
+            call(3, 2, 0.98, EdgeProvenance::Extracted),
+            call(4, 3, 0.98, EdgeProvenance::Extracted),
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+        let (rows, capped) = eng.bounded_callers(1, 3, 64);
+        assert!(!capped);
+        let pairs: Vec<(i64, usize)> = rows.iter().map(|(n, d)| (n.id, *d)).collect();
+        assert_eq!(pairs, [(2, 1), (3, 2), (4, 3)]);
+        assert!(eng.is_test_node(4));
+        assert!(!eng.is_test_node(2));
+
+        let (small, small_capped) = eng.bounded_callers(1, 3, 2);
+        assert!(small_capped);
+        assert_eq!(small.len(), 2);
     }
 }

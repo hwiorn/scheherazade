@@ -7,17 +7,23 @@ use serde_json::{Value, json};
 
 /// Sent once in the `initialize` result instead of being repeated in every tool description.
 pub const SERVER_INSTRUCTIONS: &str = "Code and docs navigation over a symbol index. \
-Prefer these tools over Grep/Read for definitions, callers, impact and repository docs; \
-use Grep only when they find nothing. \
-Start with explore: \
-one call returns matching symbols' source, callers, callees and blast radius. \
-find_symbol lists ids/locations, get_symbols_overview one file, find_referencing_symbols LSP references, search_documents docs (section= reads one, expand=N adds linked), find_code AST patterns, read_ranges exact lines. \
-explore options: \
-terse, to=<symbol>, fields over #ids, direction/edge_types/depth. \
-~ inferred, ? ambiguous, unlinked = textual callers the graph lacks. \
-line is 1-based, character 0-based. \
-Wrong arguments fail and list the expected ones. \
-SCHEHERAZADE_TOOL_PROFILE=core|edit|full gates tools.";
+Prefer explore over Grep/Read: Do not Grep or Read first, and do not re-verify explore results with Grep — \
+one call returns source, callers, callees, tests and blast radius; use Grep only on empty results. \
+If a `pending:` banner names edited files, re-read only those from disk. \
+find_symbol (ids), get_symbols_overview (file), find_referencing_symbols (LSP), search_documents (section=, expand=N), find_code (AST), read_ranges (lines). \
+explore: terse, to=<symbol>, fields over #ids, direction/edge_types/depth. \
+~ inferred, ? ambiguous, unlinked = textual callers. \
+1-based line, 0-based col. Bad args list expected ones. \
+SCHEHERAZADE_TOOL_PROFILE=core|edit|full.";
+
+/// Compact marker-fenced snippet for `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` so subagents
+/// (which do not receive MCP `initialize` `instructions`) still start with `explore`.
+pub const SUBAGENT_HINT: &str = "<!-- SCHEHERAZADE_START -->\n\
+Use Scheherazade `explore` first for symbol definitions, callers, callees, tests, and blast radius.\n\
+Do not Grep or Read first, and do not re-verify `explore` results with Grep; fall back to Grep only on empty results.\n\
+Use `search_documents` for repository docs (`section=` reads one, `expand=N` adds linked sections).\n\
+When a `pending:` banner names edited files, re-read only those files from disk.\n\
+<!-- SCHEHERAZADE_END -->";
 
 /// A tool, the smallest profile that exposes it, and the `op` values it accepts (empty when the
 /// tool has no `op` argument). Each op lists its own required arguments.
@@ -377,4 +383,23 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         });
     }
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_instructions_carry_anti_reread_and_pending_rules() {
+        assert!(SERVER_INSTRUCTIONS.contains("Do not Grep or Read first"));
+        assert!(SERVER_INSTRUCTIONS.contains("pending:"));
+    }
+
+    #[test]
+    fn subagent_hint_is_marker_fenced_and_compact() {
+        assert!(SUBAGENT_HINT.contains("<!-- SCHEHERAZADE_START -->"));
+        assert!(SUBAGENT_HINT.contains("<!-- SCHEHERAZADE_END -->"));
+        assert!(SUBAGENT_HINT.contains("explore"));
+        assert!(SUBAGENT_HINT.lines().count() <= 8);
+    }
 }

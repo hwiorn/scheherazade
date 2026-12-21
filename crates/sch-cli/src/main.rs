@@ -73,6 +73,8 @@ enum Commands {
         #[arg(long)]
         no_index: bool,
     },
+    /// Print a compact marker-fenced agent guidance snippet for AGENTS.md / CLAUDE.md
+    Hint,
     /// Build or incrementally synchronize the SQLite code & document index
     Index {
         /// Apply deletions even when they would remove more than half of the indexed files
@@ -271,6 +273,18 @@ async fn main() -> Result<()> {
             let code = explore_cmd::run(config, &query, budget_chars, no_index).await?;
             if code != 0 {
                 std::process::exit(code);
+            }
+        }
+        Commands::Hint => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hint": tools::SUBAGENT_HINT
+                    }))?
+                );
+            } else {
+                println!("{}", tools::SUBAGENT_HINT);
             }
         }
         Commands::Mcp { enable_basic_tools } => {

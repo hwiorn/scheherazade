@@ -388,12 +388,18 @@ impl McpServer {
                     .unwrap_or_default(),
                 callers,
                 callees,
-                tests: cut_rows(
-                    covered_test_rows(&store, &self.config.project_root, s)
-                        .into_iter()
-                        .chain(test_rows(&self.config.project_root, &eng, &ev, s.id))
-                        .collect(),
-                ),
+                tests: {
+                    let direct: Vec<String> =
+                        covered_test_rows(&store, &self.config.project_root, s)
+                            .into_iter()
+                            .chain(test_rows(&self.config.project_root, &eng, &ev, s.id))
+                            .collect();
+                    if direct.is_empty() && !ev.callers.is_empty() && !eng.is_test_node(s.id) {
+                        answers::indirect_test_rows(&self.config.project_root, &eng, s.id)
+                    } else {
+                        cut_rows(direct)
+                    }
+                },
                 unlinked,
                 docs: Vec::new(),
                 impact_symbols: affected.len(),
