@@ -131,11 +131,14 @@ pub enum FlushPlan {
 }
 
 /// How a finished sync is accounted: the retry and degrade rules of codegraph's `flush`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Done,
     /// Another process held the sync lock.
     Locked,
+    /// The rebuild of the document index held the write lock and the sync did not run: nothing
+    /// was indexed, so nothing is forgotten, and it is not a failure or lock contention either.
+    Deferred,
     Failed,
 }
 
@@ -220,6 +223,11 @@ impl WatchState {
                 self.failure_retries = 0;
                 // Edits newer than the sync start may or may not be in it: keep them.
                 self.pending.retain(|_, s| s.last > started);
+            }
+            Outcome::Deferred => {
+                if matches!(plan, FlushPlan::Full) {
+                    self.needs_full_scan = true;
+                }
             }
             Outcome::Locked => {
                 self.lock_retries += 1;
@@ -455,6 +463,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 static ACTIVE: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+
+/// The watcher registry above is one slot per process: tests that start a real watcher take turns.
+#[cfg(test)]
+pub(crate) static WATCHER_TESTS: Mutex<()> = Mutex::new(());
 
 fn active_for(root: &Path) -> Option<Arc<Shared>> {
     lock(&ACTIVE).as_ref().filter(|s| s.root == root).cloned()
@@ -738,6 +750,13 @@ fn settle_catch_up(shared: &Shared, trusted: bool) {
 
 fn outcome_of(result: &Result<sch_core::FreshnessEnvelope>) -> Outcome {
     match result {
+        Ok(f)
+            if f.stale_files
+                .iter()
+                .any(|p| p == crate::indexer::DOC_REBUILDING) =>
+        {
+            Outcome::Deferred
+        }
         Ok(f) if f.stale_files.iter().any(|p| p == IN_PROGRESS) => Outcome::Locked,
         Ok(_) => Outcome::Done,
         Err(_) => Outcome::Failed,
@@ -782,24 +801,17 @@ fn run_worker(
         }
     };
 
-    // The one-time rebuild of the document index holds the write lock: a sync now would wait for
-    // it. Edits are still recorded as pending meanwhile; the catch-up below reconciles them all.
-    while store.rebuild_running() {
-        match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(Msg::Fs(Ok(event))) => {
-                handle_event(config, shared, &mut watcher, &mut dir_watches, &event)
-            }
-            Ok(Msg::Fs(Err(_))) => {
-                lock(&shared.state).require_full_scan(Instant::now(), shared.debounce);
-            }
-            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    }
-
-    // Listening first, reconciling second: an edit made during the catch-up is queued in the
-    // channel and handled right after it. (codegraph `src/mcp/engine.ts:372-378`.)
-    let caught_up = crate::indexer::catch_up(config, &mut store);
+    // The one-time rebuild of the document index holds the write lock, and a sync during it does
+    // not run. Edits are still recorded as pending meanwhile; the catch-up reconciles them all.
+    // A rebuild that starts again between the wait and the catch-up (a retry after a failure)
+    // makes the catch-up answer `Deferred`, and then it waits again.
+    let Some(caught_up) = run_when_not_deferred(
+        &mut store,
+        |store| hold_while_rebuilding(store, config, shared, &mut watcher, &mut dir_watches, &rx),
+        |store| crate::indexer::catch_up(config, store),
+    ) else {
+        return;
+    };
     match &caught_up {
         Ok(f) if outcome_of(&caught_up) == Outcome::Done => {
             tracing::info!("catch-up: parsed {} file(s)", f.synced_files);
@@ -841,6 +853,11 @@ fn run_worker(
             Err(RecvTimeoutError::Timeout) => {}
         }
         truncate_wal_when_idle(shared, &store, &mut wal, Instant::now());
+        if store.rebuild_running()
+            && !hold_while_rebuilding(&store, config, shared, &mut watcher, &mut dir_watches, &rx)
+        {
+            return;
+        }
         if !lock(&shared.state).is_due(Instant::now()) {
             continue;
         }
@@ -862,10 +879,16 @@ fn run_worker(
                 },
                 f.synced_files
             ),
+            Ok(_) if outcome == Outcome::Deferred => {
+                tracing::debug!("watch sync deferred: the document index is being rebuilt")
+            }
             Ok(_) => tracing::debug!("watch sync deferred: index lock held elsewhere"),
             Err(e) => tracing::warn!("watch sync failed: {e:#}"),
         }
         let finished = lock(&shared.state).finish(&plan, outcome, Instant::now(), shared.debounce);
+        if outcome == Outcome::Deferred {
+            continue;
+        }
         if let Some(reason) = finished {
             tracing::warn!("{reason}; run `scheherazade index` to refresh");
             lock(&shared.catch_up).trusted = false;
@@ -876,9 +899,50 @@ fn run_worker(
     }
 }
 
+/// Waits, recording the edits that arrive, while the rebuild of the document index holds the write
+/// lock. `false` when the watcher was told to stop.
+fn hold_while_rebuilding(
+    store: &Store,
+    config: &Config,
+    shared: &Shared,
+    watcher: &mut RecommendedWatcher,
+    dir_watches: &mut usize,
+    rx: &mpsc::Receiver<Msg>,
+) -> bool {
+    while store.rebuild_running() {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Msg::Fs(Ok(event))) => handle_event(config, shared, watcher, dir_watches, &event),
+            Ok(Msg::Fs(Err(_))) => {
+                lock(&shared.state).require_full_scan(Instant::now(), shared.debounce);
+            }
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    true
+}
+
+/// Runs a sync after `hold` has waited out the rebuild, and again after waiting if the sync
+/// reports it was deferred because a rebuild began in between. `None` when `hold` says stop.
+fn run_when_not_deferred<C>(
+    ctx: &mut C,
+    mut hold: impl FnMut(&mut C) -> bool,
+    mut run: impl FnMut(&mut C) -> Result<sch_core::FreshnessEnvelope>,
+) -> Option<Result<sch_core::FreshnessEnvelope>> {
+    loop {
+        if !hold(ctx) {
+            return None;
+        }
+        let result = run(ctx);
+        if outcome_of(&result) != Outcome::Deferred {
+            return Some(result);
+        }
+    }
+}
+
 /// Scoped syncs leave the communities behind; recompute them once the edits stop.
 fn refresh_communities_when_idle(config: &Config, shared: &Shared, store: &mut Store) {
-    if lock(&shared.state).has_work() {
+    if store.rebuild_running() || lock(&shared.state).has_work() {
         return;
     }
     match crate::indexer::refresh_communities(config, store) {
@@ -1259,8 +1323,112 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
+    fn marker(name: &str) -> Result<sch_core::FreshnessEnvelope> {
+        Ok(sch_core::FreshnessEnvelope {
+            stale: true,
+            stale_files: vec![name.to_string()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_sync_held_back_by_the_rebuild_is_neither_done_nor_a_lock_wait() {
+        assert_eq!(
+            outcome_of(&marker(crate::indexer::DOC_REBUILDING)),
+            Outcome::Deferred
+        );
+        assert_eq!(outcome_of(&marker(IN_PROGRESS)), Outcome::Locked);
+        assert_eq!(
+            outcome_of(&Ok(sch_core::FreshnessEnvelope::default())),
+            Outcome::Done
+        );
+    }
+
+    #[test]
+    fn a_deferred_sync_keeps_every_pending_edit_and_spends_no_retry() {
+        let t0 = Instant::now();
+        let mut st = WatchState::default();
+        st.record("a.rs", t0, ms(100));
+        st.record("b.rs", t0, ms(100));
+        let plan = st.begin_flush(t0 + ms(500)).unwrap();
+        let spent = st.finish(&plan, Outcome::Deferred, t0 + ms(600), ms(100));
+        assert_eq!(spent, None);
+        assert_eq!(
+            st.pending_len(),
+            2,
+            "nothing was indexed, nothing is forgotten"
+        );
+        assert!(st.has_work() && st.degraded().is_none());
+        // Many deferrals in a row (a long rebuild) never degrade the watcher.
+        for i in 0..20u64 {
+            let plan = st.begin_flush(t0 + ms(1000 + i)).unwrap();
+            assert_eq!(
+                st.finish(&plan, Outcome::Deferred, t0 + ms(1000 + i), ms(100)),
+                None
+            );
+        }
+        assert_eq!(st.pending_len(), 2);
+        let plan = st.begin_flush(t0 + ms(5000)).unwrap();
+        st.finish(&plan, Outcome::Done, t0 + ms(5001), ms(100));
+        assert_eq!(st.pending_len(), 0, "a sync that ran does clear them");
+    }
+
+    #[test]
+    fn a_deferred_full_scan_is_asked_for_again() {
+        let t0 = Instant::now();
+        let mut st = WatchState::default();
+        st.require_full_scan(t0, ms(100));
+        let plan = st.begin_flush(t0 + ms(500)).unwrap();
+        assert!(matches!(plan, FlushPlan::Full));
+        st.finish(&plan, Outcome::Deferred, t0 + ms(600), ms(100));
+        assert!(
+            matches!(st.begin_flush(t0 + ms(700)), Some(FlushPlan::Full)),
+            "the scan that did not run is still owed"
+        );
+    }
+
+    #[test]
+    fn a_catch_up_deferred_by_a_rebuild_that_began_after_the_wait_waits_again_and_runs() {
+        let mut holds = 0;
+        let mut runs = 0;
+        let result = run_when_not_deferred(
+            &mut (),
+            |_| {
+                holds += 1;
+                true
+            },
+            |_| {
+                runs += 1;
+                if runs == 1 {
+                    marker(crate::indexer::DOC_REBUILDING)
+                } else {
+                    Ok(sch_core::FreshnessEnvelope::default())
+                }
+            },
+        )
+        .expect("not told to stop");
+        assert_eq!((holds, runs), (2, 2), "waited again after the deferral");
+        assert_eq!(outcome_of(&result), Outcome::Done);
+    }
+
+    #[test]
+    fn a_stop_while_waiting_out_the_rebuild_ends_the_catch_up_without_running_it() {
+        let mut runs = 0;
+        let result = run_when_not_deferred(
+            &mut (),
+            |_| false,
+            |_| {
+                runs += 1;
+                Ok(sch_core::FreshnessEnvelope::default())
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(runs, 0);
+    }
+
     #[test]
     fn a_saved_file_reaches_the_index_through_the_real_watcher() {
+        let _turn = lock(&WATCHER_TESTS);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("a.rs"), "pub fn before_edit() {}\n").unwrap();

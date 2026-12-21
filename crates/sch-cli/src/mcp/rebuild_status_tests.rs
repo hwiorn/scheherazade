@@ -322,3 +322,106 @@ async fn an_ediff_review_is_refused_while_the_rebuild_holds_the_lock_and_leaves_
     );
     paused.finish();
 }
+
+fn indexed(db: &Path, name: &str) -> bool {
+    let reader = Store::open_readonly(db).unwrap();
+    !reader
+        .get_symbols_by_exact_name(name, 5)
+        .unwrap()
+        .is_empty()
+}
+
+/// An attempt that fails once, then holds at row 1 of the second attempt: the rebuild is Running
+/// again after having been Failed, which is when the watcher is already past its first wait.
+fn failing_then_paused() -> (
+    RebuildOptions,
+    mpsc::Sender<()>,
+    mpsc::Receiver<()>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let reached_tx = Mutex::new(reached_tx);
+    let counted = attempts.clone();
+    let hook: RowHook = Arc::new(move |done| {
+        if done != 1 {
+            return Ok(());
+        }
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err("injected first failure".to_string());
+        }
+        let _ = reached_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv();
+        Ok(())
+    });
+    (
+        RebuildOptions {
+            row_hook: Some(hook),
+            retry_delays: vec![Duration::from_secs(4)],
+            ..RebuildOptions::default()
+        },
+        release_tx,
+        reached_rx,
+        attempts,
+    )
+}
+
+#[test]
+fn an_edit_saved_while_a_retry_of_the_rebuild_runs_is_indexed_after_it_not_lost() {
+    let _turn = crate::watcher::WATCHER_TESTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = seeded(dir.path());
+    let root = cfg.project_root.clone();
+    let (options, release, reached, _attempts) = failing_then_paused();
+    let store = Store::open_deferred(&cfg.db_path, options).unwrap();
+    let rebuild = store.doc_rebuild().unwrap().clone();
+    // The first attempt fails; the state is Failed for the back-off. The watcher, started now,
+    // is free to run its catch-up and enter its main loop before the retry begins.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !matches!(rebuild.state(), sch_store::DocRebuildState::Failed { .. }) {
+        assert!(Instant::now() < deadline, "the first attempt never failed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let watcher = crate::watcher::spawn(
+        &cfg,
+        crate::watcher::WatchOptions {
+            debounce: Duration::from_millis(100),
+        },
+    )
+    .expect("watcher starts");
+    // The retry is now Running and holds the lock at its row 1.
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(rebuild.state() != sch_store::DocRebuildState::Idle);
+    let mut round = 0;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while crate::watcher::pending_edits(&root).1 == 0 {
+        assert!(Instant::now() < deadline, "the watcher never saw the edit");
+        round += 1;
+        std::fs::write(
+            root.join("src/lib.rs"),
+            format!("pub fn alpha() -> i32 {{ 1 }}\npub fn gamma() -> i32 {{ 3 }}\n// {round}\n"),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Long past the debounce: a flush that was going to be attempted has been attempted.
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        crate::watcher::pending_edits(&root).1 > 0,
+        "the edit must stay pending while the rebuild holds the lock"
+    );
+    assert!(!indexed(&cfg.db_path, "gamma"));
+    release.send(()).unwrap();
+    assert!(rebuild.wait_while_running(Duration::from_secs(30)));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !indexed(&cfg.db_path, "gamma") {
+        assert!(Instant::now() < deadline, "the edit was lost");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(watcher);
+}

@@ -339,7 +339,7 @@ const SHRINK_GUARD_MIN_FILES: usize = 8;
 const IN_PROGRESS: &str = "<indexing_in_progress>";
 const NOT_REFRESHED: &str = "<index not refreshed>";
 /// The sync is held back while the document index is rebuilt (`Store::open_deferred`).
-const DOC_REBUILDING: &str = "<document index rebuilding>";
+pub(crate) const DOC_REBUILDING: &str = "<document index rebuilding>";
 
 fn stat_signature_trusted(indexed_at_secs: i64, mtime_ns: i64) -> bool {
     mtime_ns.saturating_add(STAT_TRUST_GRANULARITY_NS)
