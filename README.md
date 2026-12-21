@@ -1,10 +1,25 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Scheherazade" width="520">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/scheherazade-logo-dark-mode.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/scheherazade-logo.svg" />
+    <img src="assets/scheherazade-logo-dark-mode.svg" alt="Scheherazade" width="520" />
+  </picture>
 </p>
 
-# Scheherazade
+<p align="center">
+  <em>Pronounced <strong>shuh-hair-uh-ZAH-duh</strong> (/ʃəˌhɛrəˈzɑːdə/)</em>
+</p>
 
-High-speed local semantic code graph, document search, and MCP server written in pure Rust.
+<p align="center">
+  <strong>Rust + SQLite + Tree-sitter + Mason-LSP + LSP Gateway + Emacs MCP Server</strong><br/>
+  High-speed local semantic code graph, document search, and MCP server written in pure Rust.
+</p>
+
+<p align="center">
+  <img src="assets/demo.gif" alt="Scheherazade live demo" width="840" />
+</p>
+
+---
 
 ## Highlights
 
