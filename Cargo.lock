@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "sch-ast"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2858,7 +2858,7 @@ dependencies = [
 
 [[package]]
 name = "sch-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "sch-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "sch-coverage"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "quick-xml",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "sch-docbench"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "charabia",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "sch-docs"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "cfb",
@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "sch-docs-eval"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "sch-emacs"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "sch-graph"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "sch-lsp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "sch-core",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "sch-mason"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "sch-render"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "sch-core",
  "serde",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "sch-store"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "sch-structural"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ast-grep-config",
  "ast-grep-core",
