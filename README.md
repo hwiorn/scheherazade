@@ -31,7 +31,21 @@
 
 ## Installation
 
-### 1. One-Liner Auto-Install (Binary + MCP + AI Skill)
+### 1. Instant Run via `npx` (Zero-Install, Auto-Downloads Binary)
+
+No Rust toolchain or manual binary download required — `npx` automatically fetches and SHA-256 verifies the matching release binary into `~/.cache/scheherazade/bin/` on first run:
+
+```bash
+# Run MCP server directly
+npx -y github:hwiorn/scheherazade mcp
+
+# Register with AI clients via CLI
+claude mcp add scheherazade -- npx -y github:hwiorn/scheherazade mcp
+codex mcp add scheherazade -- npx -y github:hwiorn/scheherazade mcp
+gemini mcp add scheherazade npx -y github:hwiorn/scheherazade mcp
+```
+
+### 2. One-Liner Auto-Install (Binary + MCP + AI Skill)
 
 Downloads the latest prebuilt binary (with SHA-256 verification to `~/.local/bin/scheherazade`), installs the `SKILL.md` agent guide, and automatically registers the MCP server for **Claude Code**, **Gemini CLI / Antigravity**, **Cursor**, and **Codex**:
 
@@ -45,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/in
 
 If you already cloned the repo, run `./scripts/install-mcp.sh [claude|gemini|agy|cursor|codex|all]` directly.
 
-### 2. Per-Client MCP CLI / Manual Binary
+### 3. Manual Binary / Build from Source
 
 ```bash
 # Binary-only installer (macOS & Linux, x86_64 / arm64)
@@ -55,17 +69,9 @@ curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/in
 cargo install --path crates/sch-cli
 ```
 
-Then register with your client's CLI (or add to `mcp.json` below):
-
-```bash
-claude mcp add scheherazade -- scheherazade mcp
-codex mcp add scheherazade -- scheherazade mcp
-gemini mcp add scheherazade scheherazade mcp
-```
-
 Prebuilt binaries for macOS, Linux, and Windows (`x86_64` / `aarch64`, with `SHA256SUMS.txt`) are also available on [GitHub Releases](https://github.com/hwiorn/scheherazade/releases/latest).
 
-### 3. Emacs (Auto-Binary Download)
+### 4. Emacs (Auto-Binary Download)
 
 ```elisp
 (use-package scheherazade
@@ -96,12 +102,14 @@ scheherazade visualize -o graph.html    # Export interactive HTML graph
 {
   "mcpServers": {
     "scheherazade": {
-      "command": "scheherazade",
-      "args": ["mcp"]
+      "command": "npx",
+      "args": ["-y", "github:hwiorn/scheherazade", "mcp"]
     }
   }
 }
 ```
+
+Or if you installed the local binary on `PATH`, use `"command": "scheherazade", "args": ["mcp"]`.
 
 ### MCP Tools
 

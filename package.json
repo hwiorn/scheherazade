@@ -1,0 +1,19 @@
+{
+  "name": "scheherazade",
+  "version": "0.8.0",
+  "description": "High-speed local semantic code graph, document search, and MCP server written in pure Rust",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hwiorn/scheherazade.git"
+  },
+  "bin": {
+    "scheherazade": "bin/scheherazade.js"
+  },
+  "files": [
+    "bin/scheherazade.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
