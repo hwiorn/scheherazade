@@ -78,18 +78,42 @@ fn candidates(eng: &GraphEngine, query: &str) -> Vec<SymbolRecord> {
     by_matching_words(eng, query)
 }
 
+const NL_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "that", "this", "how", "does", "what", "where", "when",
+    "into", "have", "been", "are", "was", "not", "but", "can", "all", "use", "using", "work",
+];
+
 fn by_matching_words(eng: &GraphEngine, query: &str) -> Vec<SymbolRecord> {
     let mut seen_words = HashSet::new();
-    let words: Vec<String> = query
+    let raw_words: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| w.chars().count() >= MIN_WORD_CHARS)
         .map(str::to_lowercase)
         .filter(|w| seen_words.insert(w.clone()))
         .collect();
+    let words: Vec<String> = if raw_words.len() >= 2 {
+        let filtered: Vec<String> = raw_words
+            .iter()
+            .filter(|w| !NL_STOPWORDS.contains(&w.as_str()))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            raw_words
+        } else {
+            filtered
+        }
+    } else {
+        raw_words
+    };
     let mut score: HashMap<i64, usize> = HashMap::new();
+    let mut file_words: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut first_seen: Vec<SymbolRecord> = Vec::new();
-    for word in &words {
+    for (wi, word) in words.iter().enumerate() {
         for sym in eng.search_symbols_in_snapshot(word, usize::MAX) {
+            file_words
+                .entry(sym.file_path.clone())
+                .or_default()
+                .insert(wi);
             let hits = score.entry(sym.id).or_insert(0);
             if *hits == 0 {
                 first_seen.push(sym);
@@ -97,8 +121,12 @@ fn by_matching_words(eng: &GraphEngine, query: &str) -> Vec<SymbolRecord> {
             *hits += 1;
         }
     }
-    // Stable sort keeps the engine's own ranking among symbols matching equally many words.
-    first_seen.sort_by_key(|s| std::cmp::Reverse(score[&s.id]));
+    // Stable sort: prefer symbols matching more words, then files corroborated by more distinct
+    // query terms (prevents generic single-word hits from displacing the real answer file).
+    first_seen.sort_by_key(|s| {
+        let f_hits = file_words.get(&s.file_path).map_or(0, HashSet::len);
+        (std::cmp::Reverse(score[&s.id]), std::cmp::Reverse(f_hits))
+    });
     first_seen
 }
 
@@ -407,13 +435,14 @@ impl McpServer {
             });
         }
 
+        let flow_text = flow_or_boundary_preface(&eng, &symbols);
         let workspace_notes: String = cross
             .iter()
             .flat_map(|c| c.notes())
             .map(|n| format!("{n}\n"))
             .collect();
         let preface = format!(
-            "{}{workspace_notes}{route_text}",
+            "{}{workspace_notes}{route_text}{flow_text}",
             text::pending_banner(&freshness).unwrap_or_default()
         );
         if text::fits_whole(query, &symbols, matches.len(), opts.budget, &preface) {
@@ -683,4 +712,189 @@ fn relation_views(
         walk(Direction::Out)
     };
     (callers, callees)
+}
+
+const AUTO_FLOW_MAX_HOPS: usize = 7;
+const AUTO_FLOW_MAX_BRIDGE: usize = 1;
+const AUTO_FLOW_VISIT_CAP: usize = 1500;
+const POLYMORPHIC_BOUNDARY_MIN: usize = 8;
+const BOUNDARY_LINES_MAX: usize = 2;
+
+fn flow_or_boundary_preface(eng: &GraphEngine, symbols: &[text::ExploreSymbol]) -> String {
+    if symbols.len() < 2 {
+        return String::new();
+    }
+    let seeds: Vec<i64> = symbols.iter().map(|s| s.id).collect();
+    let flow = eng.auto_flow(
+        &seeds,
+        AUTO_FLOW_MAX_HOPS,
+        AUTO_FLOW_MAX_BRIDGE,
+        AUTO_FLOW_VISIT_CAP,
+    );
+    if !flow.is_empty() {
+        let chain = flow
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return format!("flow: {chain}\n");
+    }
+
+    let mut out = String::new();
+    let mut lines = 0usize;
+    let mut seen_poly = HashSet::new();
+    for s in symbols {
+        if lines >= BOUNDARY_LINES_MAX {
+            break;
+        }
+        if seen_poly.insert(s.name.as_str()) {
+            let count = eng.exact_symbols_in_snapshot(&s.name).len();
+            if count >= POLYMORPHIC_BOUNDARY_MIN {
+                let _ = writeln!(
+                    out,
+                    "boundary: polymorphic dispatch on {} ({count} implementations)",
+                    s.name
+                );
+                lines += 1;
+            }
+        }
+    }
+    for s in symbols {
+        if lines >= BOUNDARY_LINES_MAX {
+            break;
+        }
+        if let Some(hit) = detect_dynamic_dispatch(&s.name, &s.path, s.start_line, &s.body) {
+            out.push_str(&hit);
+            out.push('\n');
+            lines += 1;
+        }
+    }
+    out
+}
+
+fn detect_dynamic_dispatch(name: &str, path: &str, start_line: u32, body: &str) -> Option<String> {
+    for (idx, raw) in body.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        let line_no = start_line.saturating_add(idx as u32);
+        if trimmed.contains("getattr(")
+            || trimmed.contains("Reflect.apply(")
+            || trimmed.contains(".public_send(")
+            || (path.ends_with(".rb") && trimmed.contains(".send("))
+        {
+            return Some(format!(
+                "boundary: dynamic dispatch in {name} ({path}:{line_no}, reflection)"
+            ));
+        }
+        if trimmed.contains(".emit(")
+            || trimmed.contains(".dispatch(")
+            || trimmed.contains(".trigger(")
+        {
+            return Some(format!(
+                "boundary: dynamic dispatch in {name} ({path}:{line_no}, event dispatch)"
+            ));
+        }
+        if has_computed_call(trimmed) {
+            return Some(format!(
+                "boundary: dynamic dispatch in {name} ({path}:{line_no}, computed call)"
+            ));
+        }
+    }
+    None
+}
+
+/// Detect `ident[expr](` (computed member/table dispatch), avoiding Rust attributes `#[...]`
+/// and array literals `[(...]`.
+fn has_computed_call(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+            && let Some(close_rel) = line[i + 1..].find(']')
+        {
+            let after = line[i + 1 + close_rel + 1..].trim_start();
+            if after.starts_with('(') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod slice3_tests {
+    use super::*;
+    use sch_core::SymbolRecord;
+
+    fn sym(id: i64, path: &str, name: &str) -> SymbolRecord {
+        SymbolRecord {
+            id,
+            file_id: id,
+            file_path: path.into(),
+            name: name.into(),
+            fqname: format!("{path}::{name}"),
+            kind: "function".into(),
+            start_line: 1,
+            end_line: 10,
+            byte_start: 0,
+            byte_end: 0,
+            signature: String::new(),
+            parent_id: None,
+            is_test: false,
+            deprioritize_weight: 1.0,
+        }
+    }
+
+    #[test]
+    fn by_matching_words_ranks_corroborated_files_first_and_ignores_stopwords() {
+        let syms = vec![
+            sym(1, "src/misc.rs", "run_auth"),
+            sym(2, "src/auth.rs", "verify_auth"),
+            sym(3, "src/auth.rs", "refresh_token"),
+        ];
+        let eng = GraphEngine::from_parts(syms, vec![]);
+        let ranked = by_matching_words(&eng, "how does auth token refresh work");
+        let paths: Vec<&str> = ranked.iter().map(|s| s.file_path.as_str()).collect();
+        assert_eq!(paths[0], "src/auth.rs");
+        assert_eq!(paths[1], "src/auth.rs");
+    }
+
+    #[test]
+    fn dynamic_boundary_detects_dispatch_and_skips_comments() {
+        let body = "// handlers[k](x)\nfn dispatch(k: &str) {\n    handlers[k](payload);\n}\n";
+        let hit = detect_dynamic_dispatch("dispatch", "src/router.rs", 10, body);
+        assert_eq!(
+            hit.as_deref(),
+            Some("boundary: dynamic dispatch in dispatch (src/router.rs:12, computed call)")
+        );
+
+        let py = "# getattr(obj, name)\ndef call(obj, name):\n    return getattr(obj, name)()\n";
+        let hit_py = detect_dynamic_dispatch("call", "src/dyn.py", 1, py);
+        assert_eq!(
+            hit_py.as_deref(),
+            Some("boundary: dynamic dispatch in call (src/dyn.py:3, reflection)")
+        );
+
+        let rust_chan = "fn notify(tx: Sender<()>) {\n    let _ = tx.send(());\n}\n";
+        assert_eq!(
+            detect_dynamic_dispatch("notify", "src/chan.rs", 1, rust_chan),
+            None
+        );
+
+        let ruby_send = "def run(obj, m)\n  obj.send(m)\nend\n";
+        assert_eq!(
+            detect_dynamic_dispatch("run", "app/dyn.rb", 1, ruby_send).as_deref(),
+            Some("boundary: dynamic dispatch in run (app/dyn.rb:2, reflection)")
+        );
+    }
 }

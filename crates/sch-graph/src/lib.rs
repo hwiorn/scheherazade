@@ -700,6 +700,100 @@ impl GraphEngine {
         false
     }
 
+    /// Longest call chain connecting matched seed symbols via bounded BFS (at most `max_hops`
+    /// hops, at most `max_bridge` consecutive non-seed intermediates, capped at `visit_cap`
+    /// visited states). Returns non-empty only when the chain connects >= 2 distinct seeds and
+    /// has length >= 3.
+    pub fn auto_flow(
+        &self,
+        seeds: &[i64],
+        max_hops: usize,
+        max_bridge: usize,
+        visit_cap: usize,
+    ) -> Vec<GraphNodeSummary> {
+        let mut seed_list: Vec<i64> = Vec::new();
+        let mut seed_set: HashSet<i64> = HashSet::new();
+        for &id in seeds.iter().take(8) {
+            if seed_set.insert(id) {
+                seed_list.push(id);
+            }
+        }
+        if seed_list.len() < 2 || max_hops == 0 || visit_cap == 0 {
+            return Vec::new();
+        }
+
+        let mut best: Vec<i64> = Vec::new();
+        let mut best_seeds = 0usize;
+        let mut total_visits = 0usize;
+
+        for (seed_idx, &start) in seed_list.iter().enumerate() {
+            let remaining_seeds = seed_list.len() - seed_idx;
+            let seed_cap = (visit_cap.saturating_sub(total_visits) / remaining_seeds).max(1);
+            let mut seed_visits = 0usize;
+            let mut queue: VecDeque<(i64, usize, usize, Vec<i64>)> = VecDeque::new();
+            queue.push_back((start, 0, 0, vec![start]));
+
+            while let Some((cur, depth, bridge_run, path)) = queue.pop_front() {
+                if total_visits >= visit_cap || seed_visits >= seed_cap {
+                    break;
+                }
+                total_visits += 1;
+                seed_visits += 1;
+                if depth >= max_hops {
+                    continue;
+                }
+                let Some(edges) = self.outgoing.get(&cur) else {
+                    continue;
+                };
+                let mut seen_dst = HashSet::new();
+                for e in edges {
+                    if !matches!(
+                        e.kind,
+                        EdgeKind::Calls
+                            | EdgeKind::HttpCall
+                            | EdgeKind::GrpcLink
+                            | EdgeKind::GraphqlLink
+                            | EdgeKind::EventLink
+                            | EdgeKind::Ipc
+                            | EdgeKind::Route
+                    ) {
+                        continue;
+                    }
+                    let next = e.dst_id;
+                    if !seen_dst.insert(next) || path.contains(&next) {
+                        continue;
+                    }
+                    let is_seed = seed_set.contains(&next);
+                    let next_bridge = if is_seed { 0 } else { bridge_run + 1 };
+                    if next_bridge > max_bridge {
+                        continue;
+                    }
+                    let mut next_path = path.clone();
+                    next_path.push(next);
+                    if is_seed && next_path.len() >= 3 {
+                        let hit_seeds = next_path.iter().filter(|id| seed_set.contains(id)).count();
+                        if hit_seeds >= 2
+                            && (hit_seeds > best_seeds
+                                || (hit_seeds == best_seeds
+                                    && (best.is_empty() || next_path.len() < best.len())))
+                        {
+                            best_seeds = hit_seeds;
+                            best = next_path.clone();
+                        }
+                    }
+                    queue.push_back((next, depth + 1, next_bridge, next_path));
+                }
+            }
+        }
+
+        if best.len() < 3 {
+            return Vec::new();
+        }
+        best.into_iter()
+            .filter_map(|id| self.summarize(id))
+            .collect()
+    }
+
     pub fn shortest_path(&self, src_id: i64, dst_id: i64) -> PathResult {
         if !self.symbols.contains_key(&src_id) || !self.symbols.contains_key(&dst_id) {
             return PathResult {
@@ -1753,5 +1847,78 @@ mod tests {
         let (small, small_capped) = eng.bounded_callers(1, 3, 2);
         assert!(small_capped);
         assert_eq!(small.len(), 2);
+    }
+
+    #[test]
+    fn auto_flow_connects_seeds_through_bridge_and_respects_caps() {
+        let syms = vec![
+            sym(1, "src/a.rs", "entry", false),
+            sym(2, "src/mid.rs", "bridge", false),
+            sym(3, "src/b.rs", "handle", false),
+            sym(4, "src/c.rs", "commit", false),
+            sym(10, "src/x.rs", "far_a", false),
+            sym(11, "src/x.rs", "b1", false),
+            sym(12, "src/x.rs", "b2", false),
+            sym(13, "src/y.rs", "far_b", false),
+            sym(20, "src/p.rs", "direct_a", false),
+            sym(21, "src/q.rs", "direct_b", false),
+        ];
+        let edges = vec![
+            call(1, 2, 0.98, EdgeProvenance::Extracted),
+            call(2, 3, 0.98, EdgeProvenance::Extracted),
+            call(3, 4, 0.98, EdgeProvenance::Extracted),
+            call(10, 11, 0.98, EdgeProvenance::Extracted),
+            call(11, 12, 0.98, EdgeProvenance::Extracted),
+            call(12, 13, 0.98, EdgeProvenance::Extracted),
+            call(20, 21, 0.98, EdgeProvenance::Extracted),
+            call(21, 20, 0.98, EdgeProvenance::Extracted), // 2-node cycle
+        ];
+        let eng = GraphEngine::from_parts(syms, edges);
+
+        let flow = eng.auto_flow(&[1, 3, 4], 7, 1, 1500);
+        let ids: Vec<i64> = flow.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4]);
+
+        assert!(eng.auto_flow(&[10, 13], 7, 1, 1500).is_empty());
+        assert!(eng.auto_flow(&[20, 21], 7, 1, 1500).is_empty());
+    }
+
+    #[test]
+    fn auto_flow_prefers_direct_chain_over_bridged_and_shares_budget_across_seeds() {
+        let mut syms = vec![
+            sym(1, "src/a.rs", "a", false),
+            sym(2, "src/b.rs", "b", false),
+            sym(3, "src/c.rs", "c", false),
+            sym(4, "src/m.rs", "b1", false),
+            sym(5, "src/m.rs", "b2", false),
+        ];
+        let mut edges = vec![
+            call(1, 2, 0.98, EdgeProvenance::Extracted),
+            call(2, 3, 0.98, EdgeProvenance::Extracted),
+            call(1, 4, 0.98, EdgeProvenance::Extracted),
+            call(4, 2, 0.98, EdgeProvenance::Extracted),
+            call(2, 5, 0.98, EdgeProvenance::Extracted),
+            call(5, 3, 0.98, EdgeProvenance::Extracted),
+        ];
+        let eng = GraphEngine::from_parts(syms.clone(), edges.clone());
+        let direct: Vec<i64> = eng
+            .auto_flow(&[1, 2, 3], 7, 1, 1500)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(direct, [1, 2, 3]);
+
+        syms.push(sym(100, "src/hub.rs", "hub", false));
+        for k in 101..120 {
+            syms.push(sym(k, "src/hub.rs", &format!("leaf_{k}"), false));
+            edges.push(call(100, k, 0.98, EdgeProvenance::Extracted));
+        }
+        let eng_hub = GraphEngine::from_parts(syms, edges);
+        let fair: Vec<i64> = eng_hub
+            .auto_flow(&[100, 1, 2, 3], 7, 1, 24)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(fair, [1, 2, 3]);
     }
 }
