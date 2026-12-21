@@ -346,8 +346,8 @@ async fn an_ediff_review_is_refused_while_the_rebuild_holds_the_lock_and_leaves_
         .count();
     let text = call(
         &paused.srv,
-        "emacs.ediff_review",
-        json!({"file_path": "src/lib.rs", "proposed_content": "pub fn alpha() {}\n"}),
+        "emacs",
+        json!({"op": "ediff_review", "file_path": "src/lib.rs", "proposed_content": "pub fn alpha() {}\n"}),
     )
     .await;
     assert!(
