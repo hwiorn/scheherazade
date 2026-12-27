@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -62,6 +63,7 @@ pub struct EdiffDecision {
 type OutboundChannel = (u64, mpsc::UnboundedSender<String>);
 
 pub struct EmacsBridge {
+    enabled: bool,
     pub socket_path: PathBuf,
     db_path: Option<PathBuf>,
     context: Arc<Mutex<EmacsContextSnapshot>>,
@@ -79,6 +81,7 @@ impl EmacsBridge {
     pub fn with_db(socket_path: PathBuf, db_path: Option<PathBuf>) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
+            enabled: true,
             socket_path,
             db_path,
             context: Arc::new(Mutex::new(EmacsContextSnapshot::default())),
@@ -87,6 +90,11 @@ impl EmacsBridge {
             pending_reviews: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
         }
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 
     pub fn emit_event(&self, line: impl Into<String>) {
@@ -105,6 +113,9 @@ impl EmacsBridge {
     /// Uses Unix Domain Socket on macOS/Linux and localhost TCP fallback on Windows.
     #[cfg(unix)]
     pub async fn start_ipc_listener(self: Arc<Self>) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -144,6 +155,9 @@ impl EmacsBridge {
 
     #[cfg(not(unix))]
     pub async fn start_ipc_listener(self: Arc<Self>) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -281,6 +295,7 @@ impl EmacsBridge {
     }
 
     pub async fn send_rpc(&self, method: &str, params: Value) -> Result<bool> {
+        anyhow::ensure!(self.enabled, "Emacs integration is disabled");
         let guard = self.outbound_tx.lock().await;
         if let Some((_, ref tx)) = *guard {
             let payload = serde_json::to_string(&json!({
@@ -311,16 +326,30 @@ impl EmacsBridge {
             "(progn (find-file \"{escaped}\") (goto-char (point-min)) (forward-line {}))",
             line.saturating_sub(1)
         );
+        Self::eval_client(&expr).await?;
+        Ok("opened via emacsclient fallback".into())
+    }
+
+    async fn eval_client(expr: &str) -> Result<()> {
         let status = tokio::process::Command::new("emacsclient")
-            .args(["--no-wait", "--eval", &expr])
+            .args(["--no-wait", "--eval", expr])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .status()
-            .await;
-        match status {
-            Ok(s) if s.success() => Ok("opened via emacsclient fallback".into()),
-            _ => Ok(
-                "emacs not connected (start scheherazade-mode in Emacs or emacs --daemon)".into(),
-            ),
-        }
+            .await
+            .context("emacs not connected: could not run emacsclient")?;
+        anyhow::ensure!(
+            status.success(),
+            "emacs not connected: emacsclient returned {status} (start scheherazade-mode or emacs --daemon)"
+        );
+        Ok(())
+    }
+
+    /// A plain emacsclient can show the comparison, but cannot send a decision.
+    pub async fn open_ediff_comparison(file: &str, proposal: &str) -> Result<()> {
+        let a = serde_json::to_string(file)?;
+        let b = serde_json::to_string(proposal)?;
+        Self::eval_client(&format!("(ediff-files {a} {b})")).await
     }
 
     pub async fn open_magit_status(&self, repo_root: &str) -> Result<String> {
@@ -331,7 +360,7 @@ impl EmacsBridge {
             self.emit_event(format!("emacs/magit-status -> {repo_root}"));
             return Ok("opened magit-status via Unix Socket IPC".into());
         }
-        Ok("emacs not connected".into())
+        anyhow::bail!("emacs not connected: start scheherazade-mode in Emacs")
     }
 
     pub async fn open_url_in_emacs(&self, url: &str) -> Result<String> {
@@ -342,7 +371,7 @@ impl EmacsBridge {
             self.emit_event(format!("emacs/open-url -> {url}"));
             return Ok("opened url in Emacs via Unix Socket IPC".into());
         }
-        Ok("emacs not connected".into())
+        anyhow::bail!("emacs not connected: start scheherazade-mode in Emacs")
     }
 
     pub async fn request_ediff_review(
@@ -366,18 +395,11 @@ impl EmacsBridge {
                     "proposed_file_path": proposed_file_path
                 }),
             )
-            .await?;
-        if !sent {
-            let a = file_path.replace('"', "\\\"");
-            let b = proposed_file_path.replace('"', "\\\"");
-            let _ = tokio::process::Command::new("emacsclient")
-                .args([
-                    "--no-wait",
-                    "--eval",
-                    &format!("(ediff-files \"{a}\" \"{b}\")"),
-                ])
-                .status()
-                .await;
+            .await;
+        if !matches!(sent, Ok(true)) {
+            self.pending_reviews.lock().await.remove(&review_id);
+            sent?;
+            anyhow::bail!("emacs not connected: cannot deliver ediff review");
         }
         Ok(rx)
     }
@@ -411,9 +433,13 @@ pub async fn start_ondemand_http_dashboard(
         .route("/", get(handle_index))
         .route("/api/stats", get(handle_stats))
         .route("/api/graph", get(handle_graph))
-        .route("/api/emacs/open", post(handle_emacs_open))
-        .route("/api/events", get(handle_events))
-        .with_state(state);
+        .route("/api/events", get(handle_events));
+    let app = if state.bridge.enabled {
+        app.route("/api/emacs/open", post(handle_emacs_open))
+    } else {
+        app
+    }
+    .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -441,40 +467,45 @@ async fn handle_stats(State(st): State<HttpState>) -> Json<Value> {
     }
 }
 
+/// The interactive server and a standalone export select the same bounded graph.
+pub fn dashboard_graph(snap: sch_store::GraphSnapshot) -> (Vec<RenderNode>, Vec<RenderEdge>) {
+    let mut deg: HashMap<i64, usize> = HashMap::new();
+    for e in &snap.edges {
+        *deg.entry(e.src_id).or_default() += 1;
+        *deg.entry(e.dst_id).or_default() += 1;
+    }
+    let nodes: Vec<RenderNode> = snap
+        .symbols
+        .into_iter()
+        .map(|s| RenderNode {
+            id: s.id,
+            label: s.name,
+            file_path: s.file_path,
+            line: s.start_line,
+            degree: deg.get(&s.id).copied().unwrap_or(0),
+            ..Default::default()
+        })
+        .collect();
+    let redges: Vec<RenderEdge> = snap
+        .edges
+        .into_iter()
+        .map(|e| RenderEdge {
+            src: e.src_id,
+            dst: e.dst_id,
+            kind: e.kind.as_str().to_string(),
+            provenance: e.provenance.as_str().to_string(),
+            confidence: e.confidence as f32,
+        })
+        .collect();
+    sch_render::select_for_render(nodes, redges)
+}
+
 async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
     match Store::open_readonly(&st.db_path) {
         Ok(store) => match store.load_graph_snapshot_with_meta() {
             Ok(snap) => {
                 let stale = snap.is_stale();
-                let mut deg: HashMap<i64, usize> = HashMap::new();
-                for e in &snap.edges {
-                    *deg.entry(e.src_id).or_default() += 1;
-                    *deg.entry(e.dst_id).or_default() += 1;
-                }
-                let nodes: Vec<RenderNode> = snap
-                    .symbols
-                    .into_iter()
-                    .map(|s| RenderNode {
-                        id: s.id,
-                        label: s.name,
-                        file_path: s.file_path,
-                        line: s.start_line,
-                        degree: deg.get(&s.id).copied().unwrap_or(0),
-                        ..Default::default()
-                    })
-                    .collect();
-                let redges: Vec<RenderEdge> = snap
-                    .edges
-                    .into_iter()
-                    .map(|e| RenderEdge {
-                        src: e.src_id,
-                        dst: e.dst_id,
-                        kind: e.kind.as_str().to_string(),
-                        provenance: e.provenance.as_str().to_string(),
-                        confidence: e.confidence as f32,
-                    })
-                    .collect();
-                let (mut nodes, redges) = sch_render::select_for_render(nodes, redges);
+                let (mut nodes, redges) = dashboard_graph(snap);
                 sch_render::apply_layout_for_scale(&mut nodes);
                 Json(json!({ "nodes": nodes, "edges": redges, "stale": stale }))
             }
@@ -486,10 +517,7 @@ async fn handle_graph(State(st): State<HttpState>) -> Json<Value> {
 
 async fn handle_emacs_open(State(st): State<HttpState>, Json(req): Json<OpenReq>) -> Json<Value> {
     match st.bridge.open_in_emacs(&req.file_path, req.line).await {
-        Ok(msg) => {
-            let ok = !msg.starts_with("emacs not connected");
-            Json(json!({ "ok": ok, "message": msg }))
-        }
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })),
         Err(e) => Json(json!({ "ok": false, "message": e.to_string() })),
     }
 }

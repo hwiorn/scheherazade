@@ -13,6 +13,15 @@
 
 system SchehrazadeDocSearch {
 
+  invariant SectionCaseParity:
+    "Section title and path matching lowercases candidate and query with the same Unicode rules. File suffix scope, literal substring semantics, exact and prefix priority, numeric ids and refusal of ties are preserved."
+
+  invariant LineFallbackParity:
+    "A section search miss can still match literal substrings in document text or section paths, ordered by file and line, including short queries and literal LIKE metacharacters."
+
+  invariant LinePageFreshness:
+    "A repeated literal fallback may reuse a single bounded page for the same raw query, display limit, probe and database snapshot. Local or peer edits invalidate it. A noncontiguous section cannot use multiple result slots for the same reported line."
+
   // ---- tokenization -----------------------------------------------------------------------
 
   invariant DS1_BigramsForScriptsWithoutSpaces:

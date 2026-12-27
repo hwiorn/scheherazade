@@ -43,8 +43,24 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[derive(Default)]
+struct LineSearchCache {
+    version: Option<(i64, u64)>,
+    misses: std::collections::VecDeque<String>,
+    page: Option<LinePage>,
+}
+
+struct LinePage {
+    query: String,
+    limit: usize,
+    probe: usize,
+    hits: Vec<DocSearchHit>,
+    total: usize,
+}
+
 pub struct Store {
     conn: Connection,
+    line_cache: std::cell::RefCell<LineSearchCache>,
     /// Set by `open_deferred`: the document-FTS rebuild that runs beside this store.
     rebuild: Option<DocRebuild>,
 }
@@ -215,6 +231,7 @@ impl Store {
         let store = Self {
             conn,
             rebuild: None,
+            line_cache: Default::default(),
         };
         store.configure_pragmas()?;
         store.migrate()?;
@@ -234,6 +251,7 @@ impl Store {
         Ok(Self {
             conn,
             rebuild: None,
+            line_cache: Default::default(),
         })
     }
 
@@ -242,6 +260,7 @@ impl Store {
         let store = Self {
             conn,
             rebuild: None,
+            line_cache: Default::default(),
         };
         store.configure_pragmas()?;
         store.migrate()?;
@@ -1698,6 +1717,16 @@ impl Store {
         Ok((val, stale))
     }
 
+    /// Compare only on the same connection. SQLite's data_version
+    /// covers other connections' commits; total_changes also catches our own writes.
+    pub fn snapshot_version(&self) -> Result<(i64, u64)> {
+        let mut stmt = self.conn.prepare_cached("PRAGMA main.data_version")?;
+        Ok((
+            stmt.query_row([], |row| row.get(0))?,
+            self.conn.total_changes(),
+        ))
+    }
+
     pub fn load_graph_snapshot_with_meta(&self) -> Result<GraphSnapshot> {
         let tx = self.conn.unchecked_transaction()?;
         let syms = {
@@ -1830,9 +1859,81 @@ impl Store {
     }
 
     pub fn search_doc_lines(&self, query: &str, limit: usize) -> Result<Vec<DocSearchHit>> {
+        Ok(self.search_doc_line_page(query, limit, limit)?.0)
+    }
+
+    /// Return a display page and the number of matching locations up to the probe.
+    /// Cache only the displayed rows, never the whole overflow probe or freshness metadata.
+    pub fn search_doc_line_page(
+        &self,
+        query: &str,
+        limit: usize,
+        probe: usize,
+    ) -> Result<(Vec<DocSearchHit>, usize)> {
+        anyhow::ensure!(
+            limit <= probe && i64::try_from(probe).is_ok(),
+            "invalid line search bounds"
+        );
+        if probe == 0 {
+            return Ok((vec![], 0));
+        }
+        let version = self.snapshot_version()?;
+        {
+            let mut cache = self.line_cache.borrow_mut();
+            if cache.version != Some(version) {
+                *cache = LineSearchCache {
+                    version: Some(version),
+                    ..Default::default()
+                };
+            } else if cache.misses.iter().any(|q| q == query) {
+                return Ok((vec![], 0));
+            } else if let Some(page) = &cache.page
+                && page.query == query
+                && page.limit == limit
+                && page.probe == probe
+            {
+                return Ok((page.hits.clone(), page.total));
+            }
+        }
+        let mut hits = self.scan_doc_lines(query, probe)?;
+        let total = hits.len();
+        hits.truncate(limit);
+        if !query.is_empty() && query.len() <= 256 && version == self.snapshot_version()? {
+            let mut cache = self.line_cache.borrow_mut();
+            if total == 0 {
+                if cache.misses.len() == 16 {
+                    cache.misses.pop_front();
+                }
+                cache.misses.push_back(query.to_owned());
+            } else if limit > 0 {
+                let bytes = std::mem::size_of_val(hits.as_slice())
+                    + hits
+                        .iter()
+                        .map(|h| {
+                            h.file_path.len()
+                                + h.page_or_sheet.len()
+                                + h.section_path.len()
+                                + h.text.len()
+                        })
+                        .sum::<usize>();
+                if bytes <= 32 * 1024 {
+                    cache.page = Some(LinePage {
+                        query: query.to_owned(),
+                        limit,
+                        probe,
+                        hits: hits.clone(),
+                        total,
+                    });
+                }
+            }
+        }
+        Ok((hits, total))
+    }
+
+    fn scan_doc_lines(&self, query: &str, limit: usize) -> Result<Vec<DocSearchHit>> {
         let escaped = escape_like(query);
         let like_pat = format!("%{escaped}%");
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT f.path, d.line_no, d.page_or_sheet, d.section_path, d.text
              FROM doc_lines d
              JOIN files f ON f.id = d.file_id
@@ -1849,7 +1950,24 @@ impl Store {
                 text: r.get(4)?,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let mut hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if query.is_empty() {
+            return Ok(hits);
+        }
+        let mut recovered = self.compacted_body_hits(query, &like_pat, limit)?;
+        if !recovered.is_empty() {
+            // Remove only recovered duplicates: existing lines may share a
+            // line number on different sheets. SQL already ordered both lists.
+            let compare = |a: &DocSearchHit, b: &DocSearchHit| {
+                (&a.file_path, a.line_no).cmp(&(&b.file_path, b.line_no))
+            };
+            recovered.dedup_by(|a, b| compare(a, b).is_eq());
+            recovered.retain(|hit| hits.binary_search_by(|old| compare(old, hit)).is_err());
+            hits.extend(recovered);
+            hits.sort_by(compare);
+            hits.truncate(limit);
+        }
+        Ok(hits)
     }
 
     pub fn is_seen(

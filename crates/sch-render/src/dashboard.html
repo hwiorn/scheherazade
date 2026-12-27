@@ -40,9 +40,27 @@
   .pill.caller { border-left:2px solid var(--gold); }
   .pill.callee { border-left:2px solid var(--accent); }
   .sec-lbl { font-size:10px; text-transform:uppercase; color:var(--muted); margin-top:8px; }
-  .btn-emacs { margin-top:8px; background:#1b2c4a; border-color:var(--accent); color:var(--accent); width:100%; font-weight:600; }
+  #node-location { width:100%; margin-top:8px; }
+  #location-status { color:var(--muted); overflow-wrap:anywhere; }
+  .node-action { margin-top:8px; background:#1b2c4a; border-color:var(--accent); color:var(--accent); width:100%; font-weight:600; }
   #logs { flex:1; font-size:11px; line-height:1.45; white-space:pre-wrap; }
   .log-item { padding:4px 0; border-bottom:1px dashed #1f2a44; color:var(--muted); }
+  #matches-pane { max-height:44%; }
+  #matches { display:grid; gap:4px; }
+  #match-count { font-size:11px; color:var(--muted); margin-bottom:6px; }
+  #matches button { text-align:left; overflow-wrap:anywhere; white-space:normal; }
+  button:focus-visible { outline:2px solid var(--accent); }
+  #legend { max-height:22%; overflow:auto; }
+  #toolbar { right:12px; }
+  @media (max-width:760px) {
+    body { height:100dvh; grid-template-rows:auto minmax(0,1fr); }
+    header { padding:8px 12px; flex-wrap:wrap; gap:4px; overflow-wrap:anywhere; }
+    .stats { display:block; font-size:11px; }
+    main { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) minmax(0,1fr); height:auto; min-height:0; }
+    #filter { width:100%; }
+    aside { border-left:none; border-top:1px solid var(--border); }
+    .pane { padding:8px 12px; }
+  }
 </style>
 </head>
 <body>
@@ -53,7 +71,7 @@
 <main>
   <section id="graph-wrap">
     <div id="toolbar">
-      <input id="filter" placeholder="Filter symbol / file…" />
+      <input id="filter" aria-label="Find symbol or file" aria-describedby="match-count" placeholder="Find symbol / file · Enter" />
       <button id="ego-btn" title="Show only selected node and direct callers/callees">Ego Focus</button>
       <button id="fit-btn">Fit View</button>
       <button id="refresh">Refresh</button>
@@ -64,7 +82,12 @@
   <aside>
     <div class="pane" style="max-height:54%">
       <h2>Selected Symbol</h2>
-      <div id="node-info" class="node-card" style="color:var(--muted)">Hover or click any node to inspect callers, callees &amp; jump in Emacs.</div>
+      <div id="node-info" class="node-card" style="color:var(--muted)">Select a node to inspect callers, callees and copy its location.</div>
+    </div>
+    <div class="pane" id="matches-pane" hidden>
+      <h2>Find symbol or file</h2>
+      <div id="match-count" role="status"></div>
+      <div id="matches"></div>
     </div>
     <div class="pane" id="logs">
       <h2>Live MCP &amp; LSP Event Stream (SSE)</h2>

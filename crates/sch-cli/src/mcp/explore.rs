@@ -268,7 +268,7 @@ impl McpServer {
 
         let mut store = self.store.lock().await;
         let mut freshness = sync_index(&self.config, &mut store)?;
-        let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+        let (eng, snap_stale) = self.graph_snapshot(&store)?;
         note_snapshot_stale(&mut freshness, snap_stale);
 
         if let Some(to) = &opts.to {

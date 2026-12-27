@@ -27,7 +27,7 @@ function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-function startMockReleaseServer({ assetName, binaryContent, checksumOverride }) {
+function startMockReleaseServer({ assetName, binaryContent, checksumOverride, manifest }) {
   let downloadCount = 0;
   const server = http.createServer((req, res) => {
     if (req.url === `/download/v0.8.0/${assetName}`) {
@@ -42,6 +42,11 @@ function startMockReleaseServer({ assetName, binaryContent, checksumOverride }) 
       return;
     }
     if (req.url === "/download/v0.8.0/SHA256SUMS.txt") {
+      if (manifest !== undefined) {
+        res.writeHead(manifest === null ? 404 : 200);
+        res.end(manifest ?? "not found");
+        return;
+      }
       const hash = checksumOverride ?? sha256(binaryContent);
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.end(`${hash}  ${assetName}\n`);
@@ -138,3 +143,31 @@ test("rejects binary when SHA-256 checksum mismatches", async () => {
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }
 });
+
+for (const [scenario, manifest, error] of [
+  ["missing", null, /HTTP 404/],
+  ["empty", "", /missing SHA-256/i],
+  ["unrelated", "0".repeat(64) + "  other", /missing SHA-256/i],
+]) {
+  test(`rejects a ${scenario} checksum manifest without installing`, async (t) => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "sch-npx-missing-"));
+    t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+    const mock = await startMockReleaseServer({
+      assetName: currentAssetName(),
+      binaryContent: Buffer.from("#!/bin/sh\necho bad\n"),
+      manifest,
+    });
+    t.after(mock.close);
+    const res = await runBin(["--version"], {
+      ...process.env,
+      SCHEHERAZADE_RELEASE_BASE_URL: mock.baseUrl,
+      SCHEHERAZADE_CACHE_DIR: cacheDir,
+      SCHEHERAZADE_BIN: "",
+      SCHEHERAZADE_VERSION: "0.8.0",
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, error);
+    assert.equal(res.stdout, "");
+    assert.deepEqual(fs.readdirSync(path.join(cacheDir, "v0.8.0")), []);
+  });
+}

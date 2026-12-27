@@ -25,7 +25,7 @@ mod xlink_e2e;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sch_core::{Config, slim_log};
 use sch_emacs::{EmacsBridge, default_socket_path, start_ondemand_http_dashboard};
@@ -33,7 +33,7 @@ use sch_graph::GraphEngine;
 use sch_mason::MasonManager;
 use sch_store::Store;
 use serde_json::json;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ use std::sync::Arc;
 #[command(
     name = "scheherazade",
     version,
-    about = "Scheherazade: Rust + SQLite + mason-lsp + Emacs MCP server"
+    about = "Scheherazade: code navigation, document search and MCP for any editor"
 )]
 struct Cli {
     /// Project root directory (defaults to current working directory)
@@ -51,6 +51,10 @@ struct Cli {
     /// Output JSON (for CLI-JSON parity with MCP tools)
     #[arg(long, global = true)]
     json: bool,
+
+    /// Disable Emacs IPC and editor-only tools in the MCP server and dashboard
+    #[arg(long, global = true)]
+    no_emacs: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -100,6 +104,12 @@ enum Commands {
     Mason {
         #[command(subcommand)]
         action: MasonAction,
+    },
+    /// Export a portable interactive HTML graph without starting a server
+    Visualize {
+        /// New HTML file; an existing file will not be overwritten
+        #[arg(short, long, default_value = "graph.html")]
+        output: PathBuf,
     },
     /// Start the on-demand interactive HTML/JS dashboard on 127.0.0.1:0
     Dashboard,
@@ -261,6 +271,7 @@ async fn main() -> Result<()> {
         .project
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut config = Config::for_project(&project_root);
+    config.no_emacs |= cli.no_emacs;
 
     match cli.command {
         Commands::Coverage { action } => {
@@ -560,13 +571,53 @@ async fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
+        Commands::Visualize { output } => {
+            let mut store = Store::open(&config.db_path)?;
+            let freshness = indexer::sync_index(&config, &mut store)?;
+            let snap = store.load_graph_snapshot_with_meta()?;
+            let stale = freshness.stale || snap.is_stale();
+            let (nodes, edges) = sch_emacs::dashboard_graph(snap);
+            let name = config
+                .project_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("scheherazade");
+            let html = sch_render::render_dashboard_html_with_data(name, &nodes, &edges)?;
+            let dir = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(html.as_bytes())?;
+            file.persist_noclobber(&output).with_context(|| {
+                format!("cannot create {} without overwriting", output.display())
+            })?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({"path":output, "nodes":nodes.len(), "edges":edges.len(), "stale":stale})
+                );
+            } else {
+                if stale {
+                    eprintln!("Warning: the index was not fully up to date during export.");
+                }
+                println!(
+                    "{} ({} nodes, {} edges)",
+                    output.display(),
+                    nodes.len(),
+                    edges.len()
+                );
+            }
+        }
         Commands::Dashboard => {
             let mut store = Store::open(&config.db_path)?;
             let _ = indexer::sync_index(&config, &mut store)?;
             drop(store);
             let sock = default_socket_path(&config.project_root);
-            let bridge = Arc::new(EmacsBridge::new(sock));
-            let _ = bridge.clone().start_ipc_listener().await;
+            let bridge = Arc::new(EmacsBridge::new(sock).enabled(!config.no_emacs));
+            if let Err(err) = bridge.clone().start_ipc_listener().await {
+                tracing::warn!("Emacs IPC unavailable: {err}");
+            }
             let proj_name = config
                 .project_root
                 .file_name()

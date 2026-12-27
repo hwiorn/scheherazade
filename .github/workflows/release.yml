@@ -23,6 +23,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify npx release integrity and caching
+        run: node --test scripts/test-npx-wrapper.mjs
       - name: Test workspace
         run: cargo test --workspace
 

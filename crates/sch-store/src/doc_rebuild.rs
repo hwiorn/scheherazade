@@ -743,6 +743,7 @@ impl super::Store {
         let store = Self {
             conn,
             rebuild: Some(handle_for(path)),
+            line_cache: Default::default(),
         };
         store.configure_pragmas()?;
         store.migrate()?;

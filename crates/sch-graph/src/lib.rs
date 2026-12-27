@@ -12,6 +12,7 @@ use sch_core::{EdgeKind, EdgeProvenance, EdgeRecord, SymbolRecord};
 use sch_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 /// How a call or reference edge was established, weakest first so `min` is the weakest link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -178,6 +179,7 @@ pub struct GraphEngine {
     outgoing: IdMap<Vec<EdgeRecord>>,
     incoming: IdMap<Vec<EdgeRecord>>,
     file_revs: HashMap<i64, String>,
+    impact_cycles: OnceLock<Vec<Vec<String>>>,
 }
 
 impl GraphEngine {
@@ -193,7 +195,40 @@ impl GraphEngine {
             outgoing,
             incoming,
             file_revs: HashMap::new(),
+            impact_cycles: OnceLock::new(),
         }
+    }
+
+    /// Approximate heap retained by both adjacency lists, symbols and revisions.
+    /// Reserve space for the lazy cycle names even before the first impact query.
+    pub fn estimated_bytes(&self) -> usize {
+        let symbols = self.symbols.capacity() * size_of::<(i64, SymbolRecord)>()
+            + self
+                .symbols
+                .values()
+                .map(|s| {
+                    s.file_path.capacity()
+                        + s.name.capacity()
+                        + 2 * s.fqname.capacity()
+                        + s.kind.capacity()
+                        + s.signature.capacity()
+                        + 2 * size_of::<String>()
+                })
+                .sum::<usize>();
+        let edges = [&self.incoming, &self.outgoing]
+            .into_iter()
+            .map(|list| {
+                list.capacity() * size_of::<(i64, Vec<EdgeRecord>)>()
+                    + list
+                        .values()
+                        .map(|v| v.capacity() * size_of::<EdgeRecord>())
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        symbols
+            + edges
+            + self.file_revs.capacity() * size_of::<(i64, String)>()
+            + self.file_revs.values().map(String::capacity).sum::<usize>()
     }
 
     pub fn from_store(store: &Store) -> Result<Self> {
@@ -872,87 +907,67 @@ impl GraphEngine {
         list
     }
 
-    /// Tarjan Strongly Connected Components for cycle detection.
+    /// Iterative Tarjan traversal: a long call chain must not overflow the server stack.
     pub fn detect_cycles(&self) -> Vec<Vec<String>> {
-        let mut index = 0usize;
-        let mut indices: HashMap<i64, usize> = HashMap::new();
-        let mut lowlink: HashMap<i64, usize> = HashMap::new();
-        let mut stack = Vec::new();
-        let mut on_stack = HashSet::new();
-        let mut sccs = Vec::new();
-
-        #[allow(clippy::too_many_arguments)]
-        fn strongconnect(
-            v: i64,
-            engine: &GraphEngine,
-            index: &mut usize,
-            indices: &mut HashMap<i64, usize>,
-            lowlink: &mut HashMap<i64, usize>,
-            stack: &mut Vec<i64>,
-            on_stack: &mut HashSet<i64>,
-            sccs: &mut Vec<Vec<i64>>,
-        ) {
-            indices.insert(v, *index);
-            lowlink.insert(v, *index);
-            *index += 1;
-            stack.push(v);
-            on_stack.insert(v);
-
-            if let Some(edges) = engine.outgoing.get(&v) {
-                for e in edges {
-                    let w = e.dst_id;
-                    if !indices.contains_key(&w) {
-                        strongconnect(w, engine, index, indices, lowlink, stack, on_stack, sccs);
-                        let lw = lowlink[&w];
-                        let lv = lowlink[&v];
-                        lowlink.insert(v, lv.min(lw));
-                    } else if on_stack.contains(&w) {
-                        let iw = indices[&w];
-                        let lv = lowlink[&v];
-                        lowlink.insert(v, lv.min(iw));
-                    }
-                }
-            }
-
-            if lowlink[&v] == indices[&v] {
-                let mut comp = Vec::new();
-                while let Some(w) = stack.pop() {
-                    on_stack.remove(&w);
-                    comp.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                if comp.len() > 1 {
-                    sccs.push(comp);
-                }
-            }
-        }
-
-        let mut keys: Vec<i64> = self.symbols.keys().copied().collect();
+        let mut keys: Vec<_> = self.symbols.keys().copied().collect();
         keys.sort_unstable();
-        for v in keys {
-            if !indices.contains_key(&v) {
-                strongconnect(
-                    v,
-                    self,
-                    &mut index,
-                    &mut indices,
-                    &mut lowlink,
-                    &mut stack,
-                    &mut on_stack,
-                    &mut sccs,
-                );
+        let mut indices = IdMap::with_capacity_and_hasher(keys.len(), Default::default());
+        let mut low = Vec::with_capacity(keys.len());
+        let mut active = Vec::new();
+        let mut frames = Vec::new();
+        let mut cycles = Vec::new();
+
+        for root in keys {
+            if indices.contains_key(&root) {
+                continue;
+            }
+            frames.push((root, 0));
+            while let Some((node, next)) = frames.last_mut() {
+                let v = *node;
+                if *next == 0 {
+                    indices.insert(v, low.len());
+                    low.push(low.len());
+                    active.push(v);
+                }
+                let index = indices[&v];
+                if let Some(edge) = self.outgoing.get(&v).and_then(|edges| edges.get(*next)) {
+                    *next += 1;
+                    if let Some(&other) = indices.get(&edge.dst_id) {
+                        // A finished component is no longer on the active stack.
+                        if low[other] != usize::MAX {
+                            low[index] = low[index].min(other);
+                        }
+                    } else {
+                        frames.push((edge.dst_id, 0));
+                    }
+                    continue;
+                }
+
+                frames.pop();
+                if low[index] == index {
+                    let mut component = Vec::new();
+                    while let Some(w) = active.pop() {
+                        low[indices[&w]] = usize::MAX;
+                        if w == v && component.is_empty() {
+                            break;
+                        }
+                        if let Some(symbol) = self.symbols.get(&w) {
+                            component.push(symbol.fqname.clone());
+                        }
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if !component.is_empty() {
+                        cycles.push(component);
+                    }
+                } else if let Some((parent, _)) = frames.last() {
+                    let parent = indices[parent];
+                    low[parent] = low[parent].min(low[index]);
+                }
             }
         }
-
-        sccs.into_iter()
-            .map(|comp| {
-                comp.into_iter()
-                    .filter_map(|id| self.symbols.get(&id).map(|s| s.fqname.clone()))
-                    .collect()
-            })
-            .collect()
+        cycles
     }
 
     pub fn analyze_impact(&self, root_id: i64, max_depth: usize) -> Option<ImpactReport> {
@@ -997,10 +1012,12 @@ impl GraphEngine {
 
         // Only return cycles that actually intersect the impacted blast radius (capped at 10)
         let cycles: Vec<Vec<String>> = self
-            .detect_cycles()
-            .into_iter()
+            .impact_cycles
+            .get_or_init(|| self.detect_cycles())
+            .iter()
             .filter(|cyc| cyc.iter().any(|fq| relevant_fqnames.contains(fq)))
             .take(10)
+            .cloned()
             .collect();
 
         Some(ImpactReport {
@@ -1443,6 +1460,57 @@ mod tests {
             provenance,
             confidence,
         }
+    }
+
+    #[test]
+    fn cycles_on_deep_call_chains_do_not_depend_on_process_stack_size() {
+        let n = 20_000;
+        let symbols = (1..=n)
+            .map(|i| sym(i, "a.rs", &format!("f{i}"), false))
+            .collect();
+        let mut edges: Vec<_> = (1..n)
+            .map(|i| call(i, i + 1, 1.0, EdgeProvenance::Extracted))
+            .collect();
+        edges.push(call(n, n - 1, 1.0, EdgeProvenance::Extracted));
+        let graph = GraphEngine::from_parts(symbols, edges);
+        assert_eq!(
+            graph.detect_cycles(),
+            vec![vec!["a.rs::f20000", "a.rs::f19999"]]
+        );
+    }
+
+    #[test]
+    fn cycles_preserve_discovery_order_and_do_not_merge_completed_components() {
+        let symbols = (1..=6)
+            .map(|i| sym(i, "a.rs", &format!("f{i}"), false))
+            .collect();
+        let edges = [
+            (1, 2),
+            (2, 1),
+            (2, 3),
+            (3, 4),
+            (4, 3),
+            (5, 3),
+            (5, 6),
+            (6, 5),
+            (6, 6),
+        ]
+        .into_iter()
+        .map(|(u, v)| call(u, v, 1.0, EdgeProvenance::Extracted))
+        .collect();
+        let graph = GraphEngine::from_parts(symbols, edges);
+        assert_eq!(
+            graph.detect_cycles(),
+            vec![
+                vec!["a.rs::f4", "a.rs::f3"],
+                vec!["a.rs::f2", "a.rs::f1"],
+                vec!["a.rs::f6", "a.rs::f5"]
+            ]
+        );
+        let first = graph.analyze_impact(2, 1).unwrap();
+        let second = graph.analyze_impact(6, 1).unwrap();
+        assert_eq!(first.cycles, vec![vec!["a.rs::f2", "a.rs::f1"]]);
+        assert_eq!(second.cycles, vec![vec!["a.rs::f6", "a.rs::f5"]]);
     }
 
     #[test]

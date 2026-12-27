@@ -1,13 +1,12 @@
 use crate::indexer::{read_file_lines_range, sync_index, sync_index_force};
 use crate::text;
 use crate::tools::{SERVER_INSTRUCTIONS, ToolSpec, catalog};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sch_core::{
     Config, EdiffReview, FreshnessEnvelope, SymbolRecord, ToolProfile, apply_atomic_edit,
     compute_rev, detect_language, estimate_tokens, safe_resolve_path, slim_log,
 };
 use sch_emacs::{EmacsBridge, default_socket_path, start_ondemand_http_dashboard};
-use sch_graph::GraphEngine;
 use sch_lsp::LspPool;
 use sch_mason::MasonManager;
 use sch_render::{RenderEdge, RenderNode, render_graph_svg, render_org_report};
@@ -22,6 +21,7 @@ mod answers;
 mod callsites;
 mod docs;
 mod explore;
+mod graph_cache;
 #[cfg(test)]
 mod rebuild_status_tests;
 mod references;
@@ -30,8 +30,10 @@ mod structural;
 
 pub struct McpServer {
     config: Config,
+    tools: Vec<ToolSpec>,
     session_id: String,
     store: Mutex<Store>,
+    graph_cache: std::sync::Mutex<graph_cache::GraphCache>,
     /// The document-FTS rebuild running beside this server, when the index needed one.
     rebuild: Option<DocRebuild>,
     lsp_pool: Arc<LspPool>,
@@ -78,9 +80,24 @@ impl McpServer {
             config.lsp_idle_timeout_secs,
         ));
         let sock = default_socket_path(&config.project_root);
-        let bridge = Arc::new(EmacsBridge::with_db(sock, Some(config.db_path.clone())));
+        let bridge = Arc::new(
+            EmacsBridge::with_db(sock, Some(config.db_path.clone())).enabled(!config.no_emacs),
+        );
+        let mut tools = catalog(config.enable_basic_tools);
+        if config.no_emacs {
+            tools.retain(|tool| tool.name != "emacs");
+            if let Some(properties) = tools
+                .iter_mut()
+                .find(|t| t.name == "render_view")
+                .and_then(|tool| tool.properties.as_object_mut())
+            {
+                properties.remove("open_in_emacs");
+            }
+        }
         if long_lived {
-            let _ = bridge.clone().start_ipc_listener().await;
+            if let Err(err) = bridge.clone().start_ipc_listener().await {
+                tracing::warn!("Emacs IPC unavailable: {err}");
+            }
 
             // Background 15-minute idle LSP reaper
             let pool_bg = Arc::clone(&lsp_pool);
@@ -95,8 +112,14 @@ impl McpServer {
 
         Ok(Arc::new(Self {
             config,
+            tools,
             session_id: uuid::Uuid::new_v4().to_string(),
             store: Mutex::new(store),
+            graph_cache: std::sync::Mutex::new(graph_cache::GraphCache::new(if long_lived {
+                64 * 1024 * 1024
+            } else {
+                0
+            })),
             rebuild,
             lsp_pool,
             bridge,
@@ -211,7 +234,7 @@ impl McpServer {
 
     /// The `tools/list` entries visible under the active profile.
     pub fn tool_schemas(&self) -> Vec<Value> {
-        catalog(self.config.enable_basic_tools)
+        self.tools
             .iter()
             .filter(|t| self.config.tool_profile.includes(t.tier))
             .map(ToolSpec::to_json)
@@ -222,10 +245,7 @@ impl McpServer {
     /// argument name fails loudly instead of silently running with defaults. Checks every tool
     /// in the catalog, not only the ones the active profile lists.
     pub fn validate_args(&self, name: &str, args: &Value) -> Result<()> {
-        match catalog(self.config.enable_basic_tools)
-            .iter()
-            .find(|t| t.name == name)
-        {
+        match self.tools.iter().find(|t| t.name == name) {
             Some(spec) => spec.validate(args),
             None => Ok(()),
         }
@@ -233,7 +253,8 @@ impl McpServer {
 
     /// `args` with the tool's default `op` filled in when the caller omitted it.
     fn with_default_op(&self, name: &str, mut args: Value) -> Value {
-        let default_op = catalog(self.config.enable_basic_tools)
+        let default_op = self
+            .tools
             .iter()
             .find(|t| t.name == name)
             .and_then(|t| t.default_op);
@@ -246,8 +267,7 @@ impl McpServer {
 
     /// Refuse a tool the active profile hides, naming the profile that exposes it.
     fn check_profile(&self, name: &str) -> Result<()> {
-        let tools = catalog(self.config.enable_basic_tools);
-        let Some(spec) = tools.iter().find(|t| t.name == name) else {
+        let Some(spec) = self.tools.iter().find(|t| t.name == name) else {
             anyhow::bail!("unknown tool: {name}");
         };
         if !self.config.tool_profile.includes(spec.tier) {
@@ -310,6 +330,16 @@ impl McpServer {
         self.validate_args(name, &args)?;
         let args = self.with_default_op(name, args);
         let route = route_of(name, &args);
+        let preview = match args.get("preview") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => anyhow::bail!("preview must be a boolean"),
+        };
+        if preview && route == "edit_symbol.rename" {
+            anyhow::bail!(
+                "preview is available for replace, insert_before and insert_after, not rename"
+            );
+        }
         match route.as_str() {
             "explore" => self.explore(&args, name).await,
             "find_code.search" | "find_code.dump" | "find_code.test" => self.find_code(&args).await,
@@ -428,19 +458,9 @@ impl McpServer {
 
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
-                let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
-                if snap_stale {
-                    freshness.stale = true;
-                    if !freshness
-                        .stale_files
-                        .iter()
-                        .any(|s| s == "<indexing_in_progress>")
-                    {
-                        freshness
-                            .stale_files
-                            .push("<indexing_in_progress>".to_string());
-                    }
-                }
+                let (eng, snap_stale) = self.graph_snapshot(&store)?;
+                drop(store);
+                note_snapshot_stale(&mut freshness, snap_stale);
                 let payload = match mode {
                     "callers" => json!(eng.callers(sym_id, depth)),
                     "callees" => json!(eng.callees(sym_id, depth)),
@@ -645,6 +665,25 @@ impl McpServer {
                         false,
                     )?,
                 };
+                if preview {
+                    let (start, end) = match route.as_str() {
+                        "edit_symbol.insert_before" => (sym.byte_start, sym.byte_start),
+                        "edit_symbol.insert_after" => (sym.byte_end, sym.byte_end),
+                        _ => (sym.byte_start, sym.byte_end),
+                    };
+                    // The AST edit may add a newline. Return the actual validated splice.
+                    let suffix = src.len() - end;
+                    let before = &src[start..end];
+                    let after = &updated[start..updated.len() - suffix];
+                    if before.len() + after.len() > self.config.max_response_bytes {
+                        anyhow::bail!("preview exceeds the response budget; no changes written");
+                    }
+                    return Ok(json!({
+                        "applied": false, "file_path": sym.file_path, "rev": rev,
+                        "proposed_rev": compute_rev(updated.as_bytes()),
+                        "byte_start": start, "byte_end": end, "before": before, "after": after
+                    }));
+                }
                 let new_rev = apply_atomic_edit(&abs, rev, &updated)?;
                 // Immediately force re-index so subsequent symbol edits have fresh byte offsets
                 let post_freshness = sync_index_force(&self.config, &mut store)?;
@@ -724,8 +763,22 @@ impl McpServer {
                     .map(|b| compute_rev(&b))
                     .unwrap_or_default();
                 let review_id = uuid::Uuid::new_v4().to_string();
-                let tmp_file = std::env::temp_dir().join(format!("sch-ediff-{review_id}.tmp"));
-                std::fs::write(&tmp_file, proposed)?;
+                let proposal = tempfile::Builder::new()
+                    .prefix("sch-ediff-")
+                    .suffix(".tmp")
+                    .tempfile()?;
+                std::fs::write(proposal.path(), proposed)?;
+                if !self.bridge.get_context().await.connected {
+                    EmacsBridge::open_ediff_comparison(
+                        &abs.to_string_lossy(),
+                        &proposal.path().to_string_lossy(),
+                    )
+                    .await?;
+                    // emacsclient --eval has loaded both buffers; no callback owns the file.
+                    return Ok(
+                        json!({ "status": "opened", "message": "comparison opened without decision IPC" }),
+                    );
+                }
 
                 {
                     let store = self.store.lock().await;
@@ -740,14 +793,27 @@ impl McpServer {
                     })?;
                 }
 
-                let rx = self
+                let rx = match self
                     .bridge
                     .request_ediff_review(
                         review_id.clone(),
                         &abs.to_string_lossy(),
-                        &tmp_file.to_string_lossy(),
+                        &proposal.path().to_string_lossy(),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        self.store
+                            .lock()
+                            .await
+                            .update_ediff_review(&review_id, "failed", None)
+                            .context(format!("could not record failed ediff delivery: {err}"))?;
+                        return Err(err);
+                    }
+                };
+                // The connected Emacs plugin removes the file after approval or rejection.
+                let (_, tmp_file) = proposal.keep()?;
 
                 if wait_secs > 0
                     && let Ok(Ok(dec)) =
@@ -790,16 +856,22 @@ impl McpServer {
                         .await?;
                         *url_guard = Some(format!("http://{addr}"));
                     }
-                    if open_in_emacs && let Some(ref url) = *url_guard {
-                        let _ = self.bridge.open_url_in_emacs(url).await;
+                    let url = url_guard
+                        .clone()
+                        .context("dashboard URL missing after startup")?;
+                    drop(url_guard);
+                    let mut result = json!({ "format": "html", "url": url });
+                    if open_in_emacs && let Err(err) = self.bridge.open_url_in_emacs(&url).await {
+                        result["emacs_error"] = json!(err.to_string());
                     }
-                    return Ok(json!({ "format": "html", "url": url_guard.clone() }));
+                    return Ok(result);
                 }
 
                 let mut store = self.store.lock().await;
                 let _ = sync_index(&self.config, &mut store)?;
                 let syms = store.all_symbols()?;
                 let edges = store.all_edges()?;
+                drop(store);
                 let out_dir = self.config.project_root.join(".scheherazade").join("views");
                 std::fs::create_dir_all(&out_dir)?;
 
@@ -850,13 +922,16 @@ impl McpServer {
                     p
                 };
 
-                if open_in_emacs {
-                    let _ = self
+                let mut result = json!({ "format": fmt, "path": out_path.display().to_string() });
+                if open_in_emacs
+                    && let Err(err) = self
                         .bridge
                         .open_in_emacs(&out_path.to_string_lossy(), 1)
-                        .await;
+                        .await
+                {
+                    result["emacs_error"] = json!(err.to_string());
                 }
-                Ok(json!({ "format": fmt, "path": out_path.display().to_string() }))
+                Ok(result)
             }
             "index_status" => {
                 let mut store = self.store.lock().await;
@@ -1070,6 +1145,7 @@ mod tests {
         .unwrap();
         let mut cfg = Config::for_project(dir.path());
         cfg.tool_profile = profile;
+        cfg.no_emacs = false;
         cfg.mason_root = dir.path().join("mason");
         let srv = McpServer::new(cfg).await.unwrap();
         (dir, srv)
@@ -1133,6 +1209,126 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn document_limit_cannot_overflow_the_probe_or_sqlite_limit() {
+        let (_dir, srv) = fixture_server().await;
+        for limit in [u64::MAX, i64::MAX as u64] {
+            let err = srv
+                .dispatch_tool(
+                    "search_documents",
+                    json!({"query":"nothing", "max_results":limit}),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("max_results"));
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_cache_reuses_only_clean_unchanged_snapshots() {
+        let (_dir, srv) = fixture_server().await;
+        let (id, _) = symbol_ref(&srv, "alpha").await;
+        let mut store = srv.store.lock().await;
+        let (first, stale) = srv.graph_snapshot(&store).unwrap();
+        assert!(!stale);
+        let (again, _) = srv.graph_snapshot(&store).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let file_id = first.symbol(id).unwrap().file_id;
+
+        store.set_meta("graph_dirty", "1").unwrap();
+        let (dirty, stale) = srv.graph_snapshot(&store).unwrap();
+        assert!(stale);
+        assert!(!Arc::ptr_eq(&first, &dirty));
+        assert!(!Arc::ptr_eq(&dirty, &srv.graph_snapshot(&store).unwrap().0));
+        store.set_meta("graph_dirty", "0").unwrap();
+        let (clean, stale) = srv.graph_snapshot(&store).unwrap();
+        assert!(!stale);
+        assert!(!Arc::ptr_eq(&dirty, &clean));
+
+        let mut peer = Store::open(&srv.config.db_path).unwrap();
+        peer.replace_file_symbols(file_id, "src/lib.rs", &[])
+            .unwrap();
+        let (updated, _) = srv.graph_snapshot(&store).unwrap();
+        assert!(updated.symbol(id).is_none());
+        assert!(
+            first.symbol(id).is_some(),
+            "in-flight readers keep their snapshot"
+        );
+        store
+            .replace_file_symbols(file_id, "src/lib.rs", &[first.symbol(id).unwrap().clone()])
+            .unwrap();
+        let (restored, _) = srv.graph_snapshot(&store).unwrap();
+        assert_eq!(restored.exact_symbols_in_snapshot("alpha").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn graph_cache_does_not_retain_a_snapshot_beyond_its_budget() {
+        let (_dir, srv) = fixture_server().await;
+        symbol_ref(&srv, "alpha").await;
+        let store = srv.store.lock().await;
+        let mut cache = graph_cache::GraphCache::new(1);
+        let (first, _) = cache.load(&store).unwrap();
+        let (second, _) = cache.load(&store).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn impact_retry_accepts_the_limit_suggested_by_the_default_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("fn leaf() {}\n");
+        for i in 0..51 {
+            src.push_str(&format!("fn caller_{i}() {{ leaf(); }}\n"));
+        }
+        std::fs::write(dir.path().join("calls.rs"), src).unwrap();
+        let mut config = Config::for_project(dir.path());
+        config.tool_profile = ToolProfile::Core;
+        let srv = McpServer::new(config).await.unwrap();
+        let (id, _) = symbol_ref(&srv, "leaf").await;
+        let first = srv
+            .dispatch_tool("analyze_impact", json!({"symbol_id":id}))
+            .await
+            .unwrap();
+        assert_eq!(
+            first["impact"]["affected_symbols"]
+                .as_array()
+                .unwrap()
+                .len(),
+            50
+        );
+        assert!(
+            first["banner"]
+                .as_str()
+                .unwrap()
+                .contains("raise limit to 51")
+        );
+        let limit = &first["impact"]["total_affected_symbols"];
+        let all = srv
+            .dispatch_tool("analyze_impact", json!({"symbol_id":id, "limit":limit}))
+            .await
+            .unwrap();
+        assert_eq!(
+            all["impact"]["affected_symbols"].as_array().unwrap().len(),
+            51
+        );
+        assert_eq!(all["impact"]["truncated"], false);
+        assert!(all.get("banner").is_none());
+    }
+
+    #[tokio::test]
+    async fn impact_retry_rejects_invalid_limits_instead_of_silently_defaulting() {
+        let (_dir, srv) = fixture_server().await;
+        for limit in [json!(0), json!(-1), json!(1.2), json!("2"), Value::Null] {
+            let err = srv
+                .dispatch_tool("analyze_impact", json!({"symbol_id":1, "limit":limit}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("limit must be a positive integer"),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1410,6 +1606,7 @@ mod tests {
             "rev",
             "text",
             "allow_empty",
+            "preview",
             "file_path",
             "line",
             "character",
@@ -1417,6 +1614,7 @@ mod tests {
         ] {
             assert!(find("edit_symbol").contains(key), "edit_symbol lacks {key}");
         }
+        assert!(find("analyze_impact").contains("limit"));
         assert!(find("find_symbol").contains("max_results"));
         assert!(find("search_documents").contains("max_results"));
         assert!(find("mason").contains("package"));
@@ -1592,6 +1790,55 @@ mod tests {
         srv.validate_args("mason", &json!({"op":"status"})).unwrap();
         srv.validate_args("emacs", &json!({"op":"magit_status"}))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn edit_preview_matches_the_write_without_touching_the_source() {
+        for op in ["replace", "insert_before", "insert_after"] {
+            let (dir, srv) = server_with(ToolProfile::Edit).await;
+            let path = dir.path().join("src/lib.rs");
+            let original = std::fs::read_to_string(&path).unwrap();
+            let (id, rev) = symbol_ref(&srv, "alpha").await;
+            let text = "pub fn 새함수() -> i32 { 42 }";
+            let mut args = json!({"op":op,"symbol_id":id,"rev":rev,"text":text,"preview":true});
+            let preview = srv
+                .dispatch_tool("edit_symbol", args.clone())
+                .await
+                .unwrap();
+            assert_eq!(preview["applied"], false);
+            assert_eq!(preview["file_path"], "src/lib.rs");
+            assert_eq!(preview["rev"], rev);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            let start = preview["byte_start"].as_u64().unwrap() as usize;
+            let end = preview["byte_end"].as_u64().unwrap() as usize;
+            assert_eq!(preview["before"], &original[start..end]);
+            let mut expected = original;
+            expected.replace_range(start..end, preview["after"].as_str().unwrap());
+            args["preview"] = json!(false);
+            let written = srv.dispatch_tool("edit_symbol", args).await.unwrap();
+            assert_eq!(written["new_rev"], preview["proposed_rev"]);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_preview_fails_closed_on_bad_flag_revision_syntax_or_rename() {
+        let (dir, srv) = server_with(ToolProfile::Edit).await;
+        let path = dir.path().join("src/lib.rs");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let (id, rev) = symbol_ref(&srv, "alpha").await;
+        for (flag, current, text, reason) in [
+            (json!("true"), rev.as_str(), "fn alpha() {}", "preview"),
+            (Value::Null, rev.as_str(), "fn alpha() {}", "preview"),
+            (json!(true), "invalid", "fn alpha() {}", "rev"),
+            (json!(true), rev.as_str(), "fn alpha({", "syntax"),
+        ] {
+            let err = srv.dispatch_tool("edit_symbol", json!({"op":"replace", "symbol_id":id, "rev":current, "text":text,"preview":flag})).await.unwrap_err();
+            assert!(err.to_string().to_lowercase().contains(reason), "{err}");
+        }
+        let err = srv.dispatch_tool("edit_symbol", json!({"op":"rename","preview":true,"file_path":"src/lib.rs","line":1,"character":7,"new_name":"x"})).await.unwrap_err();
+        assert!(err.to_string().contains("preview"), "{err}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[tokio::test]

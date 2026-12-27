@@ -158,7 +158,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "find_referencing_symbols",
             tier: ToolProfile::Core,
-            description: "LSP references of the symbol at file_path:line:character.",
+            description: "LSP references at file_path:line:character.",
             properties: json!({
                 "file_path": { "type": "string" },
                 "line": { "type": "integer" },
@@ -173,7 +173,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "get_symbols_overview",
             tier: ToolProfile::Core,
-            description: "Symbols of one file: #id kind name lines, plus file rev.",
+            description: "File symbols: #id kind name lines; file rev.",
             properties: json!({ "file_path": { "type": "string" } }),
             required: &["file_path"],
             ops: &[],
@@ -183,10 +183,11 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "analyze_impact",
             tier: ToolProfile::Core,
-            description: "Blast radius and cycles of a symbol_id from find_symbol.",
+            description: "Impact and cycles by symbol_id.",
             properties: json!({
                 "symbol_id": { "type": "integer" },
                 "depth": {},
+                "limit": { "type": "integer", "minimum": 1 },
                 "direction": {},
                 "edge_types": {}
             }),
@@ -250,12 +251,13 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "edit_symbol",
             tier: ToolProfile::Edit,
-            description: "Rev-locked, syntax-checked symbol edit.",
+            description: "Rev-checked edit; preview=true to inspect.",
             properties: json!({
                 "symbol_id": { "type": "integer" },
                 "rev": { "type": "string" },
                 "text": { "type": "string" },
                 "allow_empty": { "type": "boolean" },
+                "preview": { "type": "boolean" },
                 "file_path": { "type": "string" },
                 "line": { "type": "integer" },
                 "character": { "type": "integer" },
@@ -290,7 +292,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "locate_and_expand",
             tier: ToolProfile::Full,
-            description: "Two-phase search: locate returns ids, expand shows context.",
+            description: "Locate IDs or expand their context.",
             properties: json!({
                 "action": { "type": "string" },
                 "query": { "type": "string" },
@@ -338,7 +340,7 @@ pub fn catalog(enable_basic_tools: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: "emacs",
             tier: ToolProfile::Full,
-            description: "Emacs bridge; op selects the action.",
+            description: "Emacs integration.",
             properties: json!({
                 "file_path": { "type": "string" },
                 "line": { "type": "integer" },

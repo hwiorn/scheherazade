@@ -241,11 +241,23 @@ fn related_rows(store: &Store, hits: &[DocSectionHit], expand: usize) -> Result<
     Ok(out)
 }
 
+fn page_banner(unit: &str, limit: usize, total: usize, probe: usize) -> Option<String> {
+    let remedy = if total >= probe {
+        "raise max_results to see more".to_owned()
+    } else {
+        format!("max_results={total} returns all")
+    };
+    text::truncation_banner(unit, limit.min(total), total, total >= probe, &remedy)
+}
+
 /// Ranked section hits for `query`; with no section match, the older line-substring scan so a
 /// fragment inside a word still finds its line.
 fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Result<DocsAnswer> {
-    let probe = limit + OVERFLOW_PROBE;
-    let hits = store.search_doc_sections(query, probe)?;
+    let probe = limit
+        .checked_add(OVERFLOW_PROBE)
+        .filter(|&n| i64::try_from(n).is_ok())
+        .ok_or_else(|| anyhow::anyhow!("max_results is too large"))?;
+    let hits = store.search_doc_sections(query, limit.max(1))?;
     if !hits.is_empty() {
         let shown = &hits[..hits.len().min(limit)];
         let mut body = hit_rows(store, shown)?;
@@ -253,18 +265,17 @@ fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Resu
             body.push_str(&related_rows(store, shown, expand)?);
         }
         body.push_str(SNAPSHOT_CAVEAT);
-        let truncated = text::truncation_banner(
-            "sections",
-            limit.min(hits.len()),
-            hits.len(),
-            hits.len() >= probe,
-            &format!("max_results={} returns all", hits.len()),
-        );
+        let total = if hits.len() < limit {
+            hits.len()
+        } else {
+            store.count_matching_sections(query, probe)?
+        };
+        let truncated = page_banner("sections", limit, total, probe);
         return Ok(DocsAnswer { body, truncated });
     }
-    let lines = store.search_doc_lines(query, probe)?;
+    let (lines, total) = store.search_doc_line_page(query, limit, probe)?;
     let mut body = String::new();
-    for hit in lines.iter().take(limit) {
+    for hit in &lines {
         let section = if hit.section_path.is_empty() {
             &hit.page_or_sheet
         } else {
@@ -276,16 +287,10 @@ fn query_answer(store: &Store, query: &str, limit: usize, expand: usize) -> Resu
         }
         body.push_str(&format!(" {}\n", hit.text.trim()));
     }
-    if lines.is_empty() {
+    if total == 0 {
         body.push_str("no matches\n");
     }
-    let truncated = text::truncation_banner(
-        "lines",
-        limit.min(lines.len()),
-        lines.len(),
-        lines.len() >= probe,
-        &format!("max_results={} returns all", lines.len()),
-    );
+    let truncated = page_banner("lines", limit, total, probe);
     Ok(DocsAnswer { body, truncated })
 }
 
@@ -1020,6 +1025,22 @@ mod tests {
             ]
         );
         assert!(documented_in(&s, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn overflow_probe_never_promises_all_results_for_a_lower_bound() {
+        let mut s = Store::open_in_memory().unwrap();
+        let md: String = (0..1010)
+            .map(|i| format!("# S{i}\nprefragmentedword\n"))
+            .collect();
+        s.commit_file_batch(&[], &[doc("d.md", &md)], "").unwrap();
+        for query in ["prefragmentedword", "fragment"] {
+            let a = search_documents(&s, &json!({"query": query}), 2).unwrap();
+            assert_eq!(a.body.lines().filter(|l| l.starts_with("d.md:")).count(), 2);
+            let banner = a.truncated.unwrap();
+            assert!(banner.contains("2 of 1002+"), "{banner}");
+            assert!(!banner.contains("returns all"), "{banner}");
+        }
     }
 
     #[test]

@@ -2,6 +2,21 @@
 // Clean-room Rust + SQLite + mason-lsp + Emacs MCP Server
 
 system Scheherazade {
+  invariant VerifiedNpxDownload:
+    "Before caching or executing a new download, require SHA256SUMS.txt with a matching SHA-256 for the selected asset. Fail without installation otherwise."
+
+  invariant ImpactRetry:
+    "analyze_impact advertises a positive integer limit, defaults to 50 and accepts the count suggested by a truncated result. Invalid limits fail before synchronization."
+
+  invariant EmacsDelivery:
+    "Direct open and magit_status requests cannot report success when neither IPC nor a supported fallback accepted the operation."
+
+  invariant EdiffDelivery:
+    "Only a delivered IPC request may await a decision. A fallback comparison reports opened, not pending. Delivery failure removes the private proposal and leaves no pending review."
+
+  invariant GraphReadConsistency:
+    "Repeated graph reads may reuse one consistent graph only while its inputs are unchanged. Local writes, peer writes and stale snapshots must not produce a false fresh result."
+
   invariant NoProjectMemoryStore:
     "SQLite (.scheherazade/index.db) stores only code/document indices, context graphs, FTS5, and ephemeral session/ediff state; no competing project memory notes."
 
@@ -16,6 +31,21 @@ system Scheherazade {
 
   invariant TokenEfficiencyGuards:
     "Queries honor include_seen session deduplication, byte/token budget caps with automatic range degradation, and return freshness metadata (stale, stale_files)."
+
+  invariant EditorIndependence:
+    "CLI and MCP work without Emacs. --no-emacs or SCHEHERAZADE_NO_EMACS=1 disables editor IPC, client launches and editor-only tools, options and routes, even under full. The default keeps optional integration."
+
+  invariant OfflineGraph:
+    "visualize -o PATH exports an interactive, bounded, standalone graph from a consistent snapshot, without launching a server or overwriting an existing file. Only graph metadata, not source bodies, is embedded."
+
+  invariant PortableNavigation:
+    "Dashboard selection only inspects nodes. File and line can be copied or selected without an editor. Embedded pages never require a server; live editor actions require an explicit user click."
+
+  invariant KeyboardNavigation:
+    "On embedded and live graphs a symbol or file search offers a bounded list of visible-cluster matches, exact symbols first. Enter inspects the first without launching an editor, Escape clears the filter, and composition keystrokes do not select. Paths and line numbers remain accessible on narrow screens."
+
+  invariant EditPreview:
+    "A requested edit preview validates the same revision and syntax as the write and returns an inspectable change without modifying the file or recording a successful write."
 
   invariant BidirectionalEmacsIpc:
     "Emacs connects over a local Unix Domain Socket (JSON-RPC 2.0 NDJSON) to supply live buffer/cursor/region context and return interactive ediff approval/modification/rejection results."

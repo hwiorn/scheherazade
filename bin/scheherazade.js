@@ -149,26 +149,16 @@ async function ensureBinary() {
   process.stderr.write(`[scheherazade] downloading ${binUrl}...\n`);
   const binData = await fetchBuffer(binUrl);
 
-  let sumsText = null;
-  try {
-    const sumsBuf = await fetchBuffer(sumsUrl);
-    sumsText = sumsBuf.toString("utf8");
-  } catch (err) {
-    if (err && err.statusCode !== 404) {
-      throw err;
-    }
+  const sumsText = (await fetchBuffer(sumsUrl)).toString("utf8");
+  const expected = parseExpectedSha256(sumsText, assetName);
+  if (!expected) {
+    throw new Error(`Missing SHA-256 for ${assetName} in SHA256SUMS.txt`);
   }
-
-  if (sumsText) {
-    const expected = parseExpectedSha256(sumsText, assetName);
-    if (expected) {
-      const actual = crypto.createHash("sha256").update(binData).digest("hex").toLowerCase();
-      if (actual !== expected) {
-        throw new Error(
-          `SHA-256 mismatch for ${assetName} (expected ${expected}, got ${actual})`
-        );
-      }
-    }
+  const actual = crypto.createHash("sha256").update(binData).digest("hex");
+  if (actual !== expected) {
+    throw new Error(
+      `SHA-256 mismatch for ${assetName} (expected ${expected}, got ${actual})`
+    );
   }
 
   const tmpPath = path.join(

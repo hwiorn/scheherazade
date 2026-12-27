@@ -145,7 +145,7 @@ impl McpServer {
 
         let mut store = self.store.lock().await;
         let mut freshness = sync_index(&self.config, &mut store)?;
-        let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+        let (eng, snap_stale) = self.graph_snapshot(&store)?;
         note_snapshot_stale(&mut freshness, snap_stale);
         let line_text = std::fs::read_to_string(&abs).ok().and_then(|c| {
             c.lines()
@@ -203,13 +203,20 @@ impl McpServer {
     pub(super) async fn analyze_impact(&self, args: &Value) -> Result<Value> {
         let sym_id = args["symbol_id"].as_i64().unwrap_or(0);
         let depth = args["depth"].as_u64().unwrap_or(3) as usize;
-        let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+        let limit = match args.get("limit") {
+            None => 50,
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| anyhow::anyhow!("limit must be a positive integer"))?,
+        };
         let direction = parse_direction(args["direction"].as_str(), Direction::In)?;
         let filter = parse_edge_filter(args["edge_types"].as_str())?;
 
         let mut store = self.store.lock().await;
         let mut freshness = sync_index(&self.config, &mut store)?;
-        let (eng, snap_stale) = GraphEngine::from_store_with_stale(&store)?;
+        let (eng, snap_stale) = self.graph_snapshot(&store)?;
         note_snapshot_stale(&mut freshness, snap_stale);
 
         if direction != Direction::In || !filter.is_empty() {

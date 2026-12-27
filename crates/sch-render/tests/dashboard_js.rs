@@ -81,6 +81,42 @@ fn run_scenarios(
 }
 
 #[test]
+fn embedded_node_select_and_copy_are_editor_independent() {
+    let Some(out) = run_scenarios(
+        "copy-location",
+        &[node(1, "alpha", "a & b/한글.rs", 1)],
+        &[],
+        json!([
+            {
+                "name":"offline",
+                "setup":"let requests = 0; fetch=()=>{requests++; return Promise.reject()}; selectNode(nodes[0], true)",
+                "probe":"[requests, document.getElementById('node-info').innerHTML]"
+            },
+            {
+                "name":"copy",
+                "setup":"let copied; navigator={clipboard:{writeText:async t=>{copied=t}}}; document.getElementById('copy-location').onclick()",
+                "probe":"copied"
+            },
+            {
+                "name":"manual",
+                "setup":"navigator={}; const loc=document.getElementById('node-location'); loc.select=()=>{copied='selected'}; document.getElementById('copy-location').onclick()",
+                "probe":"[copied,loc.value,document.getElementById('location-status').textContent]"
+            }
+        ]),
+    ) else {
+        return;
+    };
+    assert_eq!(out[0]["probe"][0], 0);
+    let html = out[0]["probe"][1].as_str().unwrap();
+    assert!(!html.contains("Emacs"));
+    assert!(html.contains("Copy location"));
+    assert_eq!(out[1]["probe"], "a & b/한글.rs:1");
+    assert_eq!(out[2]["probe"][0], "selected");
+    assert_eq!(out[2]["probe"][1], "a & b/한글.rs:1");
+    assert!(out[2]["probe"][2].as_str().unwrap().contains("Ctrl"));
+}
+
+#[test]
 fn embedded_page_draws_nodes_without_fetching() {
     let nodes = vec![
         node(1, "alpha", "crates/a/src/lib.rs", 1),
@@ -429,4 +465,47 @@ fn only_nodes_and_edges_that_touch_the_viewport_are_drawn() {
         "only the two nodes in view are drawn"
     );
     assert_eq!(segments(&out[0]), 3, "{}", out[0]);
+}
+
+#[test]
+fn keyboard_navigation_finds_symbols_and_files_without_an_editor() {
+    // allium:KeyboardNavigation, allium:PortableNavigation
+    let mut nodes: Vec<_> = (1..=24)
+        .map(|id| node(id, &format!("child_{id}"), "src/other.rs", 0))
+        .collect();
+    nodes.push(node(25, "Child", "src/한글 & a.rs", 0));
+    let Some(out) = run_scenarios(
+        "keyboard",
+        &nodes,
+        &[],
+        json!([
+            {
+                "name":"inspect",
+                "setup":r#"
+                    const field = document.getElementById('filter');
+                    const items = document.getElementById('matches');
+                    function typeQuery(s) { field.value = s; field.listeners.input[0](); }
+                    function key(key, isComposing=false) {
+                        for (const fn of field.listeners.keydown || []) fn({key, isComposing, preventDefault() {}});
+                    }
+                    typeQuery(' child ');
+                    key('Enter',true);
+                "#,
+                "probe":"[selectedId, items.children.length, document.getElementById('match-count').textContent]"
+            },
+            {"name":"exact", "setup":"key('Enter')", "probe":"[selectedId, document.getElementById('node-location').value]"},
+            {"name":"cluster", "setup":"setClusterHidden('src/한글 & a.rs',true); key('Enter')", "probe":"selectedId"},
+            {"name":"miss", "setup":"typeQuery('한글'); key('Enter')", "probe":"[selectedId, items.children.length, document.getElementById('match-count').textContent]"},
+            {"name":"path", "setup":"setClusterHidden('src/한글 & a.rs',false); items.children[0]?.onclick()", "probe":"selectedId"},
+            {"name":"clear", "setup":"key('Escape')", "probe":"[field.value,items.children.length,selectedId]"}
+        ]),
+    ) else {
+        return;
+    };
+    assert_eq!(out[0]["probe"], json!([null, 12, "12 of 25 matches"]));
+    assert_eq!(out[1]["probe"], json!([25, "src/한글 & a.rs:1"]));
+    assert_eq!(out[2]["probe"], 1);
+    assert_eq!(out[3]["probe"], json!([1, 0, "No matches"]));
+    assert_eq!(out[4]["probe"], 25);
+    assert_eq!(out[5]["probe"], json!(["", 0, 25]));
 }

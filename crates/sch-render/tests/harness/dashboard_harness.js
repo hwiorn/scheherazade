@@ -80,6 +80,9 @@ function element(id) {
       (el.listeners[type] = el.listeners[type] || []).push(fn);
     },
     listeners: {},
+    click() { if (this.onclick) this.onclick(); },
+    focus() { document.activeElement = this; },
+    select() { this.focus(); this.selectionEnd = this.value.length; },
     appendChild(c) {
       el.children.push(c);
       return c;
@@ -132,7 +135,7 @@ vm.runInContext(scriptMatch[1], sandbox);
   await new Promise((resolve) => setImmediate(resolve));
   const out = [];
   for (const sc of scenarios) {
-    if (sc.setup) vm.runInContext(sc.setup, sandbox);
+    if (sc.setup) await vm.runInContext(sc.setup, sandbox);
     resetRec();
     const t0 = performance.now();
     const reps = sc.reps || 1;

@@ -307,6 +307,19 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Position the window without slicing through a UTF-8 character.
+fn snippet_at(line: &str, pos: usize) -> String {
+    if line.chars().nth(SNIPPET_CHARS).is_none() {
+        return line.to_owned();
+    }
+    let from = line[..pos]
+        .char_indices()
+        .rev()
+        .nth(SNIPPET_CHARS / 4)
+        .map_or(0, |(i, _)| i);
+    truncate_chars(&line[from..], SNIPPET_CHARS - 3)
+}
+
 /// The line of `text` with the most distinct query terms, as `(index, line)`; the first line when
 /// no line contains a term.
 fn best_line<'a>(text: &'a str, terms: &[String]) -> (usize, &'a str) {
@@ -396,11 +409,36 @@ impl Store {
                 } else {
                     line_start
                 },
-                snippet: truncate_chars(line.trim(), SNIPPET_CHARS),
+                snippet: {
+                    let line = line.trim();
+                    let lower = line.to_ascii_lowercase();
+                    let pos = terms
+                        .iter()
+                        .filter_map(|term| lower.find(term))
+                        .min()
+                        .unwrap_or(0);
+                    snippet_at(line, pos)
+                },
                 score: -r.get::<_, f64>(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Count only row IDs for the truncation notice, never materialize hidden
+    /// bodies or snippets. Call in the same read snapshot as search_doc_sections.
+    pub fn count_matching_sections(&self, query: &str, cap: usize) -> Result<usize> {
+        if let Some(unavailable) = self.doc_index_unavailable() {
+            return Err(unavailable.into());
+        }
+        let Some(expr) = fts_match_query(query, 1, Some(2)) else {
+            return Ok(0);
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT count(*) FROM (SELECT rowid FROM fts_doc_sections
+             WHERE fts_doc_sections MATCH ?1 LIMIT ?2)",
+        )?;
+        Ok(stmt.query_row(params![expr, i64::try_from(cap)?], |row| row.get(0))?)
     }
 
     pub fn doc_section_count(&self) -> Result<i64> {
@@ -435,53 +473,47 @@ impl Store {
             _ => (None, key),
         };
         let needle = heading_part.to_lowercase();
+        // SQLite lower() folds only ASCII. Rank with the same Unicode conversion
+        // as the key and materialize only the best matches, not every substring.
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, f.path, s.title, s.heading_path, s.line_start, s.line_end
              FROM doc_sections s JOIN files f ON f.id = s.file_id
-             WHERE s.level > 0 AND (lower(s.heading_path) LIKE ?1 ESCAPE '\\' OR lower(s.title) LIKE ?1 ESCAPE '\\')
-             ORDER BY f.path, s.line_start",
+             WHERE s.level > 0",
         )?;
-        let pattern = format!("%{}%", super::escape_like(&needle));
-        let rows = stmt.query_map(params![pattern], |r| {
-            Ok((
-                DocSectionRef {
-                    section_id: r.get(0)?,
-                    file_path: r.get(1)?,
-                    heading_path: r.get(3)?,
-                    line_start: r.get::<_, i64>(4)? as u32,
-                    line_end: r.get::<_, i64>(5)? as u32,
-                },
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut scored: Vec<(f64, DocSectionRef)> = Vec::new();
-        for row in rows {
-            let (s, title) = row?;
-            if let Some(f) = file_part
-                && !s.file_path.ends_with(f)
-            {
+        let mut rows = stmt.query([])?;
+        let mut best = Vec::new();
+        let mut top = 0;
+        while let Some(r) = rows.next()? {
+            let file = r.get_ref(1)?.as_str()?;
+            if file_part.is_some_and(|suffix| !file.ends_with(suffix)) {
                 continue;
             }
-            let (t, p) = (title.to_lowercase(), s.heading_path.to_lowercase());
-            let score = if t == needle || p == needle {
-                1000.0
-            } else if t.starts_with(&needle) || p.starts_with(&needle) {
-                100.0
+            let title = r.get_ref(2)?.as_str()?.to_lowercase();
+            let heading = r.get_ref(3)?.as_str()?;
+            let path = heading.to_lowercase();
+            let score = if title == needle || path == needle {
+                1000
+            } else if top <= 100 && (title.starts_with(&needle) || path.starts_with(&needle)) {
+                100
+            } else if top <= 1 && (title.contains(&needle) || path.contains(&needle)) {
+                1
             } else {
-                1.0
+                continue;
             };
-            scored.push((score, s));
+            if score > top {
+                best.clear();
+                top = score;
+            }
+            best.push(DocSectionRef {
+                section_id: r.get(0)?,
+                file_path: file.to_owned(),
+                heading_path: heading.to_owned(),
+                line_start: r.get::<_, i64>(4)? as u32,
+                line_end: r.get::<_, i64>(5)? as u32,
+            });
         }
-        let Some(top) = scored.iter().map(|(s, _)| *s).reduce(f64::max) else {
-            return Ok(None);
-        };
-        Ok(Some(
-            scored
-                .into_iter()
-                .filter(|(s, _)| *s == top)
-                .map(|(_, r)| r)
-                .collect(),
-        ))
+        best.sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+        Ok((!best.is_empty()).then_some(best))
     }
 
     pub fn section_ref(&self, id: i64) -> Result<Option<DocSectionRef>> {
@@ -570,6 +602,54 @@ impl Store {
                 text: h.snippet,
             })
             .collect())
+    }
+
+    /// Markdown and Org keep only summary rows in doc_lines. Recover infixes
+    /// from the already-stored section bodies without duplicating them on disk.
+    pub(super) fn compacted_body_hits(
+        &self,
+        query: &str,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<super::DocSearchHit>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.path, s.heading_path, s.line_start, s.contiguous, s.text
+             FROM files f JOIN doc_sections s ON s.file_id = f.id
+             WHERE f.lang IN ('markdown', 'org') AND s.text LIKE ?1 ESCAPE '\\'
+             ORDER BY f.path, s.line_start",
+        )?;
+        let mut rows = stmt.query([pattern])?;
+        // Match SQLite LIKE's ASCII case folding; byte offsets stay valid in UTF-8.
+        let needle = query.to_ascii_lowercase();
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            let start = row.get::<_, u32>(2)?;
+            let contiguous = row.get::<_, bool>(3)?;
+            for (offset, line) in row.get_ref(4)?.as_str()?.lines().enumerate() {
+                let Some(pos) = line.to_ascii_lowercase().find(&needle) else {
+                    continue;
+                };
+                hits.push(super::DocSearchHit {
+                    file_path: row.get(0)?,
+                    line_no: if contiguous {
+                        start + offset as u32
+                    } else {
+                        start
+                    },
+                    page_or_sheet: String::new(),
+                    section_path: row.get(1)?,
+                    text: snippet_at(line, pos),
+                });
+                if hits.len() == limit {
+                    return Ok(hits);
+                }
+                // Without precise line offsets the whole section has one location.
+                if !contiguous {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
     }
 
     /// The own text of a section (its subsections excluded) as stored, cut where the full-text
@@ -977,6 +1057,224 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn line_fallback_does_not_let_one_noncontiguous_section_exhaust_the_page() {
+        // allium:LineFallbackParity, allium:LinePageFreshness
+        let mut s = store();
+        let mut doc = doc_item(
+            "a.md",
+            "# First\nprefragment\nprefragment\n# Second\nprefragment\n",
+        );
+        doc.lines.truncate(1);
+        doc.sections[0].contiguous = false;
+        s.commit_file_batch(&[], &[doc], "").unwrap();
+        let hits = s.search_doc_lines("fragment", 2).unwrap();
+        let lines = hits.iter().map(|h| h.line_no).collect::<Vec<_>>();
+        assert_eq!(lines, [1, 5]);
+    }
+
+    #[test]
+    fn line_fallback_preserves_page_ids_for_existing_rows_on_different_sheets() {
+        let mut s = store();
+        let mut book = doc_item("data.xlsx", "firstmatch\nsecondmatch\n");
+        book.lang = "xlsx".into();
+        book.sections.clear();
+        for (i, line) in book.lines.iter_mut().enumerate() {
+            line.line_no = 1;
+            line.page_or_sheet = format!("sheet-{i}");
+        }
+        let mut compact = doc_item("a.md", "# Top\nthirdmatch\n");
+        compact.lines.truncate(1);
+        s.commit_file_batch(&[], &[book, compact], "").unwrap();
+        let rows = s.search_doc_lines("match", 5).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].page_or_sheet, "sheet-0");
+        assert_eq!(rows[2].page_or_sheet, "sheet-1");
+    }
+
+    #[test]
+    fn line_fallback_merges_compacted_and_kept_lines_before_limiting() {
+        let mut s = store();
+        let text = "# Guide\nprefragmentedword\n";
+        let mut compact = doc_item("a.md", text);
+        compact.lines.truncate(1);
+        s.commit_file_batch(&[], &[doc_item("z.md", text), compact], "")
+            .unwrap();
+        let first = s.search_doc_hits("fragment", 1).unwrap();
+        assert_eq!(first[0].file_path, "a.md");
+        let both = s.search_doc_hits("fragment", 5).unwrap();
+        let rows: Vec<_> = both
+            .iter()
+            .map(|h| (h.file_path.as_str(), h.line_no))
+            .collect();
+        assert_eq!(rows, [("a.md", 2), ("z.md", 2)]);
+    }
+
+    #[test]
+    fn short_snippets_keep_the_entire_line_even_when_the_term_is_near_the_end() {
+        let mut s = store();
+        let body = format!("{} needle", "문".repeat(110));
+        put_doc(&mut s, "a.md", &format!("# Example\n{body}\n"));
+        assert_eq!(s.search_doc_sections("needle", 2).unwrap()[0].snippet, body);
+    }
+
+    #[test]
+    fn line_fallback_recovers_a_literal_inside_compacted_body_lines() {
+        let mut s = store();
+        let body = format!("# Guide\n{}preFragmentedword\n50%_done\n", "문".repeat(400));
+        let mut docs = [doc_item("b.md", &body), doc_item("a.md", &body)];
+        for d in &mut docs {
+            d.lines.truncate(1);
+        }
+        s.commit_file_batch(&[], &docs, "").unwrap();
+        let hits = s.search_doc_hits("fragment", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_path, "a.md");
+        assert_eq!(hits[0].line_no, 2);
+        assert!(hits[0].text.contains("Fragment"));
+        assert!(hits[0].text.chars().count() <= SNIPPET_CHARS);
+        let body_hit = s.search_doc_hits("ragmentedw", 1).unwrap();
+        assert_eq!(body_hit[0].line_no, 2);
+        assert!(body_hit[0].text.contains("Fragment"));
+        let special = s.search_doc_lines("%_", 10).unwrap();
+        assert_eq!(special.len(), 2);
+        assert_eq!(special[0].line_no, 3);
+        assert!(s.search_doc_lines("5%_", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn line_page_is_bounded_and_keeps_probe_and_display_limits_distinct() {
+        // allium:LinePageFreshness
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "a.md",
+            "# Guide\nprefragment\nprefragment\nprefragment\n",
+        );
+        let (first, total) = s.search_doc_line_page("fragment", 1, 2).unwrap();
+        assert_eq!((first.len(), total), (1, 2));
+        assert_eq!(s.line_cache.borrow().page.as_ref().unwrap().hits.len(), 1);
+        let (next, total) = s.search_doc_line_page("fragment", 1, 5).unwrap();
+        assert_eq!((next[0].line_no, total), (2, 3));
+        let (all, total) = s.search_doc_line_page("fragment", 3, 5).unwrap();
+        assert_eq!((all.len(), total), (3, 3));
+        assert!(s.search_doc_line_page("fragment", 5, 1).is_err());
+        assert!(s.search_doc_line_page("fragment", 1, usize::MAX).is_err());
+        let big = format!("{}fragment", "x".repeat(40000));
+        put_doc(&mut s, "a.md", &big);
+        let (page, _) = s.search_doc_line_page("fragment", 1, 5).unwrap();
+        assert!(page[0].text.len() > 32768);
+        assert!(s.line_cache.borrow().page.is_none());
+    }
+
+    #[test]
+    fn line_page_respects_old_read_snapshots_and_local_and_peer_edits() {
+        // allium:LinePageFreshness
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut s = Store::open(&db).unwrap();
+        let mut other = Store::open(&db).unwrap();
+        put_doc(&mut s, "a.md", "# Origin\nprefragment\n");
+        let read = |store: &Store| store.search_doc_line_page("fragment", 1, 10);
+        s.with_read_snapshot(|snapshot| {
+            assert_eq!(read(snapshot)?.0[0].line_no, 2);
+            put_doc(&mut other, "a.md", "# Peer\nnext\nprefragment\n");
+            assert_eq!(read(snapshot)?.0[0].line_no, 2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.with_read_snapshot(read).unwrap().0.0[0].line_no, 3);
+        put_doc(&mut s, "a.md", "# Local\nno match\n");
+        assert_eq!(read(&s).unwrap().1, 0);
+    }
+
+    #[test]
+    fn line_misses_are_bounded_and_invalidated_across_read_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut writer = Store::open(&db).unwrap();
+        let reader = Store::open_readonly(&db).unwrap();
+        for i in 0..24 {
+            let (hits, _) = reader
+                .with_read_snapshot(|s| s.search_doc_lines(&format!("term{i}"), 5))
+                .unwrap();
+            assert!(hits.is_empty());
+        }
+        let (hits, _) = reader
+            .with_read_snapshot(|s| s.search_doc_lines("term23", 5))
+            .unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(reader.line_cache.borrow().misses.len(), 16);
+        assert!(
+            reader
+                .search_doc_lines(&"x".repeat(300), 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reader.line_cache.borrow().misses.back().unwrap(), "term23");
+        put_doc(&mut writer, "a.md", "# Test\nterm23\n");
+        let (hits, _) = reader
+            .with_read_snapshot(|s| s.search_doc_lines("term23", 5))
+            .unwrap();
+        assert_eq!(hits[0].line_no, 2);
+        assert!(reader.line_cache.borrow().misses.is_empty());
+    }
+
+    #[test]
+    fn line_fallback_rechecks_misses_after_local_and_external_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut s = Store::open(&db).unwrap();
+        let mut other = Store::open(&db).unwrap();
+        for (key, path) in [("alpha", "a.md"), ("beta", "b.md")] {
+            for _ in 0..2 {
+                assert!(s.search_doc_lines(key, 5).unwrap().is_empty());
+            }
+            let mut item = doc_item(path, &format!("# Title\nprefix{key}suffix\n"));
+            item.lines.truncate(1);
+            let writer = if key == "alpha" { &mut s } else { &mut other };
+            writer.commit_file_batch(&[], &[item], "").unwrap();
+            assert!(s.search_doc_lines(key, 0).unwrap().is_empty());
+            assert_eq!(s.search_doc_lines(key, 1).unwrap()[0].file_path, path);
+        }
+        put_doc(&mut other, "b.md", "# Changed\n");
+        assert!(s.search_doc_lines("beta", 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn section_case_parity_uses_unicode_for_titles_paths_and_ties() {
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "docs/a.md",
+            "# École\nA\n## Übersicht\nB\n# Пример\nC\n# Kelvin\nD\n",
+        );
+        put_doc(
+            &mut s,
+            "docs/b.md",
+            "# ÉCOLE\nE\n# École guide\nF\n# 50%_done\nG\n",
+        );
+        for key in ["École", "école", "ÉCOLE"] {
+            let found = s.find_doc_section(key).unwrap().unwrap();
+            assert_eq!(found.len(), 2, "{key}");
+            assert_eq!(found[0].file_path, "docs/a.md");
+            assert_eq!(found[1].file_path, "docs/b.md");
+        }
+        for (key, expected) in [
+            ("b.md::école", "ÉCOLE"),
+            ("école > über", "École > Übersicht"),
+            ("SICHT", "École > Übersicht"),
+            ("ПРИМЕР", "Пример"),
+            ("kelvin", "Kelvin"),
+            ("%_", "50%_done"),
+        ] {
+            let found = s.find_doc_section(key).unwrap().unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].heading_path, expected, "{key}");
+        }
+        assert!(s.find_doc_section("50_done").unwrap().is_none());
     }
 
     #[test]

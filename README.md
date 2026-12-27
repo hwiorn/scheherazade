@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <strong>Rust + SQLite + Tree-sitter + Mason-LSP + LSP Gateway + Emacs MCP Server</strong><br/>
+  <strong>Rust + SQLite + Tree-sitter + Mason-LSP + LSP Gateway + MCP</strong><br/>
   High-speed local semantic code graph, document search, and MCP server written in pure Rust.
 </p>
 
@@ -28,6 +28,34 @@
 - **Multilingual document search (`search_documents`)**: Indexes Markdown, Org-mode, PDF, DOCX, XLSX, PPTX, HWPX/HWP, and plain text with CJK/Thai word segmentation, non-blocking background FTS rebuilds with progress/ETA, and doc-to-code symbol links.
 - **Cross-language & multi-repo graphs**: Links HTTP routes, ORM tables, gRPC RPCs, GraphQL operations, pub/sub events, and allowlisted sibling repositories.
 - **Zero-dependency single binary**: Local SQLite index (`.scheherazade/index.db`, overridable via `SCHEHERAZADE_DIR`), live file watcher, ast-grep structural search, and optional Emacs integration.
+
+## Use it without an editor
+
+Emacs is optional. With the binary on your PATH, run these commands from a project root:
+
+```bash
+scheherazade index
+scheherazade explore "dispatch_tool"  # substitute any symbol in your project
+scheherazade visualize -o graph.html  # open in a browser, even offline
+scheherazade dashboard --no-emacs    # live view on loopback; Ctrl+C to stop
+```
+
+On a remote host, copy the exported HTML file back to your laptop. It includes symbol
+names, repository-relative paths and edges, not source bodies. Treat it as project data.
+Use a new output path for each export: existing files are not overwritten.
+
+Type a symbol or a path in **Find symbol / file**. Exact symbol names come first.
+Press Enter to select the first match's `path:line` for copying, or choose one of
+the first 12 results. Esc clears the filter. You can also click any node and use
+**Copy location**. If browser clipboard access is denied, press Ctrl+C or ⌘C on
+the selected text. Clicking a node never launches an editor.
+
+For an MCP client, set the command to `scheherazade` and the arguments to
+`["mcp", "--no-emacs"]`. This disables the editor socket and Emacs-only actions even in
+the full profile. Without the flag, Emacs remains optional and its dashboard action
+appears only when connected. For an unreleased checkout, run `cargo install --locked --path crates/sch-cli` and
+use that binary. The npx wrapper downloads the published version for its package tag;
+it does not build features from a development checkout.
 
 ## Installation
 
@@ -66,7 +94,7 @@ If you already cloned the repo, run `./scripts/install-mcp.sh [claude|gemini|agy
 curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/install.sh | bash
 
 # Or build from source
-cargo install --path crates/sch-cli
+cargo install --locked --path crates/sch-cli
 ```
 
 Prebuilt binaries for macOS, Linux, and Windows (`x86_64` / `aarch64`, with `SHA256SUMS.txt`) are also available on [GitHub Releases](https://github.com/hwiorn/scheherazade/releases/latest).
@@ -116,8 +144,23 @@ Or if you installed the local binary on `PATH`, use `"command": "scheherazade", 
 | Profile | Tools |
 |---|---|
 | `core` (default) | `explore`, `find_symbol`, `get_symbols_overview`, `find_referencing_symbols`, `search_documents`, `find_code`, `read_ranges`, `analyze_impact` |
-| `edit` | `core` + `replace_symbol_body`, `replace_content`, `insert_after_symbol`, `insert_before_symbol`, `rename_symbol`, `refactor_code` |
-| `full` | `edit` + `list_files`, `find_file`, `search_for_pattern`, `read_file`, `create_text_file`, `index_status`, `sync_index`, `graph_visualize`, `emacs` |
+| `edit` | `core` + `edit_symbol` (replace, insert_before, insert_after, rename) |
+| `full` | `edit` + `query_graph`, `locate_and_expand`, `slim_log`, `index_status`, `mason`, `render_view` and optionally `emacs` |
+
+`read_file` requires `mcp --enable-basic-tools`. Use `tools/list` to inspect the active catalog.
+If `analyze_impact` returns a truncation notice, retry with the suggested positive integer `limit` (default 50).
+
+**Review without Ediff.** In the edit or full profile, obtain a symbol ID and file revision
+with `find_symbol`. Call `edit_symbol` with e.g.:
+
+```json
+{"op":"replace","symbol_id":42,"rev":"<current rev>","text":"fn hello() {}","preview":true}
+```
+
+Inspect `before` and `after`, the UTF-8 byte range `[byte_start, byte_end)`, and
+`proposed_rev`. Nothing is written. To apply, send the same arguments with the **original**
+`rev` and `preview: false`. A stale revision or invalid syntax is rejected. Preview is
+also available for both insert operations, not for LSP rename.
 
 ### Environment Variables
 
@@ -125,6 +168,7 @@ Or if you installed the local binary on `PATH`, use `"command": "scheherazade", 
 |---|---|---|
 | `SCHEHERAZADE_TOOL_PROFILE` | `core` | Select MCP tool surface (`core`, `edit`, `full`) |
 | `SCHEHERAZADE_DIR` | `.scheherazade` | Override local index dir name (must be `.scheherazade` or `.scheherazade-<suffix>`) |
+| `SCHEHERAZADE_NO_EMACS` | unset | Set to `1` to disable editor IPC, Emacs-only MCP tools/options and the dashboard editor endpoint |
 | `SCHEHERAZADE_NO_WATCH` | unset | Disable background file watcher (`1`) |
 | `SCHEHERAZADE_WATCH_DEBOUNCE_MS` | `200` | File watcher debounce window in ms |
 | `SCHEHERAZADE_INDEX_THREADS` | auto | Override parallel indexing worker count |

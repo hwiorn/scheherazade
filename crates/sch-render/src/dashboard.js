@@ -2,6 +2,7 @@ const CFG = __CONFIG__;
 const EMBEDDED = __EMBEDDED__;
 const PALETTE = ['#38bdf8','#34d399','#f0b429','#a78bfa','#fb7185','#22d3ee','#fb923c','#818cf8','#2dd4bf','#a3e635'];
 const canvas = document.getElementById('canvas');
+const filterField = document.getElementById('filter');
 const ctx = canvas.getContext('2d');
 let nodes = [], edges = [], byId = new Map(), adjOut = new Map(), adjIn = new Map();
 let clusters = new Map(), clusterFilter = null;
@@ -10,6 +11,7 @@ let scale = 1, ox = 0, oy = 0;
 let dragging = false, dragNode = null, lx = 0, ly = 0, moved = false;
 let hoveredId = null, selectedId = null, egoOnly = false;
 let maxDegree = 1;
+let emacsConnected = false;
 
 function clusterOf(fp) {
   if (!fp) return 'root';
@@ -147,6 +149,7 @@ function setClusterHidden(name, hide) {
 }
 
 function renderLegend() {
+  renderMatches();
   const leg = document.getElementById('legend');
   leg.innerHTML = '';
   const all = document.createElement('span');
@@ -189,6 +192,8 @@ async function loadAll() {
   let gr;
   if (EMBEDDED) {
     gr = EMBEDDED;
+    document.getElementById('logs').hidden = true;
+    document.getElementById('refresh').hidden = true;
     document.getElementById('stats').innerHTML =
       `Symbols: <strong>${gr.nodes.length}</strong> · Edges: <strong>${gr.edges.length}</strong>`;
   } else {
@@ -197,6 +202,7 @@ async function loadAll() {
       fetch('/api/graph').then(r => r.json())
     ]);
     gr = live;
+    emacsConnected = st.emacs?.connected === true;
     document.getElementById('stats').innerHTML =
       `Files: <strong>${st.index.files}</strong> · Symbols: <strong>${st.index.symbols}</strong> · Edges: <strong>${st.index.edges}</strong> · Docs: <strong>${st.index.doc_lines}</strong> · Saved: <strong>${st.savings.savings_pct}%</strong> (${st.savings.saved_tokens} tok)`;
   }
@@ -221,6 +227,7 @@ async function loadAll() {
   // The server packs big graphs itself; only unplaced graphs pay for the force simulation.
   if (!prePlaced) runClusterForceLayout();
   renderLegend();
+  if (selectedId !== null) selectNode(byId.get(selectedId));
   fitToView();
 }
 
@@ -256,7 +263,7 @@ function draw() {
   ctx.translate(ox, oy);
   ctx.scale(scale, scale);
 
-  const q = document.getElementById('filter').value.trim().toLowerCase();
+  const q = filterField.value.trim().toLowerCase();
   const focus = focusSet();
   const activeId = hoveredId ?? selectedId;
   // Zoom gating mirrors Graphify's large renderer (html_large.py:606,706): below these zoom levels the
@@ -448,11 +455,11 @@ function hitTest(wx, wy) {
   return null;
 }
 
-function selectNode(n, jumpEmacs) {
+function selectNode(n) {
   selectedId = n ? n.id : null;
   const info = document.getElementById('node-info');
   if (!n) {
-    info.innerHTML = 'Hover or click any node to inspect callers, callees &amp; jump in Emacs.';
+    info.innerHTML = 'Select a node to inspect callers, callees and copy its location.';
     draw();
     return;
   }
@@ -465,29 +472,52 @@ function selectNode(n, jumpEmacs) {
     <div class="pill-row" id="caller-pills">${callers.length ? '' : '<span style="color:var(--muted);font-size:11px">None</span>'}</div>
     <div class="sec-lbl">Callees (${callees.length})</div>
     <div class="pill-row" id="callee-pills">${callees.length ? '' : '<span style="color:var(--muted);font-size:11px">None</span>'}</div>
-    <button class="btn-emacs" id="open-emacs-btn">Open in Emacs (${esc((n.file_path || '').split('/').pop())}:${Number(n.line) || 0})</button>
+    <input id="node-location" aria-label="File and line" readonly />
+    <button class="node-action" id="copy-location">Copy location</button>
+    ${emacsConnected && !EMBEDDED ? '<button class="node-action" id="open-emacs-btn">Open in Emacs</button>' : ''}
+    <div role="status" id="location-status"></div>
   `;
   const cp = document.getElementById('caller-pills');
   callers.slice(0, 12).forEach(c => {
     const b = document.createElement('button');
     b.className = 'pill caller'; b.textContent = c.label;
-    b.onclick = () => { selectNode(c, false); fitToView([c, ...(adjIn.get(c.id)||[]).map(i=>byId.get(i)).filter(Boolean)]); };
+    b.onclick = () => { selectNode(c); fitToView([c, ...(adjIn.get(c.id)||[]).map(i=>byId.get(i)).filter(Boolean)]); };
     cp.appendChild(b);
   });
   const ep = document.getElementById('callee-pills');
   callees.slice(0, 12).forEach(c => {
     const b = document.createElement('button');
     b.className = 'pill callee'; b.textContent = c.label;
-    b.onclick = () => { selectNode(c, false); fitToView([c, ...(adjOut.get(c.id)||[]).map(i=>byId.get(i)).filter(Boolean)]); };
+    b.onclick = () => { selectNode(c); fitToView([c, ...(adjOut.get(c.id)||[]).map(i=>byId.get(i)).filter(Boolean)]); };
     ep.appendChild(b);
   });
-  const openFn = () => fetch('/api/emacs/open', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file_path: n.file_path, line: n.line })
-  }).catch(() => {});
-  document.getElementById('open-emacs-btn').onclick = openFn;
-  if (jumpEmacs) openFn();
+  const location = document.getElementById('node-location');
+  location.value = nodeLocation(n);
+  location.onkeydown = clearOnEscape;
+  const status = document.getElementById('location-status');
+  document.getElementById('copy-location').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(location.value);
+      status.textContent = 'Location copied.';
+    } catch {
+      location.select();
+      status.textContent = 'Press Ctrl+C or ⌘C to copy the selected location.';
+    }
+  };
+  const open = document.getElementById('open-emacs-btn');
+  if (open && emacsConnected && !EMBEDDED) open.onclick = async () => {
+    try {
+      const response = await fetch('/api/emacs/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: n.file_path, line: n.line })
+      });
+      const result = await response.json();
+      status.textContent = result.ok ? 'Sent to Emacs.' : result.message;
+    } catch {
+      status.textContent = 'Cannot reach the editor. Copy the location instead.';
+    }
+  };
   draw();
 }
 
@@ -539,10 +569,72 @@ canvas.addEventListener('click', e => {
   if (moved) return;
   const p = screenToWorld(e);
   const hit = hitTest(p.x, p.y);
-  selectNode(hit, Boolean(hit));
+  selectNode(hit);
 });
 
-document.getElementById('filter').addEventListener('input', draw);
+function nodeLocation(n) {
+  return n.file_path + ':' + (Number(n.line) || 1);
+}
+
+function inspectMatch(n) {
+  hoveredId = null;
+  selectNode(n);
+  fitToView([n]);
+  document.getElementById('node-location').select();
+}
+
+// Keep only one page per rank, without sorting every node or building an unbounded DOM.
+function renderMatches() {
+  const q = filterField.value.trim().toLowerCase();
+  const list = document.getElementById('matches');
+  const count = document.getElementById('match-count');
+  document.getElementById('matches-pane').hidden = !q && !EMBEDDED;
+  list.innerHTML = '';
+  if (!q) {
+    count.textContent = 'Type a name or path. Enter selects its location; Esc clears the filter.';
+    return;
+  }
+  const limit = 12;
+  const ranks = [[], [], []];
+  let total = 0;
+  for (const n of nodes) {
+    if (hiddenClusters.has(n.cluster) || (clusterFilter && n.cluster !== clusterFilter)) continue;
+    const label = n.label.toLowerCase();
+    const rank = label === q ? 0 : label.includes(q) ? 1 : n.file_path.toLowerCase().includes(q) ? 2 : -1;
+    if (rank < 0) continue;
+    if (ranks[rank].length < limit) ranks[rank].push(n);
+    total++;
+  }
+  const page = ranks.flat().slice(0, limit);
+  count.textContent = total ? page.length + ' of ' + total + (total === 1 ? ' match' : ' matches') : 'No matches';
+  for (const n of page) {
+    const button = document.createElement('button');
+    button.textContent = n.label + ' · ' + nodeLocation(n);
+    button.onclick = () => inspectMatch(n);
+    button.onkeydown = clearOnEscape;
+    list.appendChild(button);
+  }
+}
+
+function clearOnEscape(e) {
+  if (e.isComposing || e.key !== 'Escape') return;
+  e.preventDefault();
+  filterField.value = '';
+  filterField.focus();
+  renderMatches();
+  draw();
+}
+
+filterField.addEventListener('input', () => { renderMatches(); draw(); });
+filterField.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    document.getElementById('matches').children[0]?.click();
+  } else {
+    clearOnEscape(e);
+  }
+});
 document.getElementById('ego-btn').addEventListener('click', e => {
   egoOnly = !egoOnly;
   e.target.classList.toggle('active', egoOnly);
@@ -554,6 +646,10 @@ document.getElementById('refresh').addEventListener('click', loadAll);
 if (!EMBEDDED) {
   const ev = new EventSource('/api/events');
   ev.onmessage = e => {
+    if (e.data === 'emacs: connected via IPC' || e.data === 'emacs: disconnected') {
+      emacsConnected = e.data === 'emacs: connected via IPC';
+      if (selectedId !== null) selectNode(byId.get(selectedId));
+    }
     const el = document.createElement('div');
     el.className = 'log-item';
     el.textContent = `[${new Date().toLocaleTimeString()}] ${e.data}`;

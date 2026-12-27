@@ -280,6 +280,9 @@ pub struct Config {
     pub lsp_idle_timeout_secs: u64,
     pub max_response_bytes: usize,
     pub enable_basic_tools: bool,
+    /// Do not expose Emacs commands or start editor IPC.
+    #[serde(default)]
+    pub no_emacs: bool,
     pub deprioritize_patterns: Vec<String>,
     /// Serve the index as it is: no tree walk and no sync before a read (`explore --no-index`).
     pub frozen_index: bool,
@@ -323,6 +326,7 @@ impl Config {
             lsp_idle_timeout_secs: 900,    // 15 minutes default
             max_response_bytes: 32 * 1024, // 32 KiB adaptive fallback threshold
             enable_basic_tools: false,
+            no_emacs: std::env::var("SCHEHERAZADE_NO_EMACS").is_ok_and(|v| v == "1"),
             tool_profile: ToolProfile::from_env(),
             max_code_file_bytes: env_u64("SCHEHERAZADE_MAX_CODE_FILE_BYTES")
                 .unwrap_or(DEFAULT_MAX_CODE_FILE_BYTES),
