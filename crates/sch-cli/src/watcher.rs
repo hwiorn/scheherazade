@@ -29,7 +29,7 @@ use sch_store::{RebuildOptions, Store};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,6 +42,7 @@ const QUICK_SYNC_MAX_PENDING: usize = 2;
 const QUICK_SYNC_QUIET: Duration = Duration::from_millis(300);
 /// Above this many pending paths a full scan is simpler and self-heals dropped events.
 const SCOPED_SYNC_MAX_PENDING: usize = 500;
+const EVENT_QUEUE_CAPACITY: usize = 1024;
 const MAX_LOCK_RETRIES: u32 = 5;
 const MAX_SYNC_FAILURE_RETRIES: u32 = 5;
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
@@ -139,6 +140,8 @@ pub enum Outcome {
     /// The rebuild of the document index held the write lock and the sync did not run: nothing
     /// was indexed, so nothing is forgotten, and it is not a failure or lock contention either.
     Deferred,
+    /// A save raced the scan. Retry after the quiet window, not in a startup loop.
+    Changing,
     Failed,
 }
 
@@ -146,8 +149,9 @@ pub enum Outcome {
 #[derive(Default)]
 pub struct WatchState {
     pending: BTreeMap<String, Seen>,
-    needs_full_scan: bool,
+    full_scan_requested: Option<Instant>,
     due_at: Option<Instant>,
+    burst_started: Option<Instant>,
     syncing_since: Option<Instant>,
     lock_retries: u32,
     failure_retries: u32,
@@ -157,6 +161,10 @@ pub struct WatchState {
 impl WatchState {
     /// A change event for a project-relative path. Re-arms the trailing-edge timer.
     pub fn record(&mut self, rel: &str, now: Instant, debounce: Duration) {
+        if self.pending.len() >= SCOPED_SYNC_MAX_PENDING && !self.pending.contains_key(rel) {
+            self.require_full_scan(now, debounce);
+            return;
+        }
         self.pending
             .entry(rel.to_string())
             .and_modify(|s| s.last = now)
@@ -164,15 +172,29 @@ impl WatchState {
                 first: now,
                 last: now,
             });
-        self.due_at = Some(now + quiet_window(self.pending.len(), debounce));
+        self.schedule(now, debounce);
     }
 
     /// The events cannot describe the change (directory removal, ignore-file edit): the next
     /// sync must be a full scan.
     pub fn require_full_scan(&mut self, now: Instant, debounce: Duration) {
-        self.needs_full_scan = true;
-        self.due_at =
-            Some(now + quiet_window(self.pending.len().max(QUICK_SYNC_MAX_PENDING + 1), debounce));
+        self.full_scan_requested = Some(now);
+        self.schedule(now, debounce);
+    }
+
+    fn schedule(&mut self, now: Instant, debounce: Duration) {
+        // New events join the retry, but must not pull it ahead of its backoff.
+        if self.due_at.is_some() && (self.lock_retries > 0 || self.failure_retries > 0) {
+            return;
+        }
+        let quiet = if self.full_scan_requested.is_some() {
+            debounce
+        } else {
+            quiet_window(self.pending.len(), debounce)
+        };
+        // A continuous stream of saves otherwise never reaches the trailing edge.
+        let first = *self.burst_started.get_or_insert(now);
+        self.due_at = Some((now + quiet).min(first + quiet * 3));
     }
 
     pub fn next_due(&self) -> Option<Instant> {
@@ -184,24 +206,21 @@ impl WatchState {
     }
 
     pub fn has_work(&self) -> bool {
-        self.needs_full_scan || !self.pending.is_empty()
+        self.full_scan_requested.is_some() || !self.pending.is_empty()
     }
 
     /// Start a sync: the exact pending paths, or everything.
     pub fn begin_flush(&mut self, now: Instant) -> Option<FlushPlan> {
+        self.burst_started = None;
         if self.syncing_since.is_some() || !self.has_work() {
             self.due_at = None;
             return None;
         }
         self.syncing_since = Some(now);
         self.due_at = None;
-        let scoped = !self.needs_full_scan
-            && !self.pending.is_empty()
-            && self.pending.len() <= SCOPED_SYNC_MAX_PENDING;
-        if scoped {
+        if self.full_scan_requested.take().is_none() {
             Some(FlushPlan::Scoped(self.pending.keys().cloned().collect()))
         } else {
-            self.needs_full_scan = false;
             Some(FlushPlan::Full)
         }
     }
@@ -224,15 +243,19 @@ impl WatchState {
                 // Edits newer than the sync start may or may not be in it: keep them.
                 self.pending.retain(|_, s| s.last > started);
             }
-            Outcome::Deferred => {
+            Outcome::Deferred | Outcome::Changing => {
+                if outcome == Outcome::Changing {
+                    self.lock_retries = 0;
+                    self.failure_retries = 0;
+                }
                 if matches!(plan, FlushPlan::Full) {
-                    self.needs_full_scan = true;
+                    self.full_scan_requested = Some(now);
                 }
             }
             Outcome::Locked => {
                 self.lock_retries += 1;
                 if matches!(plan, FlushPlan::Full) {
-                    self.needs_full_scan = true;
+                    self.full_scan_requested = Some(now);
                 }
                 if self.lock_retries > MAX_LOCK_RETRIES {
                     degrade = Some(
@@ -246,7 +269,7 @@ impl WatchState {
                 self.lock_retries = 0;
                 self.failure_retries += 1;
                 if matches!(plan, FlushPlan::Full) {
-                    self.needs_full_scan = true;
+                    self.full_scan_requested = Some(now);
                 }
                 if self.failure_retries > MAX_SYNC_FAILURE_RETRIES {
                     degrade = Some(format!(
@@ -261,13 +284,16 @@ impl WatchState {
             self.due_at = None;
         } else if self.has_work() {
             let retries = self.lock_retries.max(self.failure_retries);
-            self.due_at = Some(
-                now + if retries > 0 {
-                    retry_delay(debounce, retries)
-                } else {
+            if retries > 0 {
+                let window = if outcome == Outcome::Locked && matches!(plan, FlushPlan::Scoped(_)) {
                     quiet_window(self.pending.len(), debounce)
-                },
-            );
+                } else {
+                    debounce
+                };
+                self.due_at = Some(now + retry_delay(window, retries));
+            } else {
+                self.schedule(now, debounce);
+            }
         }
         degrade
     }
@@ -285,8 +311,15 @@ impl WatchState {
             });
             !(covered && s.last <= started)
         });
-        if scope.is_none() && self.syncing_since.is_none() {
-            self.needs_full_scan = false;
+        if scope.is_none()
+            && self.syncing_since.is_none()
+            && self.full_scan_requested.is_some_and(|at| at <= started)
+        {
+            self.full_scan_requested = None;
+        }
+        if !self.has_work() {
+            self.burst_started = None;
+            self.due_at = None;
         }
     }
 
@@ -318,11 +351,13 @@ pub struct EventEffect {
     pub files: Vec<String>,
     pub full_scan: bool,
     pub new_dirs: Vec<PathBuf>,
+    /// An index walk cannot restore missing per-directory inotify watches.
+    coverage_uncertain: bool,
 }
 
 fn is_ignore_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    matches!(name, ".gitignore" | ".scheherazadeignore") || rel == ".git/info/exclude"
+    matches!(name, ".ignore" | ".gitignore" | ".scheherazadeignore") || rel == ".git/info/exclude"
 }
 
 fn parent_is_excluded(rel: &str) -> bool {
@@ -333,6 +368,13 @@ fn parent_is_excluded(rel: &str) -> bool {
 /// Map a notify event to what must be re-synced. Only data, name and metadata changes count;
 /// reads (`Access`) never do.
 pub fn effect_of(root: &Path, event: &Event) -> EventEffect {
+    if event.need_rescan() {
+        return EventEffect {
+            full_scan: true,
+            coverage_uncertain: true,
+            ..Default::default()
+        };
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return EventEffect::default();
     }
@@ -347,6 +389,7 @@ pub fn effect_of(root: &Path, event: &Event) -> EventEffect {
         }
         if is_ignore_file(&rel) && !parent_is_excluded(&rel) {
             effect.full_scan = true;
+            effect.coverage_uncertain = true;
             continue;
         }
         if crate::scan::is_excluded_rel(&rel) {
@@ -534,7 +577,7 @@ pub fn trusted_freshness(root: &Path) -> Option<sch_core::FreshnessEnvelope> {
     let mut edits = state.snapshot(Instant::now());
     edits.truncate(MAX_REPORTED_PENDING);
     Some(sch_core::FreshnessEnvelope {
-        stale: total > 0,
+        stale: state.has_work() || state.syncing_since.is_some(),
         pending_edits: edits,
         pending_count: total,
         ..Default::default()
@@ -549,20 +592,94 @@ pub fn sync_completed(root: &Path, scope: Option<&[String]>, started: Instant) {
 }
 
 enum Msg {
-    Fs(notify::Result<Event>),
+    Fs(Event),
     Stop,
+}
+
+#[derive(Default)]
+struct QueueFlags {
+    overflow: AtomicBool,
+    stopping: AtomicBool,
+}
+
+#[derive(Clone)]
+struct EventSender {
+    tx: mpsc::SyncSender<Msg>,
+    flags: Arc<QueueFlags>,
+}
+
+struct EventReceiver {
+    rx: mpsc::Receiver<Msg>,
+    flags: Arc<QueueFlags>,
+}
+
+fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
+    let (tx, rx) = mpsc::sync_channel(capacity);
+    let flags = Arc::new(QueueFlags::default());
+    (
+        EventSender {
+            tx,
+            flags: flags.clone(),
+        },
+        EventReceiver { rx, flags },
+    )
+}
+
+impl EventSender {
+    fn notify(&self, event: notify::Result<Event>) {
+        let msg = match event {
+            Ok(e) if matches!(e.kind, EventKind::Access(_)) && !e.need_rescan() => return,
+            Ok(e) => Msg::Fs(e),
+            Err(e) => {
+                tracing::warn!("watch error ({e}); scheduling a full scan");
+                rescan()
+            }
+        };
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(msg) {
+            // Never block notify: coalesce dropped paths into one rescan. If the worker
+            // raced us and drained the queue, the second try wakes it.
+            if !self.flags.overflow.swap(true, Ordering::AcqRel) {
+                let _ = self.tx.try_send(rescan());
+            }
+        }
+    }
+
+    fn stop(&self) {
+        self.flags.stopping.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Msg::Stop);
+    }
+}
+
+fn rescan() -> Msg {
+    Msg::Fs(Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan))
+}
+
+impl EventReceiver {
+    fn recv_timeout(&self, wait: Duration) -> Result<Msg, RecvTimeoutError> {
+        if self.flags.stopping.load(Ordering::Acquire) {
+            return Ok(Msg::Stop);
+        }
+        let msg = self.rx.recv_timeout(wait);
+        if self.flags.stopping.load(Ordering::Acquire) {
+            return Ok(Msg::Stop);
+        }
+        if self.flags.overflow.swap(false, Ordering::AcqRel) {
+            return Ok(rescan());
+        }
+        msg
+    }
 }
 
 /// Keeps the watcher alive; dropping it stops the worker thread.
 pub struct WatchHandle {
-    tx: Sender<Msg>,
+    tx: EventSender,
     worker: Option<JoinHandle<()>>,
     root: PathBuf,
 }
 
 impl Drop for WatchHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::Stop);
+        self.tx.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -616,11 +733,9 @@ pub fn spawn(config: &Config, options: WatchOptions) -> Option<WatchHandle> {
 
 fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
     let root = config.project_root.clone();
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let (tx, rx) = event_channel(EVENT_QUEUE_CAPACITY);
     let event_tx = tx.clone();
-    let watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
-        let _ = event_tx.send(Msg::Fs(res));
-    })?;
+    let watcher: RecommendedWatcher = notify::recommended_watcher(move |res| event_tx.notify(res))?;
 
     let shared = Arc::new(Shared {
         root: root.clone(),
@@ -661,7 +776,7 @@ fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
 /// `graph_dirty` set and the next start rebuilds the whole graph before it can answer.
 /// Without a tokio runtime (unit tests) the default signal behaviour stays.
 #[cfg(unix)]
-fn drain_on_terminate(stop: Sender<Msg>, finished: Arc<AtomicBool>) {
+fn drain_on_terminate(sender: EventSender, finished: Arc<AtomicBool>) {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -680,7 +795,7 @@ fn drain_on_terminate(stop: Sender<Msg>, finished: Arc<AtomicBool>) {
             _ = term.recv() => 143,
             _ = int.recv() => 130,
         };
-        let _ = stop.send(Msg::Stop);
+        sender.stop();
         let deadline = Instant::now() + SIGNAL_DRAIN_LIMIT;
         while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -690,7 +805,7 @@ fn drain_on_terminate(stop: Sender<Msg>, finished: Arc<AtomicBool>) {
 }
 
 #[cfg(not(unix))]
-fn drain_on_terminate(_stop: Sender<Msg>, _finished: Arc<AtomicBool>) {}
+fn drain_on_terminate(_stop: EventSender, _finished: Arc<AtomicBool>) {}
 
 /// Watch `dir`: on Linux one non-recursive watch per directory the walk keeps (so ignored
 /// trees such as `target/` cost no inotify watch), elsewhere one recursive stream.
@@ -713,30 +828,16 @@ fn watch_tree(
         .collect();
     let cap = max_dir_watches();
     let walker = crate::scan::build_walker(project_root, (!scope.is_empty()).then_some(&scope[..]));
-    for entry in walker.flatten() {
+    for entry in walker {
+        let entry = entry?;
         if !entry.file_type().is_some_and(|t| t.is_dir()) {
             continue;
         }
         if *count >= cap {
-            tracing::warn!(
-                "directory watch cap {cap} reached; directories beyond it are not watched"
-            );
-            break;
+            anyhow::bail!("directory watch cap {cap} reached");
         }
-        match watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
-            Ok(()) => *count += 1,
-            Err(e) => {
-                // ENOSPC means the kernel's inotify budget is gone; the watches already
-                // installed keep working, so this is a warning, not a failure.
-                tracing::warn!(
-                    "cannot watch {}: {e}; raise fs.inotify.max_user_watches if this is the limit",
-                    entry.path().display()
-                );
-                if matches!(&e.kind, notify::ErrorKind::MaxFilesWatch) {
-                    break;
-                }
-            }
-        }
+        watcher.watch(entry.path(), RecursiveMode::NonRecursive)?;
+        *count += 1;
     }
     Ok(())
 }
@@ -758,6 +859,23 @@ fn outcome_of(result: &Result<sch_core::FreshnessEnvelope>) -> Outcome {
             Outcome::Deferred
         }
         Ok(f) if f.stale_files.iter().any(|p| p == IN_PROGRESS) => Outcome::Locked,
+        // Newer pending notifications alone do not make the completed walk a failure.
+        Ok(f)
+            if f.extract_failed_count > 0
+                || f.deletions_refused.is_some()
+                || f.stale_files
+                    .iter()
+                    .any(|p| p == crate::indexer::INCOMPLETE_WALK) =>
+        {
+            Outcome::Failed
+        }
+        Ok(f)
+            if f.stale_files
+                .iter()
+                .any(|p| p == crate::indexer::FILE_CHANGING) =>
+        {
+            Outcome::Changing
+        }
         Ok(_) => Outcome::Done,
         Err(_) => Outcome::Failed,
     }
@@ -767,7 +885,7 @@ fn run_worker(
     config: &Config,
     shared: &Shared,
     mut watcher: RecommendedWatcher,
-    rx: mpsc::Receiver<Msg>,
+    rx: EventReceiver,
 ) {
     // Installing the watches walks the tree: done here so the MCP handshake never waits on it
     // (codegraph issue #199, `src/sync/watch-policy.ts:1-15`).
@@ -836,13 +954,8 @@ fn run_worker(
             wait = wait.min(until_clean);
         }
         match rx.recv_timeout(wait) {
-            Ok(Msg::Fs(Ok(event))) => {
+            Ok(Msg::Fs(event)) => {
                 handle_event(config, shared, &mut watcher, &mut dir_watches, &event)
-            }
-            Ok(Msg::Fs(Err(e))) => {
-                // The queue overflowed or a watch broke: events may be lost, so rescan.
-                tracing::warn!("watch error ({e}); scheduling a full scan");
-                lock(&shared.state).require_full_scan(Instant::now(), shared.debounce);
             }
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 if let Err(e) = store.wal_truncate() {
@@ -882,6 +995,12 @@ fn run_worker(
             Ok(_) if outcome == Outcome::Deferred => {
                 tracing::debug!("watch sync deferred: the document index is being rebuilt")
             }
+            Ok(_) if outcome == Outcome::Changing => {
+                tracing::debug!("file changed during extraction; keeping pending edits for retry")
+            }
+            Ok(_) if outcome == Outcome::Failed => {
+                tracing::warn!("watch sync incomplete; retaining pending edits for retry")
+            }
             Ok(_) => tracing::debug!("watch sync deferred: index lock held elsewhere"),
             Err(e) => tracing::warn!("watch sync failed: {e:#}"),
         }
@@ -907,14 +1026,11 @@ fn hold_while_rebuilding(
     shared: &Shared,
     watcher: &mut RecommendedWatcher,
     dir_watches: &mut usize,
-    rx: &mpsc::Receiver<Msg>,
+    rx: &EventReceiver,
 ) -> bool {
     while store.rebuild_running() {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(Msg::Fs(Ok(event))) => handle_event(config, shared, watcher, dir_watches, &event),
-            Ok(Msg::Fs(Err(_))) => {
-                lock(&shared.state).require_full_scan(Instant::now(), shared.debounce);
-            }
+            Ok(Msg::Fs(event)) => handle_event(config, shared, watcher, dir_watches, &event),
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -964,11 +1080,20 @@ fn handle_event(
         if dir.is_dir()
             && let Err(e) = watch_tree(watcher, &config.project_root, dir, dir_watches)
         {
-            tracing::warn!("cannot watch new directory {}: {e:#}", dir.display());
+            tracing::warn!(
+                "cannot watch new directory {}: {e:#}; syncing per request instead",
+                dir.display()
+            );
+            lock(&shared.state).degraded = Some(format!("cannot watch new directory: {e:#}"));
         }
     }
     let now = Instant::now();
     let mut state = lock(&shared.state);
+    if cfg!(target_os = "linux") && effect.coverage_uncertain && state.degraded.is_none() {
+        // New or newly unignored directories might not have an inotify registration.
+        tracing::warn!("directory watch coverage uncertain; syncing per request instead");
+        state.degraded = Some("directory watch coverage uncertain".to_string());
+    }
     for rel in &effect.files {
         state.record(rel, now, shared.debounce);
     }
@@ -1071,6 +1196,59 @@ mod tests {
     }
 
     #[test]
+    fn continuous_saves_do_not_starve_scoped_or_full_sync() {
+        // allium:WatcherPressure
+        let start = Instant::now();
+        let mut small = WatchState::default();
+        let mut full = WatchState::default();
+        for n in 0..=60 {
+            let now = start + ms(n * 100);
+            small.record("a.rs", now, ms(2000));
+            full.require_full_scan(now, ms(2000));
+            if n == 9 {
+                assert!(small.is_due(now));
+            }
+        }
+        assert!(full.is_due(start + ms(6000)));
+        assert_eq!(full.begin_flush(start + ms(6000)), Some(FlushPlan::Full));
+        full.finish(&FlushPlan::Full, Outcome::Done, start + ms(6010), ms(2000));
+        full.record("a.rs", start + ms(6020), ms(2000));
+        assert_eq!(full.next_due(), Some(start + ms(6320)));
+    }
+
+    #[test]
+    fn ordinary_racing_saves_retry_without_disabling_watching() {
+        // allium:WatcherPressure
+        let mut state = WatchState::default();
+        let mut t = Instant::now();
+        state.record("edit.rs", t, ms(2000));
+        for _ in 0..10 {
+            t += ms(300);
+            let plan = state.begin_flush(t).unwrap();
+            let outcome = outcome_of(&marker("<file_write_in_progress>"));
+            assert!(state.finish(&plan, outcome, t, ms(2000)).is_none());
+            assert_eq!(state.next_due(), Some(t + ms(300)));
+        }
+        assert!(state.has_work());
+        assert!(state.degraded().is_none());
+    }
+
+    #[test]
+    fn another_save_does_not_cancel_index_lock_backoff() {
+        // allium:WatcherPressure
+        let start = Instant::now();
+        let mut s = WatchState::default();
+        s.record("a.rs", start, ms(2000));
+        let plan = s.begin_flush(start + ms(300)).unwrap();
+        s.finish(&plan, Outcome::Locked, start + ms(310), ms(2000));
+        assert_eq!(s.next_due(), Some(start + ms(610)));
+        let retry = s.begin_flush(start + ms(610)).unwrap();
+        s.finish(&retry, Outcome::Locked, start + ms(620), ms(2000));
+        s.record("a.rs", start + ms(650), ms(2000));
+        assert_eq!(s.next_due(), Some(start + ms(1220)));
+    }
+
+    #[test]
     fn a_lone_save_syncs_after_the_quick_window() {
         let t0 = Instant::now();
         let mut s = WatchState::default();
@@ -1167,6 +1345,95 @@ mod tests {
         }
         assert!(reason.is_some_and(|r| r.contains("lock")));
         assert!(s.degraded().is_some());
+    }
+
+    #[test]
+    fn pressure_coalesces_an_overflow_and_prioritizes_shutdown() {
+        let (tx, rx) = event_channel(1);
+        let edit = || Ok(Event::new(EventKind::Modify(ModifyKind::Any)));
+        tx.notify(edit());
+        tx.notify(edit());
+        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Fs(e)) if e.need_rescan()));
+        assert!(matches!(
+            rx.recv_timeout(ms(1)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        tx.notify(edit());
+        tx.stop();
+        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Stop)));
+    }
+
+    #[test]
+    fn pressure_bounds_pending_paths_and_keeps_a_full_scan() {
+        let now = Instant::now();
+        let mut state = WatchState::default();
+        for i in 0..(SCOPED_SYNC_MAX_PENDING * 5) {
+            state.record(&format!("burst/{i}.rs"), now, ms(100));
+        }
+        assert!(state.pending_len() <= SCOPED_SYNC_MAX_PENDING);
+        assert_eq!(state.begin_flush(now + ms(200)), Some(FlushPlan::Full));
+    }
+
+    #[test]
+    fn pressure_keeps_rescan_requests_newer_than_a_request_sync() {
+        let now = Instant::now();
+        let mut state = WatchState::default();
+        state.require_full_scan(now + ms(1), ms(100));
+        state.absorb(None, now);
+        assert_eq!(state.begin_flush(now + ms(200)), Some(FlushPlan::Full));
+    }
+
+    #[test]
+    fn pressure_honors_a_backend_rescan_even_without_paths() {
+        let event = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(effect_of(Path::new("/repo"), &event).full_scan);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_reports_watch_tree_walk_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("removed");
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut count = 0;
+        assert!(watch_tree(&mut watcher, &missing, &missing, &mut count).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_withdraws_trust_if_a_new_directory_cannot_be_watched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let config = Config::for_project(&root);
+        let dir = root.join("new");
+        std::fs::create_dir(&dir).unwrap();
+        let shared = Shared {
+            root,
+            debounce: ms(100),
+            state: Mutex::new(WatchState::default()),
+            catch_up: Mutex::new(CatchUp::default()),
+            catch_up_done: Condvar::new(),
+        };
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(dir);
+        let mut count = usize::MAX;
+        handle_event(&config, &shared, &mut watcher, &mut count, &event);
+        settle_catch_up(&shared, true);
+        assert!(!lock(&shared.catch_up).trusted);
+        assert!(lock(&shared.state).has_work());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_does_not_trust_an_incomplete_watch_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut count = usize::MAX;
+        let result = watch_tree(&mut watcher, temp.path(), temp.path(), &mut count);
+        assert!(
+            result.is_err(),
+            "the worker must fall back to per-request sync"
+        );
     }
 
     #[test]
@@ -1332,6 +1599,31 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_scans_retry_but_newer_notifications_do_not_count_as_failures() {
+        // allium:WatcherPressure
+        let mut view = sch_core::FreshnessEnvelope {
+            stale: true,
+            pending_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(outcome_of(&Ok(view.clone())), Outcome::Done);
+        view.extract_failed_count = 1;
+        assert_eq!(outcome_of(&Ok(view.clone())), Outcome::Failed);
+        view.extract_failed_count = 0;
+        view.deletions_refused = Some("8 of 12".into());
+        assert_eq!(outcome_of(&Ok(view)), Outcome::Failed);
+        assert_eq!(outcome_of(&marker("<incomplete_walk>")), Outcome::Failed);
+    }
+
+    #[test]
+    fn racing_saves_cannot_mark_the_watcher_clean() {
+        assert_eq!(
+            outcome_of(&marker("<file_write_in_progress>")),
+            Outcome::Changing
+        );
+    }
+
+    #[test]
     fn a_sync_held_back_by_the_rebuild_is_neither_done_nor_a_lock_wait() {
         assert_eq!(
             outcome_of(&marker(crate::indexer::DOC_REBUILDING)),
@@ -1424,6 +1716,58 @@ mod tests {
         );
         assert!(result.is_none());
         assert_eq!(runs, 0);
+    }
+
+    #[test]
+    fn coverage_backend_errors_are_rescans_for_both_receiver_loops() {
+        let (tx, rx) = event_channel(1);
+        tx.notify(Err(notify::Error::generic("dropped directory events")));
+        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Fs(e)) if e.need_rescan()));
+    }
+
+    #[test]
+    fn coverage_all_local_ignore_rules_schedule_a_rescan() {
+        let root = Path::new("/repo");
+        for name in [".ignore", ".gitignore", ".scheherazadeignore"] {
+            let event = Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(root.join("src").join(name));
+            assert!(effect_of(root, &event).full_scan, "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn coverage_unignoring_a_directory_does_not_hide_later_child_edits() {
+        let _turn = lock(&WATCHER_TESTS);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rules = root.join(".gitignore");
+        let child = root.join("generated/code.rs");
+        std::fs::create_dir(root.join("generated")).unwrap();
+        std::fs::write(&rules, "generated/\n").unwrap();
+        std::fs::write(&child, "pub fn newly_visible() {}\n").unwrap();
+        let cfg = Config::for_project(&root);
+        let mut store = Store::open(&cfg.db_path).unwrap();
+        let _watch = spawn(&cfg, WatchOptions { debounce: ms(100) }).unwrap();
+        assert!(trusted_freshness(&root).is_some());
+        let indexed = |store: &Store, name: &str| {
+            !store.get_symbols_by_exact_name(name, 1).unwrap().is_empty()
+        };
+        assert!(!indexed(&store, "newly_visible"));
+
+        std::fs::write(&rules, "").unwrap();
+        wait_until("unignored subtree", || indexed(&store, "newly_visible"));
+        std::fs::write(&child, "pub fn second_edit() {}\n").unwrap();
+        assert!(
+            trusted_freshness(&root).is_none(),
+            "this directory has no inotify watch"
+        );
+        // Expire the ordinary request TTL without a wall-clock sleep.
+        store.set_meta("last_sync_ts", "0").unwrap();
+        wait_until("request sync after the second edit", || {
+            crate::indexer::sync_index(&cfg, &mut store).unwrap();
+            indexed(&store, "second_edit")
+        });
     }
 
     #[test]

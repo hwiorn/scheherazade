@@ -9,6 +9,9 @@ mod doc_test_support;
 mod docs;
 mod hints;
 mod http_calls;
+mod maintenance;
+use maintenance::Bookkeeping;
+pub use maintenance::MaintenanceStatus;
 mod plain_refs;
 mod routes;
 mod sibling;
@@ -61,6 +64,8 @@ struct LinePage {
 pub struct Store {
     conn: Connection,
     line_cache: std::cell::RefCell<LineSearchCache>,
+    bookkeeping_changes: std::cell::Cell<u64>,
+    pending_savings: Option<std::cell::RefCell<Vec<maintenance::SavingsReceipt>>>,
     /// Set by `open_deferred`: the document-FTS rebuild that runs beside this store.
     rebuild: Option<DocRebuild>,
 }
@@ -232,6 +237,8 @@ impl Store {
             conn,
             rebuild: None,
             line_cache: Default::default(),
+            bookkeeping_changes: Default::default(),
+            pending_savings: None,
         };
         store.configure_pragmas()?;
         store.migrate()?;
@@ -252,6 +259,8 @@ impl Store {
             conn,
             rebuild: None,
             line_cache: Default::default(),
+            bookkeeping_changes: Default::default(),
+            pending_savings: None,
         })
     }
 
@@ -261,6 +270,8 @@ impl Store {
             conn,
             rebuild: None,
             line_cache: Default::default(),
+            bookkeeping_changes: Default::default(),
+            pending_savings: None,
         };
         store.configure_pragmas()?;
         store.migrate()?;
@@ -298,7 +309,11 @@ impl Store {
 
     pub fn wal_heal(&self) -> Result<bool> {
         retry_busy(|| {
-            self.conn.execute_batch("PRAGMA incremental_vacuum(200);")?;
+            let mut vacuum = self.conn.prepare("PRAGMA incremental_vacuum(200)")?;
+            let mut rows = vacuum.query([])?;
+            while rows.next()?.is_some() {}
+            drop(rows);
+            drop(vacuum);
             let busy: i64 = self
                 .conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
@@ -329,61 +344,6 @@ impl Store {
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         Ok(busy == 0)
-    }
-
-    /// Prune expired ephemeral session/review/telemetry records and reclaim free pages.
-    pub fn prune_and_vacuum(
-        &mut self,
-        retention_days: i64,
-        max_telemetry_rows: i64,
-        full_vacuum: bool,
-    ) -> Result<MaintenanceReport> {
-        let cutoff = Self::now_unix() - retention_days.max(1) * 86_400;
-        let (pruned_sessions, pruned_reviews, pruned_telemetry) = retry_busy(|| {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let ps = tx.execute(
-                "DELETE FROM session_seen WHERE rowid NOT IN (
-                    SELECT rowid FROM session_seen ORDER BY rowid DESC LIMIT 50000
-                )",
-                [],
-            )?;
-            let pr = tx.execute(
-                "DELETE FROM ediff_reviews WHERE status != 'pending' AND created_at < ?1",
-                params![cutoff],
-            )?;
-            let pt = tx.execute(
-                "DELETE FROM telemetry_savings WHERE id NOT IN (
-                    SELECT id FROM telemetry_savings ORDER BY id DESC LIMIT ?1
-                )",
-                params![max_telemetry_rows.max(100)],
-            )?;
-            tx.commit()?;
-            Ok((ps, pr, pt))
-        })?;
-
-        let (vacuumed, wal_checkpointed) = if full_vacuum {
-            retry_busy(|| {
-                self.conn.execute_batch("VACUUM;")?;
-                let busy: i64 =
-                    self.conn
-                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-                self.conn.execute_batch("PRAGMA optimize;")?;
-                Ok((true, busy == 0))
-            })?
-        } else {
-            let ckpt = self.wal_heal()?;
-            (true, ckpt)
-        };
-
-        Ok(MaintenanceReport {
-            pruned_sessions,
-            pruned_reviews,
-            pruned_telemetry,
-            wal_checkpointed,
-            vacuumed,
-        })
     }
 
     /// Deleting a file cascades into `session_seen`, whose primary key starts with `session_id`;
@@ -658,23 +618,29 @@ impl Store {
     }
 
     pub fn needs_edge_hints_backfill(&self) -> Result<bool> {
-        let code_files: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM files WHERE kind = 'code'", [], |r| {
-                    r.get(0)
-                })?;
-        let migrated = self.get_meta("edge_hints_migrated")?.as_deref() == Some("1");
-        Ok(code_files > 0 && !migrated)
+        if self.get_meta("edge_hints_migrated")?.as_deref() == Some("1") {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE kind = 'code')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Delete files that no longer exist in the workspace along with their FTS entries atomically.
     pub fn prune_missing_files(&mut self, live_paths: &HashSet<String>) -> Result<Vec<String>> {
         let existing = self.list_files()?;
-        let missing: Vec<(i64, String)> = existing
-            .into_iter()
+        let missing: Vec<_> = existing
+            .iter()
             .filter(|f| !live_paths.contains(&f.path))
-            .map(|f| (f.id, f.path))
             .collect();
+        self.prune_missing_records(&missing)
+    }
+
+    /// Delete only missing records observed before extraction. A second scan of
+    /// the table here could otherwise also discard new paths in the same batch.
+    pub fn prune_missing_records(&mut self, missing: &[&FileRecord]) -> Result<Vec<String>> {
         if missing.is_empty() {
             return Ok(Vec::new());
         }
@@ -682,18 +648,26 @@ impl Store {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (fid, _) in &missing {
-                tx.execute("DELETE FROM files WHERE id = ?1", params![fid])?;
+            let mut removed = Vec::with_capacity(missing.len());
+            {
+                let mut delete = tx
+                    .prepare_cached("DELETE FROM files WHERE id = ?1 AND path = ?2 AND rev = ?3")?;
+                for file in missing {
+                    if delete.execute(params![file.id, file.path, file.rev])? != 0 {
+                        removed.push(file.path.clone());
+                    }
+                }
             }
-            tx.execute(
-                "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = '1'",
-                [],
-            )?;
+            if !removed.is_empty() {
+                tx.execute(
+                    "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = '1'",
+                    [],
+                )?;
+            }
             tx.commit()?;
-            Ok(())
-        })?;
-        Ok(missing.into_iter().map(|(_, p)| p).collect())
+            Ok(removed)
+        })
     }
 
     /// Batch-commit multiple code and document files inside ONE single IMMEDIATE transaction
@@ -1723,7 +1697,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached("PRAGMA main.data_version")?;
         Ok((
             stmt.query_row([], |row| row.get(0))?,
-            self.conn.total_changes(),
+            self.conn.total_changes() - self.bookkeeping_changes.get(),
         ))
     }
 
@@ -1998,58 +1972,38 @@ impl Store {
         byte_start: usize,
         byte_end: usize,
     ) -> Result<()> {
-        if self.rebuild_running() {
-            return Ok(());
-        }
-        retry_busy(|| {
-            self.conn.execute(
-                "INSERT OR IGNORE INTO session_seen (session_id, file_id, rev, byte_start, byte_end)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        self.record_bookkeeping(Bookkeeping::Seen, |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO session_seen (session_id,file_id,rev,byte_start,byte_end)
+                 VALUES (?1,?2,?3,?4,?5)",
                 params![session_id, file_id, rev, byte_start as i64, byte_end as i64],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn record_savings(
-        &self,
-        session_id: &str,
-        tool_name: &str,
-        full_file_tokens: i64,
-        returned_tokens: i64,
-    ) -> Result<()> {
-        if self.rebuild_running() {
-            return Ok(());
-        }
-        let saved = (full_file_tokens - returned_tokens).max(0);
-        retry_busy(|| {
-            self.conn.execute(
-                "INSERT INTO telemetry_savings (session_id, tool_name, full_file_tokens, returned_tokens, saved_tokens, ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    session_id,
-                    tool_name,
-                    full_file_tokens,
-                    returned_tokens,
-                    saved,
-                    Self::now_unix()
-                ],
-            )?;
-            Ok(())
+            )
         })
     }
 
     pub fn get_savings(&self) -> Result<SavingsSummary> {
         self.conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(full_file_tokens), 0), COALESCE(SUM(returned_tokens), 0), COALESCE(SUM(saved_tokens), 0)
+                "SELECT COUNT(*) + COALESCE((SELECT value FROM sch_meta WHERE key='savings.calls'),0),
+                  COALESCE(SUM(full_file_tokens),0) + COALESCE((SELECT value FROM sch_meta WHERE key='savings.full'),0),
+                  COALESCE(SUM(returned_tokens),0) + COALESCE((SELECT value FROM sch_meta WHERE key='savings.returned'),0),
+                  COALESCE(SUM(saved_tokens),0) + COALESCE((SELECT value FROM sch_meta WHERE key='savings.saved'),0)
                  FROM telemetry_savings",
                 [],
                 |r| {
-                    let total_calls: i64 = r.get(0)?;
-                    let full: i64 = r.get(1)?;
-                    let returned: i64 = r.get(2)?;
-                    let saved: i64 = r.get(3)?;
+                    let mut total_calls: i64 = r.get(0)?;
+                    let mut full: i64 = r.get(1)?;
+                    let mut returned: i64 = r.get(2)?;
+                    let mut saved: i64 = r.get(3)?;
+                    // Also works inside a read snapshot: never flush from here.
+                    if let Some(batch) = &self.pending_savings {
+                        for item in batch.borrow().iter() {
+                            total_calls += 1;
+                            full = full.saturating_add(item.full);
+                            returned = returned.saturating_add(item.returned);
+                            saved = saved.saturating_add(item.saved());
+                        }
+                    }
                     let pct = if full > 0 {
                         (saved as f64 / full as f64) * 100.0
                     } else {
@@ -2093,10 +2047,13 @@ impl Store {
         final_content: Option<&str>,
     ) -> Result<()> {
         retry_busy(|| {
-            self.conn.execute(
+            let changed = self.conn.execute(
                 "UPDATE ediff_reviews SET status = ?1, final_content = ?2 WHERE review_id = ?3",
                 params![status, final_content, review_id],
             )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             Ok(())
         })
     }
@@ -2358,6 +2315,168 @@ mod tests {
             .unwrap();
         assert_eq!(free_after, 0);
         assert!(std::fs::metadata(&db).unwrap().len() < full / 4);
+    }
+
+    #[test]
+    fn unknown_ediff_review_is_not_reported_as_saved() {
+        let db = Store::open_in_memory().unwrap();
+        assert!(db.update_ediff_review("absent", "approved", None).is_err());
+    }
+
+    #[test]
+    fn batched_savings_trim_on_crossing_and_preserve_totals() {
+        // allium:ReceiptBatching
+        let mut s = Store::open_in_memory().unwrap();
+        s.record_savings("older", "overview", 10, 1).unwrap();
+        s.enable_savings_batching();
+        let version = s.snapshot_version().unwrap();
+        for _ in 0..6403 {
+            s.record_savings("live", "overview", 10, 1).unwrap();
+        }
+        let rows: u64 = s
+            .conn
+            .query_row("SELECT count(*) FROM telemetry_savings", [], |r| r.get(0))
+            .unwrap();
+        assert!((5000..5512).contains(&rows), "{rows}");
+        assert_eq!(s.snapshot_version().unwrap(), version);
+        let summary = s.with_read_snapshot(|db| db.get_savings()).unwrap().0;
+        assert_eq!(summary.total_calls, 6404);
+        assert_eq!(summary.saved_tokens, 6404 * 9);
+        assert_eq!(summary.savings_pct, 90.);
+    }
+
+    #[test]
+    fn busy_writer_does_not_stall_optional_read_receipts() {
+        // allium:ConcurrentReadsAndWrites
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.db");
+        let reader = Store::open(&db).unwrap();
+        let writer = Store::open(&db).unwrap();
+        reader
+            .conn
+            .busy_timeout(Duration::from_millis(900))
+            .unwrap();
+        let tx = writer.conn.unchecked_transaction().unwrap();
+        tx.execute("INSERT INTO sch_meta(key,value) VALUES('writing','1')", [])
+            .unwrap();
+        let start = std::time::Instant::now();
+        reader.record_savings("s", "outline", 5, 1).unwrap();
+        reader.mark_seen("s", 1, "r", 0, 4).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "receipts blocked: {:?}",
+            start.elapsed()
+        );
+        let timeout: u64 = reader
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 900);
+        assert_eq!(reader.get_savings().unwrap().total_calls, 0);
+        tx.rollback().unwrap();
+        reader.record_savings("s", "outline", 5, 1).unwrap();
+        assert_eq!(reader.get_savings().unwrap().total_calls, 1);
+    }
+
+    #[test]
+    fn bookkeeping_preserves_cached_reads_without_masking_real_changes() {
+        // allium:HotReadStability
+        let s = Store::open_in_memory().unwrap();
+        let stat = FileStat {
+            size: 120,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 7,
+        };
+        let fid = s
+            .upsert_file("a.rs", FileKind::Code, "rust", &stat, "hash", "r")
+            .unwrap();
+        let before = s.snapshot_version().unwrap();
+        s.mark_seen("s", fid, "r", 0, 20).unwrap();
+        s.mark_seen("s", fid, "r", 0, 20).unwrap();
+        s.record_savings("s", "read_ranges", 100, 20).unwrap();
+        assert_eq!(s.snapshot_version().unwrap(), before);
+        s.upsert_file("a.rs", FileKind::Code, "rust", &stat, "new", "r2")
+            .unwrap();
+        assert_ne!(s.snapshot_version().unwrap(), before);
+    }
+
+    #[test]
+    fn automatic_retention_keeps_recent_rows_and_cumulative_savings_across_reopen() {
+        // allium:StoreHealth
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("quality.db");
+        let mut s = Store::open(&db).unwrap();
+        let stat = FileStat {
+            size: 120,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 7,
+        };
+        let fid = s
+            .upsert_file("a.rs", FileKind::Code, "rust", &stat, "hash", "r")
+            .unwrap();
+        s.conn
+            .execute_batch(
+                "WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM ids WHERE n<50687)
+             INSERT INTO session_seen SELECT 's',1,'r',n,n+1 FROM ids",
+            )
+            .unwrap();
+        let v = s.snapshot_version().unwrap();
+        s.mark_seen("s", fid, "r", 50688, 50689).unwrap();
+        for _ in 0..6200 {
+            s.record_savings("s", "read_ranges", 100, 25).unwrap();
+        }
+        let count = |s: &Store, table: &str| {
+            s.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                    r.get::<_, u64>(0)
+                })
+                .unwrap()
+        };
+        assert!(count(&s, "telemetry_savings") <= 5511);
+        assert!(count(&s, "session_seen") <= 50000);
+        assert!(s.is_seen("s", fid, "r", 50688, 50689).unwrap());
+        assert_eq!(s.snapshot_version().unwrap(), v);
+        assert_eq!(s.get_savings().unwrap().total_calls, 6200);
+        s.prune_and_vacuum(7, 120, false).unwrap();
+        assert_eq!(count(&s, "telemetry_savings"), 120);
+        drop(s);
+        let ro = Store::open_readonly(&db).unwrap();
+        let savings = ro.get_savings().unwrap();
+        assert_eq!(savings.total_calls, 6200);
+        assert_eq!(savings.saved_tokens, 465000);
+        assert_eq!(savings.savings_pct, 75.0);
+    }
+
+    #[test]
+    fn incremental_maintenance_reclaims_pages_and_preserves_pending_reviews() {
+        // allium:StoreHealth
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("quality.db");
+        let mut s = Store::open(&db).unwrap();
+        s.conn
+            .execute_batch(
+                "INSERT INTO ediff_reviews VALUES
+            ('keep','safe','r','waiting',NULL,'pending',1),
+            ('remove','safe','r',zeroblob(2097152),NULL,'accepted',1)",
+            )
+            .unwrap();
+        s.wal_truncate().unwrap();
+        let before = std::fs::metadata(&db).unwrap().len();
+        let m = s.prune_and_vacuum(1, 100, false).unwrap();
+        assert_eq!(m.pruned_reviews, 1);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT review_id FROM ediff_reviews", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        assert!(std::fs::metadata(&db).unwrap().len() < before / 2);
+        assert!(m.wal_checkpointed);
+        assert!(s.prune_and_vacuum(i64::MAX, 100, false).is_err());
+        assert!(s.prune_and_vacuum(0, -1, false).is_err());
     }
 
     #[test]

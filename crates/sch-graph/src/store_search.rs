@@ -35,25 +35,62 @@ fn rank(a: &Scored, b: &Scored) -> Ordering {
         .then_with(|| a.id.cmp(&b.id))
 }
 
+/// Retain a small multiple of the requested page, not all matches or their bodies.
+/// Selection every two pages is linear in the number of matches on broad queries.
+pub(super) struct RankedPage {
+    hits: Vec<Scored>,
+    total: usize,
+    limit: usize,
+}
+
+impl RankedPage {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            hits: Vec::new(),
+            total: 0,
+            limit,
+        }
+    }
+
+    pub(super) fn push(&mut self, id: i64, name: &str, weight: f64, score: u32) {
+        self.total += 1;
+        if self.limit == 0 {
+            return;
+        }
+        self.hits.push(Scored {
+            score,
+            weight,
+            name: name.to_owned(),
+            id,
+        });
+        if self.hits.len() == self.limit.saturating_mul(2) {
+            self.hits.select_nth_unstable_by(self.limit, rank);
+            self.hits.truncate(self.limit);
+        }
+    }
+
+    pub(super) fn ids(mut self) -> Vec<i64> {
+        self.hits.sort_unstable_by(rank);
+        self.hits
+            .into_iter()
+            .take(self.limit)
+            .map(|h| h.id)
+            .collect()
+    }
+}
+
 /// Same ranking as `GraphEngine::search_symbols_in_snapshot`, read from one SQLite snapshot.
 pub fn search_symbols_in_store(store: &Store, query: &str, limit: usize) -> Result<SymbolSearch> {
     let probe = NameProbe::new(query);
     let ((hits, total, file_revs), stale) = store.with_read_snapshot(|s| {
-        let mut scored: Vec<Scored> = Vec::new();
+        let mut page = RankedPage::new(limit);
         s.for_each_symbol_text(|row| {
             if let Some(score) = probe.score(row.name, row.fqname, row.signature) {
-                scored.push(Scored {
-                    score,
-                    weight: row.deprioritize_weight,
-                    name: row.name.to_owned(),
-                    id: row.id,
-                });
+                page.push(row.id, row.name, row.deprioritize_weight, score);
             }
         })?;
-        let total = scored.len();
-        scored.sort_by(rank);
-        scored.truncate(limit);
-        let ids: Vec<i64> = scored.iter().map(|h| h.id).collect();
+        let total = page.total;
+        let ids = page.ids();
         let hits = s.symbols_by_ids(&ids)?;
         let mut file_ids: Vec<i64> = hits.iter().map(|h| h.file_id).collect();
         file_ids.sort_unstable();
@@ -169,6 +206,33 @@ mod tests {
             store.replace_file_symbols(fid, path, &records).unwrap();
         }
         store
+    }
+
+    #[test]
+    fn broad_matches_retain_only_two_pages_while_counting_every_candidate() {
+        // allium:RankedSymbolSearch
+        let mut page = RankedPage::new(5);
+        for id in 1..=20000 {
+            page.push(id, "parse", 1.0, if id == 20000 { 1000 } else { 100 });
+            assert!(page.hits.len() <= 10);
+        }
+        assert_eq!(page.total, 20000);
+        assert_eq!(page.ids(), [20000, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn exact_path_query_distinguishes_a_function_from_a_capitalized_type() {
+        // allium:RankedSymbolSearch
+        let store = corpus();
+        let query = "src/b.rs::Args";
+        let page = search_symbols_in_store(&store, query, 1).unwrap();
+        assert_eq!(page.hits[0].name, "Args");
+        assert!(page.total >= 2);
+        let empty = search_symbols_in_store(&store, query, 0).unwrap();
+        assert!(empty.hits.is_empty());
+        assert_eq!(empty.total, page.total);
+        let eng = GraphEngine::from_store(&store).unwrap();
+        assert_eq!(eng.search_symbols_in_snapshot(query, 1)[0].name, "Args");
     }
 
     #[test]

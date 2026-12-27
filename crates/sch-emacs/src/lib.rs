@@ -58,9 +58,13 @@ pub struct EdiffDecision {
     pub review_id: String,
     pub status: String, // approved | modified | rejected
     pub final_content: Option<String>,
+    /// A decision can be received even if its database update failed.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<String>,
 }
 
-type OutboundChannel = (u64, mpsc::UnboundedSender<String>);
+const OUTBOUND_CAPACITY: usize = 64;
+type OutboundChannel = (u64, mpsc::Sender<String>);
 
 pub struct EmacsBridge {
     enabled: bool,
@@ -186,7 +190,7 @@ impl EmacsBridge {
         let conn_id = self
             .next_conn_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(OUTBOUND_CAPACITY);
         let mut registered = false;
 
         let writer_task = tokio::spawn(async move {
@@ -266,19 +270,26 @@ impl EmacsBridge {
                 self.emit_event("emacs: cleared pinned contexts");
             }
             "ediff/decision" => {
-                if let Ok(decision) = serde_json::from_value::<EdiffDecision>(params) {
+                if let Ok(mut decision) = serde_json::from_value::<EdiffDecision>(params) {
                     self.emit_event(format!(
                         "ediff: review {} -> {}",
                         decision.review_id, decision.status
                     ));
                     if let Some(ref db_path) = self.db_path
-                        && let Ok(store) = Store::open(db_path)
+                        && let Err(error) = Store::open(db_path).and_then(|store| {
+                            store.update_ediff_review(
+                                &decision.review_id,
+                                &decision.status,
+                                decision.final_content.as_deref(),
+                            )
+                        })
                     {
-                        let _ = store.update_ediff_review(
-                            &decision.review_id,
-                            &decision.status,
-                            decision.final_content.as_deref(),
-                        );
+                        tracing::warn!(review_id = %decision.review_id, %error, "could not persist Ediff decision");
+                        self.emit_event(format!(
+                            "ediff: review {} was not saved",
+                            decision.review_id
+                        ));
+                        decision.persistence_error = Some(error.to_string());
                     }
                     if let Some(tx) = self
                         .pending_reviews
@@ -303,7 +314,14 @@ impl EmacsBridge {
                 "method": method,
                 "params": params
             }))?;
-            tx.send(payload)?;
+            tx.try_send(payload).map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    anyhow::anyhow!("Emacs IPC queue full: editor is not keeping up")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    anyhow::anyhow!("Emacs IPC writer disconnected")
+                }
+            })?;
             return Ok(true);
         }
         Ok(false)
@@ -374,6 +392,11 @@ impl EmacsBridge {
         anyhow::bail!("emacs not connected: start scheherazade-mode in Emacs")
     }
 
+    /// Stop waiting without discarding the persistent review: Emacs may decide later.
+    pub async fn release_ediff_waiter(&self, review_id: &str) {
+        self.pending_reviews.lock().await.remove(review_id);
+    }
+
     pub async fn request_ediff_review(
         &self,
         review_id: String,
@@ -397,7 +420,7 @@ impl EmacsBridge {
             )
             .await;
         if !matches!(sent, Ok(true)) {
-            self.pending_reviews.lock().await.remove(&review_id);
+            self.release_ediff_waiter(&review_id).await;
             sent?;
             anyhow::bail!("emacs not connected: cannot deliver ediff review");
         }
@@ -542,6 +565,147 @@ pub fn default_socket_path(project_root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use tokio::net::UnixStream;
+
+    async fn stalled_editor(bridge: &Arc<EmacsBridge>) -> tokio::io::DuplexStream {
+        let (mut client, server) = tokio::io::duplex(128);
+        let (reader, writer) = tokio::io::split(server);
+        let mut events = bridge.subscribe_events();
+        tokio::spawn(bridge.clone().serve_ipc_stream(reader, writer));
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"context/clear_pins\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn stalled_editor_rejects_excess_requests_without_leaking_waiters() {
+        let bridge = Arc::new(EmacsBridge::new(PathBuf::new()));
+        let _client = stalled_editor(&bridge).await;
+        let large = "x".repeat(256);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            for _ in 0..128 {
+                if bridge
+                    .send_rpc("emacs/open", json!({"file":large}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let err = bridge
+                .request_ediff_review("busy".into(), "a", "b")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("queue full"), "{err}");
+            assert!(bridge.pending_reviews.lock().await.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ediff_decision_reports_a_failed_write_and_accepts_a_later_retry() {
+        // allium:BoundedEditorRequests
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .create_ediff_review(&sch_core::EdiffReview {
+                review_id: "held".into(),
+                file_path: "x.rs".into(),
+                base_rev: "r".into(),
+                proposed_content: "proposal".into(),
+                final_content: None,
+                status: "pending".into(),
+                created_at: Store::now_unix(),
+            })
+            .unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_review BEFORE UPDATE ON ediff_reviews
+             BEGIN SELECT RAISE(ABORT,'cannot persist'); END;",
+            )
+            .unwrap();
+        let bridge = Arc::new(EmacsBridge::with_db(PathBuf::new(), Some(db)));
+        let _client = stalled_editor(&bridge).await;
+        let rx = bridge
+            .request_ediff_review("held".into(), "a", "b")
+            .await
+            .unwrap();
+        let notification =
+            json!({"method":"ediff/decision","params":{"review_id":"held","status":"approved"}});
+        bridge.handle_incoming_rpc(notification.clone()).await;
+        let reported = json!(rx.await.unwrap());
+        assert_eq!(reported["status"], "approved");
+        assert!(
+            reported["persistence_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("cannot persist")),
+            "{reported}"
+        );
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER fail_review")
+            .unwrap();
+        bridge.handle_incoming_rpc(notification).await;
+        let status: String = store
+            .connection()
+            .query_row(
+                "SELECT status FROM ediff_reviews WHERE review_id='held'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "approved");
+    }
+
+    #[tokio::test]
+    async fn released_ediff_waiter_still_persists_late_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .create_ediff_review(&sch_core::EdiffReview {
+                review_id: "late".into(),
+                file_path: "a.rs".into(),
+                base_rev: "rev".into(),
+                proposed_content: "proposal".into(),
+                final_content: None,
+                status: "pending".into(),
+                created_at: Store::now_unix(),
+            })
+            .unwrap();
+        let bridge = Arc::new(EmacsBridge::with_db(PathBuf::new(), Some(db)));
+        let _client = stalled_editor(&bridge).await;
+        let rx = bridge
+            .request_ediff_review("late".into(), "a.rs", "b.rs")
+            .await
+            .unwrap();
+        drop(rx);
+        bridge.release_ediff_waiter("late").await;
+        assert!(bridge.pending_reviews.lock().await.is_empty());
+        bridge
+            .handle_incoming_rpc(json!({
+                "method":"ediff/decision",
+                "params":{"review_id":"late","status":"modified","final_content":"accepted"}
+            }))
+            .await;
+        let row: (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT status, final_content FROM ediff_reviews WHERE review_id='late'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("modified".into(), "accepted".into()));
+    }
 
     #[tokio::test]
     async fn bidirectional_unix_socket_receives_context_and_ediff_decision() {

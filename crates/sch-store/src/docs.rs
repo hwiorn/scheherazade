@@ -320,18 +320,23 @@ fn snippet_at(line: &str, pos: usize) -> String {
     truncate_chars(&line[from..], SNIPPET_CHARS - 3)
 }
 
-/// The line of `text` with the most distinct query terms, as `(index, line)`; the first line when
-/// no line contains a term.
-fn best_line<'a>(text: &'a str, terms: &[String]) -> (usize, &'a str) {
-    let mut best = (0usize, 0usize);
+/// Prefer coverage, then an intact identifier or phrase, then the earliest line.
+fn best_line<'a>(text: &'a str, terms: &[String], literal: &str) -> (usize, &'a str) {
+    let mut best = (0, "");
+    let mut score = (0, false);
     for (i, line) in text.lines().enumerate() {
         let lower = line.to_lowercase();
         let n = terms.iter().filter(|t| lower.contains(t.as_str())).count();
-        if n > best.1 {
-            best = (i, n);
+        let candidate = (n, lower.contains(literal));
+        if i == 0 || candidate > score {
+            best = (i, line);
+            score = candidate;
+            if candidate == (terms.len(), true) {
+                break;
+            }
         }
     }
-    (best.0, text.lines().nth(best.0).unwrap_or(""))
+    best
 }
 
 fn rebuild_wait() -> Duration {
@@ -381,6 +386,7 @@ impl Store {
         let Some(expr) = fts_match_query(query, 1, Some(2)) else {
             return Ok(Vec::new());
         };
+        let literal = query.trim().to_lowercase();
         let terms = query_terms(query, 1);
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, f.path, s.title, s.heading_path, s.line_start, s.line_end, s.contiguous,
@@ -396,7 +402,7 @@ impl Store {
             let text: String = r.get(7)?;
             let line_start = r.get::<_, i64>(4)? as u32;
             let contiguous = r.get::<_, i64>(6)? != 0;
-            let (idx, line) = best_line(&text, &terms);
+            let (idx, line) = best_line(&text, &terms, &literal);
             Ok(DocSectionHit {
                 section_id: r.get(0)?,
                 file_path: r.get(1)?,
@@ -1110,6 +1116,24 @@ mod tests {
             .map(|h| (h.file_path.as_str(), h.line_no))
             .collect();
         assert_eq!(rows, [("a.md", 2), ("z.md", 2)]);
+    }
+
+    #[test]
+    fn literal_hit_line_beats_split_tokens_only_on_equal_coverage() {
+        // allium:LiteralHitLine
+        let mut s = store();
+        put_doc(
+            &mut s,
+            "a.md",
+            "# Guide\nrefund payment\nNotes\nREFUND_PAYMENT\nrefund_payment\n",
+        );
+        let hits = s.search_doc_sections("refund_payment", 5).unwrap();
+        assert_eq!(hits[0].hit_line, 4);
+        assert_eq!(hits[0].snippet, "REFUND_PAYMENT");
+        assert_eq!(
+            s.search_doc_sections("refund payment", 5).unwrap()[0].hit_line,
+            2
+        );
     }
 
     #[test]

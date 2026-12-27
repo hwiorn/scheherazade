@@ -52,8 +52,12 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Disable Emacs IPC and editor-only tools in the MCP server and dashboard
+    /// Enable Emacs IPC and editor integration in the MCP server or dashboard
     #[arg(long, global = true)]
+    emacs: bool,
+
+    /// Compatibility flag for clients that explicitly disabled Emacs
+    #[arg(long, global = true, hide = true, conflicts_with = "emacs")]
     no_emacs: bool,
 
     #[command(subcommand)]
@@ -118,11 +122,15 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         max_lines: usize,
     },
-    /// Prune expired session/review/telemetry records and vacuum SQLite DB
+    /// Inspect or prune old reviews and excess session and telemetry records
     Prune {
-        #[arg(long, default_value_t = 7)]
+        /// Report space usage and eligible counts without deleting or vacuuming
+        #[arg(long)]
+        dry_run: bool,
+        /// Retain completed reviews for this many days; pending reviews are kept
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(i64).range(1..))]
         retention_days: i64,
-        #[arg(long, default_value_t = 5000)]
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(i64).range(1..))]
         max_telemetry: i64,
         #[arg(long)]
         full_vacuum: bool,
@@ -271,7 +279,8 @@ async fn main() -> Result<()> {
         .project
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut config = Config::for_project(&project_root);
-    config.no_emacs |= cli.no_emacs;
+    config.emacs_enabled =
+        cli.emacs && !std::env::var("SCHEHERAZADE_NO_EMACS").is_ok_and(|v| v == "1");
 
     match cli.command {
         Commands::Coverage { action } => {
@@ -327,24 +336,44 @@ async fn main() -> Result<()> {
             scip,
             no_scip_guard,
         } => {
+            let Some(lock) = sch_core::try_acquire_named_lock("sync", &config.db_path)? else {
+                // A writer might still be creating the schema. Never open for writing or
+                // wait for it just to report optional stats alongside the busy marker.
+                let stats = if config.db_path.exists() {
+                    Store::open_readonly(&config.db_path)
+                        .and_then(|store| {
+                            store.connection().busy_timeout(std::time::Duration::ZERO)?;
+                            store.with_read_snapshot(Store::get_stats)
+                        })
+                        .map(|(stats, _)| stats)
+                        .map_err(|e| tracing::warn!("index busy; stats unavailable: {e:#}"))
+                        .ok()
+                } else {
+                    None
+                };
+                let out = json!({"freshness": indexer::sync_busy(), "stats": stats});
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            };
             report_rebuild_progress_on_stderr();
             let mut store = Store::open(&config.db_path)?;
             let drop_scip = scip::check_scip_guard(&store, &scip, no_scip_guard)?;
-            let freshness = if allow_mass_delete {
-                indexer::sync_index_allow_mass_delete(&config, &mut store)?
-            } else {
-                indexer::sync_index_force(&config, &mut store)?
-            };
-            if drop_scip {
-                scip::drop_scip_and_rebuild(&mut store)?;
+            let freshness =
+                indexer::sync_index_locked(&config, &mut store, allow_mass_delete, &lock)?;
+            let mut scip_stats = None;
+            if !freshness.stale {
+                if drop_scip {
+                    scip::drop_scip_and_rebuild(&mut store)?;
+                }
+                if !scip.is_empty() {
+                    scip_stats = Some(scip::apply_scip_overlay(&mut store, &scip)?);
+                }
             }
-            let scip_stats = if !scip.is_empty() {
-                Some(scip::apply_scip_overlay(&mut store, &scip)?)
-            } else {
-                None
-            };
             let stats = store.get_stats()?;
-            let _ = store.wal_heal()?;
+            if !freshness.stale {
+                store.wal_heal()?;
+            }
+            drop(lock);
             let out = if let Some(scip_overlay) = scip_stats {
                 json!({ "freshness": freshness, "stats": stats, "scip": scip_overlay })
             } else {
@@ -614,7 +643,7 @@ async fn main() -> Result<()> {
             let _ = indexer::sync_index(&config, &mut store)?;
             drop(store);
             let sock = default_socket_path(&config.project_root);
-            let bridge = Arc::new(EmacsBridge::new(sock).enabled(!config.no_emacs));
+            let bridge = Arc::new(EmacsBridge::new(sock).enabled(config.emacs_enabled));
             if let Err(err) = bridge.clone().start_ipc_listener().await {
                 tracing::warn!("Emacs IPC unavailable: {err}");
             }
@@ -643,17 +672,25 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Prune {
+            dry_run,
             retention_days,
             max_telemetry,
             full_vacuum,
         } => {
-            let mut store = Store::open(&config.db_path)?;
-            let report = store.prune_and_vacuum(retention_days, max_telemetry, full_vacuum)?;
-            let stats = store.get_stats()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "maintenance": report, "stats": stats }))?
-            );
+            let mut store = if dry_run {
+                Store::open_readonly(&config.db_path)?
+            } else {
+                Store::open(&config.db_path)?
+            };
+            let before = store.maintenance_status(retention_days, max_telemetry)?;
+            let response = if dry_run {
+                json!({"dry_run":true,"before":before})
+            } else {
+                let report = store.prune_and_vacuum(retention_days, max_telemetry, full_vacuum)?;
+                let after = store.maintenance_status(retention_days, max_telemetry)?;
+                json!({"dry_run":false,"before":before,"maintenance":report,"after":after,"stats":store.get_stats()?})
+            };
+            println!("{}", serde_json::to_string_pretty(&response)?);
         }
         Commands::LspGateway {
             lang,

@@ -33,7 +33,40 @@ system Scheherazade {
     "Queries honor include_seen session deduplication, byte/token budget caps with automatic range degradation, and return freshness metadata (stale, stale_files)."
 
   invariant EditorIndependence:
-    "CLI and MCP work without Emacs. --no-emacs or SCHEHERAZADE_NO_EMACS=1 disables editor IPC, client launches and editor-only tools, options and routes, even under full. The default keeps optional integration."
+    "Emacs integration is disabled by default for every profile. Enable only with --emacs. The legacy --no-emacs remains supported and conflicts with --emacs; SCHEHERAZADE_NO_EMACS=1 is a hard disable. Never start the socket or expose editor-only actions while off. The Emacs dashboard command opts in explicitly."
+
+  invariant StoreHealth:
+    "Long-lived servers bound automatically accumulated session and telemetry records by amortized batches. Maintenance reports data, free pages and WAL separately, can preview without writing, rejects invalid limits, and preserves source, indexed contents and pending Ediff decisions."
+
+  invariant WorktreeIsolation:
+    "Canonical project roots isolate worktree watchers, sockets and SQLite indexes. Index writers on one worktree share a lock across temporary directories. A busy or incomplete sync must not apply stale overlays or run post-sync maintenance. A scan containing additions and deletions together removes only the missing old paths; a renamed file and its search entries must be visible after the first successful scan. Small batches of known paths should read only their file records. Unknown directory paths still require full deletion protection."
+
+  invariant ConcurrentReadsAndWrites:
+    "MCP edits based on one revision must not both overwrite a file. A competing save detected before publish rejects the older edit. A published edit is acknowledged even when re-indexing must be retried. Refresh the edited path without consuming unrelated changes on a healthy index. Reindex deferral is about the published revision, not other pending edits. A briefly busy index writer permits a single bounded refresh retry without holding the MCP store or repeating publication. Keep project freshness separate and refresh graph communities without requiring a watcher. A busy SQLite writer must not turn optional receipt logging into a multi-second read stall."
+
+  invariant StableFileSnapshots:
+    "An unexpected empty file after a non-empty version requires confirmation of the same empty file on a later scan; an unrelated retry is not confirmation. If the file changes during extraction, keep the prior snapshot and retry. Single-file symbol overviews must label a changed on-disk version pending even before the watcher has delivered a notification."
+
+  invariant RankedSymbolSearch:
+    "Prefer the exact case of a path::symbol over case-insensitive qualified alternatives. Keep exact totals and deterministic ordering with only a bounded multiple of the requested page in candidate storage."
+
+  invariant LocateLifetime:
+    "Expansion handles belong to the latest locate result. A shorter or empty result discards obsolete locations."
+
+  invariant BoundedEditorRequests:
+    "Editors that stop reading must not grow an unbounded outbound queue. An Ediff waiter released without a decision must not retain a callback or prevent durable delivery of a later decision. A decision received but not persisted must carry a persistence error to the waiting client."
+
+  invariant ReceiptBatching:
+    "Long-lived MCP savings writes occur in bounded batches of at most 64. Local status reflects pending savings, orderly shutdown flushes them, and pruning still works if a batch crosses a retention boundary. A busy writer or process crash may lose optional receipts, never index updates."
+
+  invariant HotReadStability:
+    "An internal read receipt or savings statistic cannot evict an unchanged graph or cached document page. Real same-connection or peer index changes still invalidate on the next fresh read."
+
+  invariant WatcherPressure:
+    "A file notification burst cannot create an unbounded queue. Continuous writes must not postpone the next flush indefinitely or defeat an active retry backoff. A small scoped lock collision uses the quick retry window; ordinary racing saves do not consume the watcher failure budget. A failed extraction, interrupted scan or refused deletion is retried, not acknowledged as clean by unrelated scoped work. Lost events and changed ignore rules must withdraw watcher-only trust on non-recursive backends; shutdown cannot be lost."
+
+  invariant LanguageDocumentLifetime:
+    "A live LSP backend retains only a bounded working set of open documents. Close evicted documents, reopen them upon use, and never retain unused callback waiters after completion or timeout."
 
   invariant OfflineGraph:
     "visualize -o PATH exports an interactive, bounded, standalone graph from a consistent snapshot, without launching a server or overwriting an existing file. Only graph metadata, not source bodies, is embedded."

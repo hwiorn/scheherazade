@@ -16,7 +16,7 @@ fn call(name: &str, args: Value, client: Option<&str>) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_scheherazade"))
         .arg("--project")
         .arg(root.path())
-        .arg("mcp")
+        .args(["mcp", "--emacs"])
         .env_remove("SCHEHERAZADE_NO_EMACS")
         .env("SCHEHERAZADE_TOOL_PROFILE", "full")
         .env("SCHEHERAZADE_NO_WATCH", "1")

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn run_without_emacs(flag: bool) {
+fn run_without_emacs(flags: &[&str], env_override: bool) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("lib.rs"), "fn hello() {}\n").unwrap();
     std::fs::write(root.path().join("a.md"), "# École\nDocumentation\n").unwrap();
@@ -17,11 +17,8 @@ fn run_without_emacs(flag: bool) {
         .env("TEMP", root.path())
         .env("SCHEHERAZADE_NO_WATCH", "1")
         .env("SCHEHERAZADE_TOOL_PROFILE", "full");
-    if flag {
-        command
-            .arg("--no-emacs")
-            .env_remove("SCHEHERAZADE_NO_EMACS");
-    } else {
+    command.args(flags).env_remove("SCHEHERAZADE_NO_EMACS");
+    if env_override {
         command.env("SCHEHERAZADE_NO_EMACS", "1");
     }
     let mut child = command
@@ -92,13 +89,32 @@ fn run_without_emacs(flag: bool) {
 }
 
 #[test]
+fn full_profile_is_editor_independent_by_default() {
+    // allium:EditorIndependence
+    run_without_emacs(&[], false);
+}
+
+#[test]
+fn opposite_editor_flags_conflict_and_the_emacs_client_opts_in() {
+    let result = Command::new(env!("CARGO_BIN_EXE_scheherazade"))
+        .args(["mcp", "--emacs", "--no-emacs"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot be used with"));
+    let elisp = include_str!("../../../elisp/scheherazade.el");
+    assert!(elisp.contains(r#":command (list bin "--project" root "dashboard" "--emacs")"#));
+}
+
+#[test]
 fn no_emacs_flag_keeps_navigation_and_rendering() {
-    run_without_emacs(true);
+    run_without_emacs(&["--no-emacs"], false);
 }
 
 #[test]
 fn no_emacs_environment_hides_editor_only_tools_and_options() {
-    run_without_emacs(false);
+    run_without_emacs(&[], true);
+    run_without_emacs(&["--emacs"], true);
 }
 
 #[test]

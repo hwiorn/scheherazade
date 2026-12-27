@@ -38,11 +38,11 @@ impl<'q> NameProbe<'q> {
     }
 
     /// Tiered relevance of a symbol with these fields, or `None` when it does not match at all:
-    /// exact name 1000, same name ignoring case and separators 800, qualified (`Type::name`,
+    /// exact name or fully qualified name 1000, same name ignoring case and separators 800, qualified (`Type::name`,
     /// `path::name`) 500, name prefix 100, all query words among the name's words 10,
     /// substring of the name 2, substring of the signature or fqname 1.
     pub(crate) fn score(&self, name: &str, fqname: &str, signature: &str) -> Option<u32> {
-        if name == self.query {
+        if name == self.query || (self.qualified && fqname == self.query) {
             return Some(SCORE_EXACT);
         }
         if self.ascii && name.is_ascii() && fqname.is_ascii() && signature.is_ascii() {
@@ -63,14 +63,8 @@ impl<'q> NameProbe<'q> {
         {
             return Some(SCORE_NORMALIZED);
         }
-        if self.qualified {
-            let fq = fqname.to_ascii_lowercase();
-            if fq == self.lower
-                || fq.ends_with(&format!("::{}", self.lower))
-                || fq.ends_with(&format!(".{}", self.lower))
-            {
-                return Some(SCORE_QUALIFIED);
-            }
+        if self.qualified && qualified_suffix(fqname.as_bytes(), q) {
+            return Some(SCORE_QUALIFIED);
         }
         if name_b.len() >= q.len() && name_b[..q.len()].eq_ignore_ascii_case(q) {
             return Some(SCORE_PREFIX);
@@ -96,6 +90,9 @@ impl<'q> NameProbe<'q> {
     }
 
     pub(crate) fn score_general(&self, name: &str, fqname: &str, signature: &str) -> Option<u32> {
+        if self.qualified && fqname == self.query {
+            return Some(SCORE_EXACT);
+        }
         let q = &self.lower;
         let name_lower = name.to_lowercase();
         if !self.squashed.is_empty() && self.squashed == squash(name) {
@@ -103,7 +100,7 @@ impl<'q> NameProbe<'q> {
         }
         if self.qualified {
             let fq = fqname.to_lowercase();
-            if fq == *q || fq.ends_with(&format!("::{q}")) || fq.ends_with(&format!(".{q}")) {
+            if qualified_suffix(fq.as_bytes(), q.as_bytes()) {
                 return Some(SCORE_QUALIFIED);
             }
         }
@@ -123,6 +120,17 @@ impl<'q> NameProbe<'q> {
             || fqname.to_lowercase().contains(q.as_str()))
         .then_some(SCORE_OTHER_SUBSTRING)
     }
+}
+
+/// Compare qualified suffixes without constructing two formatted strings per row.
+/// Non-ASCII callers supply both operands already lowercased.
+fn qualified_suffix(fq: &[u8], q: &[u8]) -> bool {
+    let Some(pos) = fq.len().checked_sub(q.len()) else {
+        return false;
+    };
+    let (prefix, suffix) = fq.split_at(pos);
+    (prefix.is_empty() || prefix.ends_with(b"::") || prefix.ends_with(b"."))
+        && suffix.eq_ignore_ascii_case(q)
 }
 
 /// ASCII case-insensitive substring test; `needle` is already lowercase.
@@ -149,7 +157,10 @@ mod tests {
 
     /// The scoring as it stood before the probe existed: allocates per symbol, trivially correct.
     fn reference(query: &str, sym: &SymbolRecord) -> Option<u32> {
-        if sym.name == query {
+        if sym.name == query
+            || ((query.contains("::") || query.contains('.') || query.contains('/'))
+                && sym.fqname == query)
+        {
             return Some(SCORE_EXACT);
         }
         let q = query.to_lowercase();

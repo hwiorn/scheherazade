@@ -21,7 +21,7 @@ fn seeded(root: &Path) -> Config {
     let mut cfg = Config::for_project(root);
     cfg.mason_root = root.join("mason");
     cfg.tool_profile = ToolProfile::Full;
-    cfg.no_emacs = false;
+    cfg.emacs_enabled = true;
     let mut store = Store::open(&cfg.db_path).unwrap();
     sync_index_force(&cfg, &mut store).unwrap();
     store

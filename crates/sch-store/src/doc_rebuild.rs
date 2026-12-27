@@ -744,6 +744,8 @@ impl super::Store {
             conn,
             rebuild: Some(handle_for(path)),
             line_cache: Default::default(),
+            bookkeeping_changes: Default::default(),
+            pending_savings: None,
         };
         store.configure_pragmas()?;
         store.migrate()?;

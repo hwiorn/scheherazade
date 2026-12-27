@@ -281,27 +281,16 @@ impl GraphEngine {
             return Vec::new();
         }
         let probe = name_match::NameProbe::new(query);
-        let mut hits: Vec<(u32, SymbolRecord)> = self
-            .symbols
-            .values()
-            .filter_map(|s| {
-                probe
-                    .score(&s.name, &s.fqname, &s.signature)
-                    .map(|score| (score, s.clone()))
-            })
-            .collect();
-        hits.sort_by(|(sa, a), (sb, b)| {
-            sb.cmp(sa)
-                .then_with(|| {
-                    b.deprioritize_weight
-                        .partial_cmp(&a.deprioritize_weight)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        hits.truncate(limit);
-        hits.into_iter().map(|(_, s)| s).collect()
+        let mut page = store_search::RankedPage::new(limit);
+        for sym in self.symbols.values() {
+            if let Some(score) = probe.score(&sym.name, &sym.fqname, &sym.signature) {
+                page.push(sym.id, &sym.name, sym.deprioritize_weight, score);
+            }
+        }
+        page.ids()
+            .into_iter()
+            .map(|id| self.symbols[&id].clone())
+            .collect()
     }
 
     /// The symbol whose name is closest to `query` by edit distance, for a "did you mean" hint

@@ -824,7 +824,7 @@ When FORCE is nil, skips redundant identical payloads."
           (make-process
            :name "scheherazade-dashboard"
            :buffer buf
-           :command (list bin "--project" root "dashboard")
+           :command (list bin "--project" root "dashboard" "--emacs")
            :filter (lambda (proc chunk)
                      (with-current-buffer (process-buffer proc)
                        (goto-char (point-max))

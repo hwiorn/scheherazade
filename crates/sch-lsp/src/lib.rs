@@ -59,6 +59,15 @@ pub fn lsp_stdio_args(binary: &Path) -> &'static [&'static str] {
     }
 }
 
+// Keep a small working set per server: open documents can pin backend analysis state.
+const MAX_OPEN_DOCUMENTS: usize = 32;
+
+struct OpenDocument {
+    uri: String,
+    version: i32,
+    hash: String,
+}
+
 struct ActiveLsp {
     binary: PathBuf,
     child: Child,
@@ -66,7 +75,7 @@ struct ActiveLsp {
     stdout: BufReader<ChildStdout>,
     next_id: i64,
     last_used: Instant,
-    opened_docs: HashMap<String, (i32, String)>, // uri -> (version, blake3)
+    opened_docs: Vec<OpenDocument>, // least recently used first
 }
 
 impl ActiveLsp {
@@ -92,7 +101,7 @@ impl ActiveLsp {
             stdout,
             next_id: 1,
             last_used: Instant::now(),
-            opened_docs: HashMap::new(),
+            opened_docs: Vec::new(),
         };
 
         let root_uri = path_to_file_uri(workspace_root);
@@ -202,22 +211,31 @@ impl ActiveLsp {
         let text = std::fs::read_to_string(abs_file)
             .with_context(|| format!("failed to read {} for LSP sync", abs_file.display()))?;
         let hash = sch_core::compute_blake3(text.as_bytes());
-        if let Some(&(ver, ref old_hash)) = self.opened_docs.get(&uri) {
-            if *old_hash == hash {
-                return Ok(uri);
+        if let Some(index) = self.opened_docs.iter().position(|doc| doc.uri == uri) {
+            let doc = &self.opened_docs[index];
+            if doc.hash != hash {
+                let next_ver = doc.version + 1;
+                self.notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": uri, "version": next_ver },
+                        "contentChanges": [{ "text": text }]
+                    }),
+                )
+                .await?;
+                self.opened_docs[index].version = next_ver;
+                self.opened_docs[index].hash = hash;
             }
-            let next_ver = ver + 1;
-            self.notify(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": { "uri": uri, "version": next_ver },
-                    "contentChanges": [{ "text": text }]
-                }),
-            )
-            .await?;
-            // Update cache only AFTER notify succeeds
-            self.opened_docs.insert(uri.clone(), (next_ver, hash));
+            self.opened_docs[index..].rotate_left(1);
         } else {
+            if self.opened_docs.len() == MAX_OPEN_DOCUMENTS {
+                self.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": self.opened_docs[0].uri } }),
+                )
+                .await?;
+                self.opened_docs.remove(0);
+            }
             self.notify(
                 "textDocument/didOpen",
                 json!({
@@ -230,7 +248,11 @@ impl ActiveLsp {
                 }),
             )
             .await?;
-            self.opened_docs.insert(uri.clone(), (1, hash));
+            self.opened_docs.push(OpenDocument {
+                uri: uri.clone(),
+                version: 1,
+                hash,
+            });
         }
         Ok(uri)
     }
@@ -480,6 +502,67 @@ mod tests {
 
         let uri = path_to_file_uri(Path::new("/tmp/my project/a#b.rs"));
         assert_eq!(uri, "file:///tmp/my%20project/a%23b.rs");
+    }
+
+    #[allow(clippy::await_holding_lock)] // serialize fixture creation and exec
+    #[tokio::test]
+    async fn open_documents_evict_lru_and_reopen_on_reuse() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let mut srv = {
+            let _spawn = test_support::spawn_guard();
+            // Answer initialization, then echo the actual notification frames.
+            let reply = encode_lsp_frame(&json!({"jsonrpc":"2.0","id":1,"result":{}}));
+            test_support::script(
+                root,
+                "echo-lsp",
+                &format!(
+                    "printf '%s' '{}'\nexec cat",
+                    String::from_utf8(reply).unwrap()
+                ),
+            );
+            ActiveLsp::spawn(root.join("echo-lsp"), root).await.unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(srv.read_message().await.unwrap()["method"], "initialize");
+            assert_eq!(srv.read_message().await.unwrap()["method"], "initialized");
+            let file = |i| root.join(format!("{i}.rs"));
+            for i in 0..=MAX_OPEN_DOCUMENTS {
+                std::fs::write(file(i), "").unwrap();
+            }
+            for i in 0..MAX_OPEN_DOCUMENTS {
+                srv.ensure_doc_open("rust", &file(i)).await.unwrap();
+                assert_eq!(
+                    srv.read_message().await.unwrap()["method"],
+                    "textDocument/didOpen"
+                );
+            }
+            srv.ensure_doc_open("rust", &file(0)).await.unwrap();
+            for (new, old) in [(MAX_OPEN_DOCUMENTS, 1), (1, 2)] {
+                srv.ensure_doc_open("rust", &file(new)).await.unwrap();
+                assert_eq!(srv.opened_docs.len(), MAX_OPEN_DOCUMENTS);
+                let close = srv.read_message().await.unwrap();
+                assert_eq!(close["method"], "textDocument/didClose");
+                assert_eq!(
+                    close["params"]["textDocument"]["uri"],
+                    path_to_file_uri(&file(old))
+                );
+                let open = srv.read_message().await.unwrap();
+                assert_eq!(open["method"], "textDocument/didOpen");
+                assert_eq!(
+                    open["params"]["textDocument"]["uri"],
+                    path_to_file_uri(&file(new))
+                );
+                assert_eq!(open["params"]["textDocument"]["version"], 1);
+            }
+            std::fs::write(file(0), "fn main() {}").unwrap();
+            srv.ensure_doc_open("rust", &file(0)).await.unwrap();
+            let change = srv.read_message().await.unwrap();
+            assert_eq!(change["method"], "textDocument/didChange");
+            assert_eq!(change["params"]["textDocument"]["version"], 2);
+        })
+        .await
+        .unwrap();
     }
 
     fn pool_with_fake_lua_server(

@@ -16,6 +16,9 @@ system SchehrazadeDocSearch {
   invariant SectionCaseParity:
     "Section title and path matching lowercases candidate and query with the same Unicode rules. File suffix scope, literal substring semantics, exact and prefix priority, numeric ids and refusal of ties are preserved."
 
+  invariant LiteralHitLine:
+    "For equally relevant lines in one document section prefer a line containing the literal query over separate matched tokens. Preserve the highest term coverage and stable earliest line on a true tie."
+
   invariant LineFallbackParity:
     "A section search miss can still match literal substrings in document text or section paths, ordered by file and line, including short queries and literal LIKE metacharacters."
 

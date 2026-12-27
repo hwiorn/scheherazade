@@ -1,4 +1,4 @@
-use crate::indexer::{read_file_lines_range, sync_index, sync_index_force};
+use crate::indexer::{read_file_lines_range, sync_edited_file, sync_index};
 use crate::text;
 use crate::tools::{SERVER_INSTRUCTIONS, ToolSpec, catalog};
 use anyhow::{Context, Result};
@@ -69,7 +69,9 @@ impl McpServer {
         rebuild: RebuildOptions,
     ) -> Result<Arc<Self>> {
         let store = if long_lived {
-            Store::open_deferred(&config.db_path, rebuild)?
+            let mut store = Store::open_deferred(&config.db_path, rebuild)?;
+            store.enable_savings_batching();
+            store
         } else {
             Store::open(&config.db_path)?
         };
@@ -81,10 +83,10 @@ impl McpServer {
         ));
         let sock = default_socket_path(&config.project_root);
         let bridge = Arc::new(
-            EmacsBridge::with_db(sock, Some(config.db_path.clone())).enabled(!config.no_emacs),
+            EmacsBridge::with_db(sock, Some(config.db_path.clone())).enabled(config.emacs_enabled),
         );
         let mut tools = catalog(config.enable_basic_tools);
-        if config.no_emacs {
+        if !config.emacs_enabled {
             tools.retain(|tool| tool.name != "emacs");
             if let Some(properties) = tools
                 .iter_mut()
@@ -347,12 +349,29 @@ impl McpServer {
                 let file_path = args["file_path"].as_str().unwrap_or("");
                 let mut store = self.store.lock().await;
                 let mut freshness = sync_index(&self.config, &mut store)?;
-                let ((syms, rev), snap_stale) = store.with_read_snapshot(|s| {
-                    let syms = s.get_symbols_in_file(file_path)?;
-                    let rev = s.get_file(file_path)?.map(|f| f.rev).unwrap_or_default();
-                    Ok((syms, rev))
+                let ((syms, indexed), snap_stale) = store.with_read_snapshot(|s| {
+                    Ok((s.get_symbols_in_file(file_path)?, s.get_file(file_path)?))
                 })?;
                 note_snapshot_stale(&mut freshness, snap_stale);
+                // An atomic replacement can precede its notification. Check the one
+                // requested path using the stat already needed for savings accounting.
+                let mut rev = String::new();
+                let mut full_size = 0;
+                if let Some(file) = indexed {
+                    let disk = safe_resolve_path(&self.config.project_root, &file.path)
+                        .and_then(|path| sch_core::stat_file(&path));
+                    if !disk
+                        .as_ref()
+                        .is_ok_and(|st| crate::indexer::stat_matches(&file, st))
+                    {
+                        freshness.stale = true;
+                        if !freshness.stale_files.contains(&file.path) {
+                            freshness.stale_files.push(file.path);
+                        }
+                    }
+                    full_size = (file.size / 4) as i64;
+                    rev = file.rev;
+                }
                 let mut out = if syms.is_empty() {
                     format!("{file_path}: no symbols indexed (path must be project-relative)\n")
                 } else {
@@ -375,9 +394,6 @@ impl McpServer {
                     ),
                     &freshness,
                 );
-                let full_size = std::fs::metadata(self.config.project_root.join(file_path))
-                    .map(|m| m.len() as i64 / 4)
-                    .unwrap_or(0);
                 let _ =
                     store.record_savings(&self.session_id, name, full_size, estimate_tokens(&out));
                 Ok(Value::String(out))
@@ -492,6 +508,7 @@ impl McpServer {
                         }
                     }
                     let mut cache = self.locate_cache.lock().await;
+                    cache.clear();
                     let mut hits = Vec::new();
                     for (i, s) in syms.into_iter().enumerate() {
                         let handle = format!("L{}", i + 1);
@@ -685,14 +702,38 @@ impl McpServer {
                     }));
                 }
                 let new_rev = apply_atomic_edit(&abs, rev, &updated)?;
-                // Immediately force re-index so subsequent symbol edits have fresh byte offsets
-                let post_freshness = sync_index_force(&self.config, &mut store)?;
-                let indexed_after = store.get_file_rev(&sym.file_path)?;
-                let reindex_deferred = indexed_after.as_deref() != Some(new_rev.as_str())
-                    || post_freshness
-                        .stale_files
+                // Publication succeeded. A failed refresh is not a failed edit:
+                // retrying an insertion would apply the change twice.
+                let mut refresh = sync_edited_file(&self.config, &mut store, &sym.file_path);
+                if refresh.as_ref().is_ok_and(|f| {
+                    f.stale_files
                         .iter()
-                        .any(|s| s == "<indexing_in_progress>" || s.starts_with("extract_failed:"));
+                        .any(|p| p == crate::indexer::IN_PROGRESS)
+                }) {
+                    // A peer's short commit should not cost a full watcher debounce.
+                    // Release the local store and retry only the refresh, once.
+                    drop(store);
+                    tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+                    store = self.store.lock().await;
+                    refresh = sync_edited_file(&self.config, &mut store, &sym.file_path);
+                }
+                let refresh = refresh
+                    .and_then(|freshness| Ok((freshness, store.get_file_rev(&sym.file_path)?)));
+                let (post_freshness, indexed_after) = match refresh {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return Ok(json!({
+                            "ok": true, "file_path": sym.file_path, "new_rev": new_rev,
+                            "reindex_deferred": true, "reindex_error": error.to_string(),
+                            "freshness": FreshnessEnvelope {
+                                stale: true, stale_files: vec![sym.file_path.clone()],
+                                ..Default::default()
+                            }
+                        }));
+                    }
+                };
+                // Other paths may still be pending even though this edit is visible.
+                let reindex_deferred = indexed_after.as_deref() != Some(new_rev.as_str());
                 Ok(json!({
                     "ok": true,
                     "file_path": sym.file_path,
@@ -813,20 +854,29 @@ impl McpServer {
                     }
                 };
                 // The connected Emacs plugin removes the file after approval or rejection.
-                let (_, tmp_file) = proposal.keep()?;
+                let (_, tmp_file) = match proposal.keep() {
+                    Ok(kept) => kept,
+                    Err(error) => {
+                        self.bridge.release_ediff_waiter(&review_id).await;
+                        self.store
+                            .lock()
+                            .await
+                            .update_ediff_review(&review_id, "failed", None)
+                            .context(format!(
+                                "could not record failed proposal retention: {error}"
+                            ))?;
+                        return Err(error.into());
+                    }
+                };
 
                 if wait_secs > 0
                     && let Ok(Ok(dec)) =
                         tokio::time::timeout(std::time::Duration::from_secs(wait_secs), rx).await
                 {
-                    let store = self.store.lock().await;
-                    let _ = store.update_ediff_review(
-                        &dec.review_id,
-                        &dec.status,
-                        dec.final_content.as_deref(),
-                    );
+                    // The bridge persists decisions even after a caller stops waiting.
                     return Ok(json!({ "review_id": review_id, "decision": dec }));
                 }
+                self.bridge.release_ediff_waiter(&review_id).await;
                 Ok(json!({
                     "review_id": review_id,
                     "status": "pending",
@@ -1145,7 +1195,7 @@ mod tests {
         .unwrap();
         let mut cfg = Config::for_project(dir.path());
         cfg.tool_profile = profile;
-        cfg.no_emacs = false;
+        cfg.emacs_enabled = true;
         cfg.mason_root = dir.path().join("mason");
         let srv = McpServer::new(cfg).await.unwrap();
         (dir, srv)
@@ -1475,6 +1525,31 @@ mod tests {
         )
         .await;
         assert!(!all.contains("TRUNCATED"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn overview_flags_an_external_save_or_removal_even_before_a_watch_event() {
+        // allium:StableFileSnapshots
+        let (dir, srv) = fixture_server().await;
+        let path = dir.path().join("src/lib.rs");
+        let args = json!({"file_path":"src/lib.rs"});
+        let first = call_text(&srv, "get_symbols_overview", args.clone()).await;
+        assert!(first.contains("alpha"));
+        let old = std::fs::read_to_string(&path).unwrap();
+        let temp = dir.path().join("replacement");
+        std::fs::write(&temp, old.replace("alpha", "delta")).unwrap();
+        std::fs::rename(&temp, &path).unwrap();
+        let after = call_text(&srv, "get_symbols_overview", args.clone()).await;
+        assert!(
+            after.contains("delta") || after.starts_with("pending:"),
+            "{after}"
+        );
+        std::fs::remove_file(path).unwrap();
+        let removed = call_text(&srv, "get_symbols_overview", args).await;
+        assert!(
+            removed.contains("no symbols") || removed.starts_with("pending:"),
+            "{removed}"
+        );
     }
 
     #[tokio::test]
@@ -1839,6 +1914,163 @@ mod tests {
         let err = srv.dispatch_tool("edit_symbol", json!({"op":"rename","preview":true,"file_path":"src/lib.rs","line":1,"character":7,"new_name":"x"})).await.unwrap_err();
         assert!(err.to_string().contains("preview"), "{err}");
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn a_published_edit_retries_a_brief_index_lock_without_holding_the_store() {
+        // allium:ConcurrentReadsAndWrites
+        let (dir, srv) = server_with(ToolProfile::Edit).await;
+        let (id, rev) = symbol_ref(&srv, "alpha").await;
+        let peer = sch_core::try_acquire_named_lock("sync", &srv.config.db_path)
+            .unwrap()
+            .unwrap();
+        let edit = srv.dispatch_tool(
+            "edit_symbol",
+            json!({
+                "op":"insert_after", "symbol_id":id, "rev":rev, "text":"pub fn extra() {}"
+            }),
+        );
+        tokio::pin!(edit);
+        tokio::select! {
+            biased;
+            result = &mut edit => panic!("gave up before the short retry: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let path = dir.path().join("src/lib.rs");
+        let published = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(published.matches("fn extra").count(), 1);
+        assert!(srv.store.try_lock().is_ok());
+        std::fs::write(
+            dir.path().join("src/unrelated.rs"),
+            "pub fn unrelated() {}\n",
+        )
+        .unwrap();
+        drop(peer);
+        let out = edit.await.unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["reindex_deferred"], false);
+        assert_eq!(out["new_rev"], compute_rev(published.as_bytes()));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), published);
+        let mut store = srv.store.lock().await;
+        assert_eq!(
+            store.get_file_rev("src/lib.rs").unwrap().as_deref(),
+            out["new_rev"].as_str()
+        );
+        assert_eq!(
+            store.get_meta("communities_stale").unwrap().as_deref(),
+            Some("0")
+        );
+        assert!(store.get_file_rev("src/unrelated.rs").unwrap().is_none());
+        crate::indexer::sync_index_force(&srv.config, &mut store).unwrap();
+        assert!(store.get_file_rev("src/unrelated.rs").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_published_edit_does_not_wait_for_a_long_running_index_job() {
+        // allium:ConcurrentReadsAndWrites
+        let (_dir, srv) = server_with(ToolProfile::Edit).await;
+        let (id, rev) = symbol_ref(&srv, "alpha").await;
+        let _peer = sch_core::try_acquire_named_lock("sync", &srv.config.db_path)
+            .unwrap()
+            .unwrap();
+        let edit = srv.dispatch_tool(
+            "edit_symbol",
+            json!({
+                "op":"replace", "symbol_id":id, "rev":rev, "text":"pub fn alpha() -> i32 { 5 }"
+            }),
+        );
+        let out = tokio::time::timeout(std::time::Duration::from_secs(1), edit)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["reindex_deferred"], true);
+        assert_eq!(out["freshness"]["stale_files"][0], "<indexing_in_progress>");
+    }
+
+    #[tokio::test]
+    async fn a_published_edit_is_acknowledged_when_post_sync_fails() {
+        // allium:ConcurrentReadsAndWrites
+        let (dir, srv) = server_with(ToolProfile::Edit).await;
+        let (id, rev) = symbol_ref(&srv, "alpha").await;
+        srv.store
+            .lock()
+            .await
+            .connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_revision BEFORE INSERT ON files
+                 WHEN NEW.rev != (SELECT rev FROM files WHERE path=NEW.path)
+                 BEGIN SELECT RAISE(ABORT, 'cannot index the new revision'); END",
+            )
+            .unwrap();
+        let answer = srv.dispatch_tool(
+            "edit_symbol", json!({"op":"replace","symbol_id":id,"rev":rev,"text":"pub fn alpha() -> i32 { 88 }"})
+        ).await;
+        let disk = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+        assert!(disk.contains("{ 88 }"), "{disk} {answer:?}");
+        let out = answer.unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["new_rev"], compute_rev(disk.as_bytes()));
+        assert_eq!(out["reindex_deferred"], true);
+        assert!(out["reindex_error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn mcp_buffers_savings_without_invalidating_peer_snapshots_on_each_read() {
+        // allium:ReceiptBatching
+        let (_dir, srv) = fixture_server().await;
+        symbol_ref(&srv, "alpha").await;
+        let peer = Store::open_readonly(&srv.config.db_path).unwrap();
+        let version = peer.snapshot_version().unwrap();
+        for _ in 0..63 {
+            srv.dispatch_tool("get_symbols_overview", json!({"file_path":"src/lib.rs"}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(peer.snapshot_version().unwrap(), version);
+        let status = srv.dispatch_tool("index_status", json!({})).await.unwrap();
+        assert_eq!(status["savings"]["total_calls"], 63, "{status}");
+        srv.dispatch_tool("get_symbols_overview", json!({"file_path":"src/lib.rs"}))
+            .await
+            .unwrap();
+        assert_ne!(peer.snapshot_version().unwrap(), version);
+        assert_eq!(peer.get_savings().unwrap().total_calls, 64);
+        srv.dispatch_tool("get_symbols_overview", json!({"file_path":"src/lib.rs"}))
+            .await
+            .unwrap();
+        drop(srv);
+        assert_eq!(peer.get_savings().unwrap().total_calls, 65);
+    }
+
+    #[tokio::test]
+    async fn next_locate_discards_stale_handles() {
+        // allium:LocateLifetime
+        let (_dir, srv) = fixture_server().await;
+        let out = srv
+            .dispatch_tool(
+                "locate_and_expand",
+                json!({"action":"locate","query":"alpha"}),
+            )
+            .await
+            .unwrap();
+        let handle = out["handles"][0]["id"].as_str().unwrap();
+        let empty = srv
+            .dispatch_tool(
+                "locate_and_expand",
+                json!({"action":"locate","query":"absent_xyz_731"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty["handles"], json!([]));
+        let result = srv
+            .dispatch_tool("locate_and_expand", json!({"action":"expand","id":handle}))
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unknown locate handle")
+        );
     }
 
     #[tokio::test]

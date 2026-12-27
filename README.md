@@ -31,13 +31,13 @@
 
 ## Use it without an editor
 
-Emacs is optional. With the binary on your PATH, run these commands from a project root:
+Emacs integration is **off by default**. With the binary on your PATH, run these commands from a project root:
 
 ```bash
 scheherazade index
 scheherazade explore "dispatch_tool"  # substitute any symbol in your project
 scheherazade visualize -o graph.html  # open in a browser, even offline
-scheherazade dashboard --no-emacs    # live view on loopback; Ctrl+C to stop
+scheherazade dashboard               # live view on loopback; Ctrl+C to stop
 ```
 
 On a remote host, copy the exported HTML file back to your laptop. It includes symbol
@@ -50,10 +50,21 @@ the first 12 results. Esc clears the filter. You can also click any node and use
 **Copy location**. If browser clipboard access is denied, press Ctrl+C or ⌘C on
 the selected text. Clicking a node never launches an editor.
 
-For an MCP client, set the command to `scheherazade` and the arguments to
-`["mcp", "--no-emacs"]`. This disables the editor socket and Emacs-only actions even in
-the full profile. Without the flag, Emacs remains optional and its dashboard action
-appears only when connected. For an unreleased checkout, run `cargo install --locked --path crates/sch-cli` and
+For an MCP client, use the command `scheherazade` with `"args": ["mcp"]`.
+The default starts no Emacs IPC socket and exposes no editor-only actions, even
+in the full profile. To opt in:
+
+```bash
+SCHEHERAZADE_TOOL_PROFILE=full scheherazade mcp --emacs
+scheherazade dashboard --emacs
+```
+
+The dashboard editor action appears only with a connected client. The bundled
+Emacs dashboard command opts in automatically. The old `--no-emacs` flag still
+works but is redundant and cannot be combined with `--emacs`.
+`SCHEHERAZADE_NO_EMACS=1` overrides an explicit opt-in.
+
+For an unreleased checkout, run `cargo install --locked --path crates/sch-cli` and
 use that binary. The npx wrapper downloads the published version for its package tag;
 it does not build features from a development checkout.
 
@@ -162,6 +173,65 @@ Inspect `before` and `after`, the UTF-8 byte range `[byte_start, byte_end)`, and
 `rev` and `preview: false`. A stale revision or invalid syntax is rejected. Preview is
 also available for both insert operations, not for LSP rename.
 
+### Multiple worktrees and concurrent edits
+
+Use the worktree root as the current directory or pass `--project /path/to/worktree`.
+Each root has its own SQLite index, watcher scope and editor socket identity. Do not
+symlink the index directory across worktrees. To disambiguate repeated names, use
+`path/to/file.rs::symbol_name` in `find_symbol` or `explore`.
+
+**Upgrade or roll back together.** First stop the old MCP servers, dashboards,
+index jobs and other Scheherazade writers using this worktree. The previous
+release used different lock files; it cannot coordinate with this one. Do not
+delete active locks. Switch all CLI copies and the bundled Emacs Lisp together
+(the older CLI does not accept `--emacs`), then restart the clients.
+
+- Readers can see a previous snapshot during indexing. Check `pending:` or
+  `freshness.stale`; retry after the writer finishes if you require the latest version.
+  An overlapping `index` reports `<indexing_in_progress>` without applying SCIP
+  changes; `stats` can be null during initial creation.
+- Replace/insert operations stage content beside the original, then recheck the
+  revision under a shared advisory lock and rename the file. On conflict, fetch a
+  fresh symbol ID and revision before retrying. On a healthy index the post-edit
+  refresh targets the edited file, with one short retry if another writer is busy.
+  Project freshness can still report other pending changes. If `ok` is true but
+  `reindex_deferred` is true, **do not repeat the edit**: retry indexing instead.
+- This serializes cooperating writers, not arbitrary editors. A non-cooperating
+  write between the final check and rename is still possible, and an in-place
+  save can be observed mid-write. Prefer atomic saves on a local filesystem.
+  There is no cross-file transaction. An unexpected truncation of a previously
+  nonempty file keeps the last good snapshot and reports
+  `<file_write_in_progress>`. A later scan confirms a deliberately empty file.
+  If the file changes during extraction, retry indexing once the save settles.
+
+### Inspect and reclaim space
+
+Run from the target worktree. The preview requires an existing index.
+
+```bash
+scheherazade prune --dry-run
+scheherazade prune --retention-days 7 --max-telemetry 5000
+```
+
+The preview reports main DB bytes, WAL bytes, reusable page bytes and eligible
+row counts. Normal writes trim detailed savings records toward 5,000 and session
+deduplication records toward 50,000 in batches every 512 row IDs. Older savings
+roll into cumulative totals. Long-lived MCP servers batch up to 64 savings entries
+per commit to reduce WAL growth and invalidations in other processes. Local
+`index_status` includes the current batch; other clients see it after commit or
+normal shutdown. Receipts are best effort: writer contention or abrupt exit can
+drop entries. Index and file writes are not buffered with them.
+
+Explicit pruning also removes non-pending reviews older than the retention period
+(default 7 days), keeps pending reviews and the search index, and attempts a WAL
+checkpoint and incremental vacuum. Use `--full-vacuum` only during a quiet period
+with spare disk space. Active readers can postpone WAL reclamation. These are
+not hard size limits: source and document indexes scale with the corpus, each
+worktree uses separate space, and a long reader can keep the WAL growing.
+Pruning commits deletion before reclaiming space; a vacuum or checkpoint failure
+does not undo those deletions. Older binaries do not include rolled-up savings
+in their reports.
+
 ### Environment Variables
 
 | Variable | Default | Purpose |
@@ -170,7 +240,7 @@ also available for both insert operations, not for LSP rename.
 | `SCHEHERAZADE_DIR` | `.scheherazade` | Override local index dir name (must be `.scheherazade` or `.scheherazade-<suffix>`) |
 | `SCHEHERAZADE_NO_EMACS` | unset | Set to `1` to disable editor IPC, Emacs-only MCP tools/options and the dashboard editor endpoint |
 | `SCHEHERAZADE_NO_WATCH` | unset | Disable background file watcher (`1`) |
-| `SCHEHERAZADE_WATCH_DEBOUNCE_MS` | `200` | File watcher debounce window in ms |
+| `SCHEHERAZADE_WATCH_DEBOUNCE_MS` | `2000` | Watch debounce in ms (100–60000); up to two paths use at most 300 ms. Continuous changes trigger a flush after three windows unless retrying or rebuilding. |
 | `SCHEHERAZADE_INDEX_THREADS` | auto | Override parallel indexing worker count |
 | `SCHEHERAZADE_LSP_INSTALL` | unset | Enable on-demand Mason LSP installation |
 | `SCHEHERAZADE_INSTALL_TIMEOUT_SECS` | `120` | Timeout for Mason LSP installation |

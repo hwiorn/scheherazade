@@ -149,7 +149,7 @@ impl EdgeProvenance {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStat {
     pub size: u64,
     pub mtime_ns: i64,
@@ -280,9 +280,9 @@ pub struct Config {
     pub lsp_idle_timeout_secs: u64,
     pub max_response_bytes: usize,
     pub enable_basic_tools: bool,
-    /// Do not expose Emacs commands or start editor IPC.
+    /// Opt in to Emacs commands and editor IPC.
     #[serde(default)]
-    pub no_emacs: bool,
+    pub emacs_enabled: bool,
     pub deprioritize_patterns: Vec<String>,
     /// Serve the index as it is: no tree walk and no sync before a read (`explore --no-index`).
     pub frozen_index: bool,
@@ -315,7 +315,11 @@ pub fn resolve_data_dir_name(raw: Option<&str>) -> String {
 
 impl Config {
     pub fn for_project(project_root: impl AsRef<Path>) -> Self {
-        let root = project_root.as_ref().to_path_buf();
+        let supplied = project_root.as_ref();
+        let root = supplied
+            .canonicalize()
+            .or_else(|_| std::path::absolute(supplied))
+            .unwrap_or_else(|_| supplied.to_path_buf());
         let data_dir = resolve_data_dir_name(std::env::var("SCHEHERAZADE_DIR").ok().as_deref());
         let db_path = root.join(data_dir).join("index.db");
         let mason_root = default_mason_root();
@@ -326,7 +330,7 @@ impl Config {
             lsp_idle_timeout_secs: 900,    // 15 minutes default
             max_response_bytes: 32 * 1024, // 32 KiB adaptive fallback threshold
             enable_basic_tools: false,
-            no_emacs: std::env::var("SCHEHERAZADE_NO_EMACS").is_ok_and(|v| v == "1"),
+            emacs_enabled: false,
             tool_profile: ToolProfile::from_env(),
             max_code_file_bytes: env_u64("SCHEHERAZADE_MAX_CODE_FILE_BYTES")
                 .unwrap_or(DEFAULT_MAX_CODE_FILE_BYTES),
@@ -524,35 +528,65 @@ impl Drop for NamedLock {
     }
 }
 
-/// Acquire a persistent advisory exclusive lock for serializing project-wide operations (mason, edit).
-pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<NamedLock> {
+fn open_named_lock(namespace: &str, key_path: &Path) -> Result<fs::File> {
     let canon = key_path
         .canonicalize()
         .unwrap_or_else(|_| key_path.to_path_buf());
-    let key_hash = compute_rev(canon.to_string_lossy().as_bytes());
-    let lock_path = std::env::temp_dir().join(format!("sch-{namespace}-{key_hash}.lock"));
-    let lock_file = fs::OpenOptions::new()
+    let lock_path = match namespace {
+        "sync" => {
+            // The DB may not exist on the first sync. Its sibling is shared across
+            // processes even when they have private TMPDIRs.
+            if let Some(parent) = canon.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut path = canon.into_os_string();
+            path.push(".sync.lock");
+            PathBuf::from(path)
+        }
+        #[cfg(unix)]
+        "edit" => {
+            // A file lock would follow the old inode across rename. Lock the stable
+            // parent only for publication, without leaving per-file lock artifacts.
+            let parent = canon
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            return Ok(fs::File::open(parent)?);
+        }
+        #[cfg(not(unix))]
+        "edit" => {
+            // Directory descriptors cannot be locked on Windows. Bound the number
+            // of persistent locks per user and keep them out of the source tree.
+            let dir = dirs::data_local_dir()
+                .ok_or_else(|| SchError::Other("no local data directory for edit locks".into()))?
+                .join("scheherazade")
+                .join("locks");
+            fs::create_dir_all(&dir)?;
+            let hash = compute_rev(canon.to_string_lossy().as_bytes());
+            dir.join(format!("edit-{}.lock", &hash[..2]))
+        }
+        _ => {
+            let hash = compute_rev(canon.to_string_lossy().as_bytes());
+            std::env::temp_dir().join(format!("sch-{namespace}-{hash}.lock"))
+        }
+    };
+    Ok(fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&lock_path)?;
+        .open(lock_path)?)
+}
+
+/// Acquire a persistent advisory exclusive lock for serializing cooperating writers.
+pub fn acquire_named_lock(namespace: &str, key_path: &Path) -> Result<NamedLock> {
+    let lock_file = open_named_lock(namespace, key_path)?;
     lock_file.lock()?;
     Ok(NamedLock(lock_file))
 }
 
-/// Non-blocking advisory lock (`try_lock`): returns `Ok(None)` immediately if another process
-/// holds the lock so concurrent MCP/Emacs queries NEVER block waiting on an active indexer.
+/// Return immediately when another writer holds this lock.
 pub fn try_acquire_named_lock(namespace: &str, key_path: &Path) -> Result<Option<NamedLock>> {
-    let canon = key_path
-        .canonicalize()
-        .unwrap_or_else(|_| key_path.to_path_buf());
-    let key_hash = compute_rev(canon.to_string_lossy().as_bytes());
-    let lock_path = std::env::temp_dir().join(format!("sch-{namespace}-{key_hash}.lock"));
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)?;
+    let lock_file = open_named_lock(namespace, key_path)?;
     match lock_file.try_lock() {
         Ok(()) => Ok(Some(NamedLock(lock_file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -560,41 +594,54 @@ pub fn try_acquire_named_lock(namespace: &str, key_path: &Path) -> Result<Option
     }
 }
 
+fn check_revision(path: &Path, expected_rev: &str) -> Result<()> {
+    let actual = compute_rev(&fs::read(path)?);
+    if actual != expected_rev {
+        return Err(SchError::RevConflict {
+            path: path.display().to_string(),
+            expected: expected_rev.to_string(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn publish_if_current(path: &Path, expected_rev: &str, staged: &Path) -> Result<()> {
+    let _lock = acquire_named_lock("edit", path)?;
+    fs::set_permissions(staged, fs::metadata(path)?.permissions())?;
+    // An outside editor may have saved while we were preparing the replacement.
+    check_revision(path, expected_rev)?;
+    fs::rename(staged, path)?;
+    Ok(())
+}
+
 pub fn apply_atomic_edit(path: &Path, expected_rev: &str, new_content: &str) -> Result<String> {
+    use std::io::Write;
+    check_revision(path, expected_rev)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let lock_file = acquire_named_lock("edit", path)?;
-
-    let result = (|| {
-        let orig_perms = fs::metadata(path)?.permissions();
-        let current = fs::read(path)?;
-        let actual_rev = compute_rev(&current);
-        if actual_rev != expected_rev {
-            return Err(SchError::RevConflict {
-                path: path.display().to_string(),
-                expected: expected_rev.to_string(),
-                actual: actual_rev,
-            });
+    let tmp_path = parent.join(format!(".sch-tmp-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut staged = options.open(&tmp_path)?;
+    let result = staged.write_all(new_content.as_bytes());
+    drop(staged);
+    if let Err(err) = result
+        .map_err(SchError::from)
+        .and_then(|_| publish_if_current(path, expected_rev, &tmp_path))
+    {
+        if let Err(cleanup) = fs::remove_file(&tmp_path)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(SchError::Other(format!(
+                "{err}; could not remove {}: {cleanup}",
+                tmp_path.display()
+            )));
         }
-        let tmp_name = format!(
-            ".sch-tmp-{}-{}",
-            uuid::Uuid::new_v4(),
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("edit")
-        );
-        let tmp_path = parent.join(tmp_name);
-        if let Err(e) = fs::write(&tmp_path, new_content.as_bytes()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        let _ = fs::set_permissions(&tmp_path, orig_perms);
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        Ok(compute_rev(new_content.as_bytes()))
-    })();
-
-    drop(lock_file);
-    result
+        return Err(err);
+    }
+    Ok(compute_rev(new_content.as_bytes()))
 }
 
 pub fn detect_language(path: &Path) -> (FileKind, String) {
@@ -771,6 +818,23 @@ mod tests {
         assert!(!ToolProfile::Core.includes(ToolProfile::Edit));
         assert!(!ToolProfile::Edit.includes(ToolProfile::Full));
         assert_eq!(ToolProfile::default(), ToolProfile::Core);
+    }
+
+    #[test]
+    fn save_during_staging_is_not_overwritten() {
+        // allium:ConcurrentReadsAndWrites
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        let staged = dir.path().join("staged");
+        fs::write(&file, "original").unwrap();
+        let rev = compute_rev(&fs::read(&file).unwrap());
+        fs::write(&staged, "machine proposal").unwrap();
+        fs::write(&file, "outside editor").unwrap();
+        assert!(matches!(
+            publish_if_current(&file, &rev, &staged),
+            Err(SchError::RevConflict { .. })
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "outside editor");
     }
 
     #[test]
