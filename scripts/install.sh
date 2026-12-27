@@ -28,31 +28,40 @@ fi
 URL="${BASE_URL}/${ASSET}"
 SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 
-TMP="$(mktemp -d)"
+mkdir -p "$INSTALL_DIR"
+TMP="$(mktemp -d "$INSTALL_DIR/.scheherazade.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "Downloading ${URL}..."
 curl -fsSL "$URL" -o "$TMP/$ASSET"
 
-if curl -fsSL "$SUMS_URL" -o "$TMP/SHA256SUMS.txt" 2>/dev/null; then
-  EXPECTED="$(awk -v f="$ASSET" '$2 == f { print $1 }' "$TMP/SHA256SUMS.txt")"
-  if [ -n "$EXPECTED" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
-    else
-      ACTUAL="$(shasum -a 256 "$TMP/$ASSET" | awk '{print $1}')"
-    fi
-    if [ "$EXPECTED" != "$ACTUAL" ]; then
-      echo "SHA-256 verification failed!" >&2
-      exit 1
-    fi
-    echo "SHA-256 verified."
-  fi
+if ! curl -fsSL "$SUMS_URL" -o "$TMP/SHA256SUMS.txt"; then
+  echo "Cannot download SHA-256 checksums for $ASSET" >&2
+  exit 1
 fi
-
-mkdir -p "$INSTALL_DIR"
-mv "$TMP/$ASSET" "$INSTALL_DIR/scheherazade"
-chmod +x "$INSTALL_DIR/scheherazade"
+if ! expected="$(awk -v f="$ASSET" '
+  { sub(/\r$/, ""); sub(/^\*/, "", $2) }
+  $2 == f {
+    if (++count != 1 || NF != 2 || length($1) != 64 || $1 !~ /^[a-fA-F0-9]+$/) exit 1
+    print tolower($1)
+  }
+  END { if (count != 1) exit 1 }
+' "$TMP/SHA256SUMS.txt")"; then
+  echo "Missing or invalid SHA-256 for $ASSET" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum < "$TMP/$ASSET" | awk '{print $1}')"
+else
+  actual="$(shasum -a 256 < "$TMP/$ASSET" | awk '{print $1}')"
+fi
+if [ "$expected" != "$actual" ]; then
+  echo "SHA-256 mismatch for $ASSET" >&2
+  exit 1
+fi
+chmod 755 "$TMP/$ASSET"
+mv -f "$TMP/$ASSET" "$INSTALL_DIR/scheherazade"
+echo "SHA-256 verified."
 
 echo "Installed scheherazade (${VERSION}) to ${INSTALL_DIR}/scheherazade"
 echo "Run ./scripts/install-mcp.sh (or pipe install-mcp.sh to bash) to register MCP + AI skill."

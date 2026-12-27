@@ -19,6 +19,33 @@ const MAX_BINARY_DOC_LINES: usize = 400;
 const MAX_TEXT_DOC_SUMMARY_LINES: usize = 80;
 const BATCH_COMMIT_SIZE: usize = 500;
 
+// A second client can scan in the same millisecond as the first. Confirmation
+// needs a real interval, persisted across all clients sharing this worktree.
+const EMPTY_STABILITY_MS: u64 = 250;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EmptyObservation {
+    #[serde(flatten)]
+    stat: FileStat,
+    // Old indexes recorded only FileStat. Do not trust those as a timed observation.
+    #[serde(default)]
+    first_seen_ms: u64,
+}
+
+fn pending_empty(
+    previous: Option<&EmptyObservation>,
+    stat: &FileStat,
+    now_ms: u64,
+) -> Option<EmptyObservation> {
+    let first_seen_ms = previous
+        .filter(|p| p.stat == *stat && p.first_seen_ms > 0 && p.first_seen_ms <= now_ms)
+        .map_or(now_ms, |p| p.first_seen_ms);
+    (now_ms - first_seen_ms < EMPTY_STABILITY_MS).then(|| EmptyObservation {
+        stat: stat.clone(),
+        first_seen_ms,
+    })
+}
+
 pub fn is_doc_full_mode() -> bool {
     std::env::var("SCHEHERAZADE_DOC_FULL")
         .ok()
@@ -586,7 +613,7 @@ fn run_sync(
     // its deadline: answer from the indexed snapshot and say so. The watcher catches up when it
     // is over.
     if store.rebuild_running() {
-        let (pending_edits, pending_count) = crate::watcher::pending_edits(&config.project_root);
+        let (pending_edits, pending_count, _) = crate::watcher::pending_edits(&config.project_root);
         return Ok(FreshnessEnvelope {
             stale: true,
             stale_files: vec![DOC_REBUILDING.to_string()],
@@ -694,13 +721,14 @@ fn run_sync_locked(
     test_hooks::RECORDS_LOADED.set(existing.len());
     // A parse failure is not evidence of an empty save. Confirm the same
     // empty file identity on a later scan before dropping a good snapshot.
-    let previous_empty: BTreeMap<String, FileStat> = match store.get_meta("pending_empty_files")? {
-        Some(raw) if !raw.is_empty() => serde_json::from_str(&raw).unwrap_or_else(|error| {
-            tracing::warn!("ignoring invalid empty-file confirmations: {error}");
-            BTreeMap::new()
-        }),
-        _ => BTreeMap::new(),
-    };
+    let previous_empty: BTreeMap<String, EmptyObservation> =
+        match store.get_meta("pending_empty_files")? {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(&raw).unwrap_or_else(|error| {
+                tracing::warn!("ignoring invalid empty-file confirmations: {error}");
+                BTreeMap::new()
+            }),
+            _ => BTreeMap::new(),
+        };
     let mut observed_empty = BTreeMap::new();
     let graph_inconsistent =
         force_backfill || policy_mismatch || store.get_meta("graph_dirty")?.as_deref() == Some("1");
@@ -782,11 +810,13 @@ fn run_sync_locked(
             }
         }
 
-        if st.size == 0
-            && existing.get(&rel_str).is_some_and(|old| old.size > 0)
-            && previous_empty.get(&rel_str) != Some(&st)
-        {
-            observed_empty.insert(rel_str.clone(), st.clone());
+        if st.size == 0 && existing.get(&rel_str).is_some_and(|old| old.size > 0) {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as u64;
+            if let Some(pending) = pending_empty(previous_empty.get(&rel_str), &st, now_ms) {
+                observed_empty.insert(rel_str.clone(), pending);
+            }
         }
         let weight = config.deprioritize_weight_for(&rel_str, false);
         dirty.push(DirtyCandidate {
@@ -954,7 +984,6 @@ fn run_sync_locked(
                     count_names(&mut names_after, c.symbols.iter().map(|s| s.name.clone()));
                     changed_code_files.push(c.rel_path.clone());
                     code_batch.push(c);
-                    code_changed = true;
                 }
                 ExtractedItem::Doc(d) => {
                     parsed += 1;
@@ -968,7 +997,12 @@ fn run_sync_locked(
             }
         }
         if !code_batch.is_empty() || !doc_batch.is_empty() {
-            store.commit_file_batch(&code_batch, &doc_batch, expected_policy)?;
+            code_changed |= store.commit_index_batch(
+                &code_batch,
+                &doc_batch,
+                expected_policy,
+                !graph_inconsistent && !was_in_progress && !incomplete,
+            )?;
             for c in &code_batch {
                 remaining_retry.remove(&c.rel_path);
             }
@@ -1024,13 +1058,18 @@ fn run_sync_locked(
         };
         if scoped_done {
             store.set_meta("communities_stale", "1")?;
-            if opts.refresh_scoped_communities {
-                rebuild_communities(store)?;
-            }
         } else {
             rebuild_graph(store)?;
             store.set_meta("communities_stale", "0")?;
         }
+    }
+
+    // An earlier watcher pass may have deferred communities even when this
+    // edit itself did not change any graph inputs.
+    if opts.refresh_scoped_communities
+        && store.get_meta("communities_stale")?.as_deref() == Some("1")
+    {
+        rebuild_communities(store)?;
     }
 
     let resolve_refs = code_changed || docs_changed || doc_ref_rule_stale;
@@ -1123,9 +1162,10 @@ fn run_sync_locked(
         paths.sort_unstable();
         stale_files.extend(paths.into_iter().take(MAX_REPORTED_FAILURES));
     }
-    let (pending_edits, pending_count) = crate::watcher::pending_edits(&config.project_root);
+    let (pending_edits, pending_count, pending) =
+        crate::watcher::pending_edits(&config.project_root);
     Ok(FreshnessEnvelope {
-        stale: !all_clean || pending_count > 0,
+        stale: !all_clean || pending,
         stale_files,
         pending_edits,
         pending_count,
@@ -1178,6 +1218,81 @@ mod tests {
         assert!(!still_current(&path, &snapshot));
     }
 
+    fn mature_empty_confirmation(store: &Store, path: &str) {
+        let raw = store.get_meta("pending_empty_files").unwrap().unwrap();
+        let mut state: BTreeMap<String, EmptyObservation> = serde_json::from_str(&raw).unwrap();
+        state.get_mut(path).unwrap().first_seen_ms = 1;
+        store
+            .set_meta(
+                "pending_empty_files",
+                &serde_json::to_string(&state).unwrap(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn empty_confirmation_handles_legacy_records_and_clock_rollback() {
+        // allium:EmptySaveStability
+        let stat = FileStat {
+            size: 0,
+            mtime_ns: 3,
+            ctime_ns: 4,
+            inode: 5,
+        };
+        let old: EmptyObservation =
+            serde_json::from_str(&serde_json::to_string(&stat).unwrap()).unwrap();
+        let first = pending_empty(Some(&old), &stat, 1000).unwrap();
+        assert_eq!(first.first_seen_ms, 1000);
+        let next = pending_empty(Some(&first), &stat, 1249).unwrap();
+        assert_eq!(next.first_seen_ms, 1000);
+        assert!(pending_empty(Some(&next), &stat, 1250).is_none());
+        assert_eq!(
+            pending_empty(Some(&first), &stat, 700)
+                .unwrap()
+                .first_seen_ms,
+            700
+        );
+        let replacement = FileStat { inode: 99, ..stat };
+        assert_eq!(
+            pending_empty(Some(&first), &replacement, 2000)
+                .unwrap()
+                .first_seen_ms,
+            2000
+        );
+    }
+
+    #[test]
+    fn competing_scans_do_not_confirm_a_transient_empty_save() {
+        // allium:EmptySaveStability
+        let (dir, cfg, mut first) = project(&[("lib.rs", "pub fn original() {}\n")]);
+        sync_index_force(&cfg, &mut first).unwrap();
+        let mut peer = Store::open(&cfg.db_path).unwrap();
+        let file = dir.path().join("lib.rs");
+        let old = first.get_file_rev("lib.rs").unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert!(sync_index_force(&cfg, &mut first).unwrap().stale);
+        let quick = sync_paths(&cfg, &mut peer, &["lib.rs".into()]).unwrap();
+        assert!(
+            quick.stale,
+            "a second process is not evidence of a stable empty file"
+        );
+        assert_eq!(peer.get_file_rev("lib.rs").unwrap(), old);
+        assert_eq!(
+            peer.get_symbols_in_file("lib.rs").unwrap()[0].name,
+            "original"
+        );
+        std::fs::write(&file, "pub fn restored() {}\n").unwrap();
+        assert!(!sync_index_force(&cfg, &mut peer).unwrap().stale);
+        assert_eq!(
+            first.get_symbols_in_file("lib.rs").unwrap()[0].name,
+            "restored"
+        );
+        assert_eq!(
+            first.get_meta("pending_empty_files").unwrap().as_deref(),
+            Some("")
+        );
+    }
+
     #[test]
     fn an_extraction_error_does_not_confirm_a_later_empty_file() {
         // allium:StableFileSnapshots
@@ -1202,6 +1317,7 @@ mod tests {
             std::fs::rename(&replacement, &path).unwrap();
             assert!(sync_index_force(&cfg, &mut store).unwrap().stale);
         }
+        mature_empty_confirmation(&store, "code.rs");
         assert!(!sync_index_force(&cfg, &mut store).unwrap().stale);
         assert!(store.get_symbols_in_file("code.rs").unwrap().is_empty());
     }
@@ -1258,6 +1374,7 @@ mod tests {
         );
         std::fs::write(&path, "").unwrap();
         assert!(sync_index_force(&cfg, &mut store).unwrap().stale);
+        mature_empty_confirmation(&store, "lib.rs");
         assert!(!sync_index_force(&cfg, &mut store).unwrap().stale);
         assert!(store.get_symbols_in_file("lib.rs").unwrap().is_empty());
     }
@@ -2019,6 +2136,157 @@ mod tests {
         let mut fresh = Store::open(&cfg.db_path).unwrap();
         catch_up(&cfg, &mut fresh).unwrap();
         (copy, fresh)
+    }
+
+    #[test]
+    fn body_only_save_updates_search_and_revision_without_rewriting_the_graph() {
+        // allium:EquivalentGraphInputs
+        let (dir, cfg, mut store) = project(&[
+            ("lib.rs", "pub fn result() -> i32 { leaf() + 117 }\n"),
+            ("api.rs", "pub fn leaf() -> i32 { 1 }\n"),
+            ("client.rs", "pub fn caller() -> i32 { result() }\n"),
+        ]);
+        sync_index_force(&cfg, &mut store).unwrap();
+        let sym = store.get_symbols_in_file("lib.rs").unwrap().remove(0);
+        let before = edge_set(&store);
+        assert!(!before.is_empty());
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER no_symbol_delete BEFORE DELETE ON symbols
+             BEGIN SELECT RAISE(ABORT, 'symbol graph was discarded'); END;
+             CREATE TEMP TRIGGER no_hint_delete BEFORE DELETE ON edge_hint_rows
+             BEGIN SELECT RAISE(ABORT, 'hint rows were discarded'); END;
+             CREATE TEMP TRIGGER no_edge_delete BEFORE DELETE ON edges
+             BEGIN SELECT RAISE(ABORT, 'graph edges were discarded'); END;
+             CREATE TEMP TRIGGER no_community_delete BEFORE DELETE ON communities
+             BEGIN SELECT RAISE(ABORT, 'communities were discarded'); END;",
+            )
+            .unwrap();
+        for literal in ["228", "339"] {
+            let body = format!("pub fn result() -> i32 {{ leaf() + {literal} }}\n");
+            std::fs::write(dir.path().join("lib.rs"), &body).unwrap();
+            let synced = sync_paths(&cfg, &mut store, &["lib.rs".into()]).unwrap();
+            assert_eq!(synced.synced_files, 1);
+            assert!(!synced.stale);
+            let (row, rev) = store.get_symbol_with_file_rev(sym.id).unwrap().unwrap();
+            assert_eq!(rev, compute_rev(body.as_bytes()));
+            assert!(row.signature.contains(literal), "{row:?}");
+            assert_eq!(store.search_symbols(literal, 4).unwrap()[0].id, sym.id);
+            assert_eq!(store.get_meta("graph_dirty").unwrap().as_deref(), Some("0"));
+            assert_eq!(
+                store.get_meta("communities_stale").unwrap().as_deref(),
+                Some("0")
+            );
+            assert_eq!(edge_set(&store), before);
+        }
+        assert_matches_full_recompute(dir.path(), &store, "constant replacement");
+    }
+
+    #[test]
+    fn a_direct_edit_finishes_deferred_communities_even_with_identical_inputs() {
+        // allium:EquivalentGraphInputs
+        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn value() -> i32 { 1 }\n")]);
+        sync_index_force(&cfg, &mut store).unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "pub fn other() -> i32 { 2 }\n").unwrap();
+        sync_paths(&cfg, &mut store, &["a.rs".into()]).unwrap();
+        assert_eq!(
+            store.get_meta("communities_stale").unwrap().as_deref(),
+            Some("1")
+        );
+        std::fs::write(&file, "pub fn other() -> i32 { 3 }\n").unwrap();
+        sync_edited_file(&cfg, &mut store, &"a.rs".into()).unwrap();
+        assert_eq!(
+            store.get_meta("communities_stale").unwrap().as_deref(),
+            Some("0")
+        );
+        let count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM communities", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_cleared_compiler_overlay_allows_safe_reuse_again() {
+        // allium:EquivalentGraphInputs
+        let (dir, cfg, mut store) = project(&[("a.rs", "pub fn value() -> i32 { 1 }\n")]);
+        sync_index_force(&cfg, &mut store).unwrap();
+        store.clear_scip_edges_and_meta().unwrap();
+        refresh_communities(&cfg, &mut store).unwrap();
+        let original = store.get_symbols_in_file("a.rs").unwrap()[0].id;
+        std::fs::write(dir.path().join("a.rs"), "pub fn value() -> i32 { 2 }\n").unwrap();
+        sync_index_force(&cfg, &mut store).unwrap();
+        assert_eq!(store.get_symbols_in_file("a.rs").unwrap()[0].id, original);
+    }
+
+    #[test]
+    fn overlay_or_dirty_graph_does_not_reuse_body_only_symbols() {
+        // allium:EquivalentGraphInputs
+        for case in ["scip", "incoming", "outgoing", "dirty", "interrupted"] {
+            let (dir, cfg, mut store) = project(&[
+                ("a.rs", "pub fn value() -> i32 { 1 }\n"),
+                ("b.rs", "pub fn other() {}\n"),
+            ]);
+            sync_index_force(&cfg, &mut store).unwrap();
+            let value = store.get_symbols_in_file("a.rs").unwrap()[0].id;
+            let other = store.get_symbols_in_file("b.rs").unwrap()[0].id;
+            match case {
+                "scip" => store.set_meta("scip_inputs_hash", "active").unwrap(),
+                "dirty" => store.set_meta("graph_dirty", "1").unwrap(),
+                "interrupted" => store.set_meta("sync_in_progress", "1").unwrap(),
+                _ => {
+                    let ids = if case == "incoming" {
+                        [other, value]
+                    } else {
+                        [value, other]
+                    };
+                    store
+                        .connection()
+                        .execute(
+                            "INSERT INTO edges (src_id,dst_id,kind,provenance)
+                         VALUES (?1,?2,'calls','LSP_RESOLVED')",
+                            ids,
+                        )
+                        .unwrap();
+                }
+            }
+            std::fs::write(dir.path().join("a.rs"), "pub fn value() -> i32 { 2 }\n").unwrap();
+            sync_paths(&cfg, &mut store, &["a.rs".into()]).unwrap();
+            assert_ne!(
+                store.get_symbols_in_file("a.rs").unwrap()[0].id,
+                value,
+                "{case}"
+            );
+            assert_eq!(store.get_meta("graph_dirty").unwrap().as_deref(), Some("0"));
+            assert_matches_full_recompute(dir.path(), &store, case);
+        }
+    }
+
+    #[test]
+    fn equal_length_call_edits_and_changed_positions_do_refresh_the_graph() {
+        // allium:EquivalentGraphInputs
+        let (dir, cfg, mut store) = project(&[
+            ("src.rs", "fn work() {\n    alpha();\n}\n"),
+            ("defs.rs", "fn alpha() {}\nfn bravo() {}\n"),
+        ]);
+        sync_index_force(&cfg, &mut store).unwrap();
+        let before = edge_set(&store);
+        std::fs::write(dir.path().join("src.rs"), "fn work() {\n    bravo();\n}\n").unwrap();
+        sync_paths(&cfg, &mut store, &["src.rs".into()]).unwrap();
+        assert_ne!(before, edge_set(&store));
+        assert_matches_full_recompute(dir.path(), &store, "call to a different target");
+        std::fs::write(
+            dir.path().join("src.rs"),
+            "\nfn work() {\n    bravo();\n}\n",
+        )
+        .unwrap();
+        sync_paths(&cfg, &mut store, &["src.rs".into()]).unwrap();
+        let moved = store.get_symbols_in_file("src.rs").unwrap().remove(0);
+        assert_eq!(moved.start_line, 2);
+        assert_eq!(moved.byte_start, 1);
+        assert_matches_full_recompute(dir.path(), &store, "moved declaration");
     }
 
     #[test]

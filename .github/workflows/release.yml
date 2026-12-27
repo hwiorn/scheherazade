@@ -57,23 +57,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} --bin scheherazade
-      - name: Stage and strip bare binary (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Linux'
+      - name: Build release binary (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin scheherazade
+      - name: Build and smoke test native Linux binary on Debian 12
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/dist" -w /src \
+            -e TARGET -e CARGO_TARGET_DIR=/build rust:bookworm bash -euc '
+              cargo build --locked --release --target "$TARGET" --bin scheherazade
+              strip --strip-all --remove-section=.comment --remove-section=.note \
+                -o "/dist/scheherazade-$TARGET" "/build/$TARGET/release/scheherazade"
+            '
+          docker run --rm --network none -v "$PWD/dist:/dist:ro" -v "$PWD/scripts:/scripts:ro" \
+            debian:bookworm-slim bash /scripts/test-linux-release.sh "/dist/scheherazade-$TARGET" "$GITHUB_REF_NAME"
+      - name: Stage and strip bare binary (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           mkdir -p dist
           OUT="dist/scheherazade-${{ matrix.target }}"
           cp "target/${{ matrix.target }}/release/scheherazade" "$OUT"
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            strip -x "$OUT"
-          else
-            strip --strip-all --remove-section=.comment --remove-section=.note "$OUT"
-          fi
+          strip -x "$OUT"
           chmod +x "$OUT"
           ls -lh "$OUT"
       - name: Stage bare binary (Windows)

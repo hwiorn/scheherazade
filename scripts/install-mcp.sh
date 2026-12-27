@@ -26,8 +26,8 @@ detect_target() {
   esac
 }
 
-download_release_binary() {
-  local target asset repo ver base_url tmp_bin tmp_sums expected actual
+download_release_binary() (
+  local target asset repo ver base_url install_dir tmp sums_url expected actual
   target="$(detect_target)"
   asset="scheherazade-${target}"
   repo="${SCHEHERAZADE_GITHUB_REPO:-hwiorn/scheherazade}"
@@ -37,31 +37,40 @@ download_release_binary() {
   else
     base_url="https://github.com/${repo}/releases/download/${ver}"
   fi
-  tmp_bin="$(mktemp)"
-  tmp_sums="$(mktemp)"
-  trap 'rm -f "$tmp_bin" "$tmp_sums"' RETURN
+  install_dir="$HOME/.local/bin"
+  mkdir -p "$install_dir"
+  tmp="$(mktemp -d "$install_dir/.scheherazade.XXXXXX")"
+  trap 'rm -rf "$tmp"' EXIT
+  sums_url="${base_url}/SHA256SUMS.txt"
   echo "  [bin]   downloading ${base_url}/${asset}..."
-  curl -fsSL "${base_url}/${asset}" -o "$tmp_bin"
-  if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$tmp_sums" 2>/dev/null; then
-    expected="$(awk -v f="$asset" '$2 == f { print $1 }' "$tmp_sums")"
-    if [ -n "$expected" ]; then
-      if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$tmp_bin" | awk '{print $1}')"
-      else
-        actual="$(shasum -a 256 "$tmp_bin" | awk '{print $1}')"
-      fi
-      if [ "$expected" != "$actual" ]; then
-        echo "  [error] SHA-256 mismatch for ${asset} (expected ${expected}, got ${actual})" >&2
-        exit 1
-      fi
-    fi
+  curl -fsSL "${base_url}/${asset}" -o "$tmp/$asset"
+  if ! curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS.txt"; then
+    echo "Cannot download SHA-256 checksums for $asset" >&2
+    exit 1
   fi
-  mkdir -p "$HOME/.local/bin"
-  mv "$tmp_bin" "$HOME/.local/bin/scheherazade"
-  chmod +x "$HOME/.local/bin/scheherazade"
-  BIN="$HOME/.local/bin/scheherazade"
-  echo "  [bin]   installed -> $BIN"
-}
+  if ! expected="$(awk -v f="$asset" '
+    { sub(/\r$/, ""); sub(/^\*/, "", $2) }
+    $2 == f {
+      if (++count != 1 || NF != 2 || length($1) != 64 || $1 !~ /^[a-fA-F0-9]+$/) exit 1
+      print tolower($1)
+    }
+    END { if (count != 1) exit 1 }
+  ' "$tmp/SHA256SUMS.txt")"; then
+    echo "Missing or invalid SHA-256 for $asset" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum < "$tmp/$asset" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 < "$tmp/$asset" | awk '{print $1}')"
+  fi
+  if [ "$expected" != "$actual" ]; then
+    echo "SHA-256 mismatch for $asset" >&2
+    exit 1
+  fi
+  chmod 755 "$tmp/$asset"
+  mv -f "$tmp/$asset" "$install_dir/scheherazade"
+)
 
 if [ ! -x "$BIN" ]; then
   if [ -n "$ROOT" ] && [ -x "$ROOT/target/release/scheherazade" ]; then
@@ -71,6 +80,8 @@ if [ ! -x "$BIN" ]; then
     BIN="$HOME/.local/bin/scheherazade"
   else
     download_release_binary
+    BIN="$HOME/.local/bin/scheherazade"
+    echo "  [bin]   installed -> $BIN"
   fi
 fi
 
@@ -167,11 +178,16 @@ case "$CLIENT" in
     ;;
 esac
 
+echo "Done! Emacs is off by default. Plain mcp works without an editor."
+echo "Optional: set SCHEHERAZADE_TOOL_PROFILE=full in the MCP server environment,"
+echo "change its arguments to mcp --emacs, then restart the MCP server."
+echo "SCHEHERAZADE_NO_EMACS=1 overrides --emacs; unset it to enable the bridge."
+
 if [ -n "$ROOT" ]; then
-  echo "Done! For Emacs integration, add to your init.el:"
+  echo "For Emacs integration, add to your init.el:"
   echo "  (add-to-list 'load-path \"$ROOT/elisp\")"
   echo "  (require 'scheherazade)"
   echo "  (scheherazade-setup-mason-path)"
 else
-  echo "Done! For Emacs integration, install hwiorn/scheherazade via elpaca (see README.md)."
+  echo "For Emacs integration, install hwiorn/scheherazade via elpaca (see README.md)."
 fi

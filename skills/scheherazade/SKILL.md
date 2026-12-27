@@ -9,7 +9,9 @@ Use `scheherazade` MCP tools instead of reading large source files verbatim or s
 
 ## Core Workflow
 
-The default profile (`core`) lists 8 tools. Set `SCHEHERAZADE_TOOL_PROFILE=edit` for `edit_symbol` and `full` for everything else; a call outside the profile fails and names the profile to set.
+The default profile (`core`) lists 8 tools. Set `SCHEHERAZADE_TOOL_PROFILE=edit` for `edit_symbol` and `full` for the remaining tools. A call outside the profile fails and names the profile to set.
+
+**Emacs is off by default.** Plain `scheherazade mcp` works without an editor. To expose the optional `emacs` tool, set `SCHEHERAZADE_TOOL_PROFILE=full` in the server environment, change its arguments to `mcp --emacs`, and restart the MCP server. Unset `SCHEHERAZADE_NO_EMACS=1` first: it overrides `--emacs`.
 
 1. **Understand a symbol in one call** — `explore` with a symbol name, file path or phrase returns the matched symbols' verbatim source grouped by file, one-hop callers/callees, tests and blast-radius counts. A URL path (`/api/users`) or `METHOD /path` query resolves the route to its handler (`route: GET /api/users (file:line) -> file:line name #id`, or `unresolved: <reason>`); a handler lists its `route:` lines. The `tests:` line shows `test_id (covered)` rows from stored coverage runs first (`stale` when collected before HEAD), then call-edge tests. `budget_chars` (default 6000) is a hard cap and a `truncated:` line says what was cut; use `read_ranges` for the rest.
 2. **List or locate** — `find_symbol` returns `path:line kind name #id` lines (`include_body`, `max_results` default 20, `truncated: N more`); `get_symbols_overview` lists one file's symbols under its `rev`. Bodies already sent in this session come back as `<--removed duplicated-->`.
@@ -17,7 +19,7 @@ The default profile (`core`) lists 8 tools. Set `SCHEHERAZADE_TOOL_PROFILE=edit`
 4. **Match code shapes** — `find_code` runs ast-grep: `pattern` or `rule` (YAML/JSON) with `language` (rust, python, typescript, tsx, javascript, go, ruby), `path` inside the project, `max_results`, `context`. `op` `dump` (`code`, `format` cst|ast|pattern) shows how code parses; `op` `test` (`code`, `rule`) checks a rule on a snippet. A bare Rust signature parses as `function_signature_item`; give the function a body or use `pattern: {context, selector}`.
 5. **Read exactly** — `read_ranges` with `[[start,end]]` 1-based line ranges; `search_documents` for PDF/DOCX/PPTX/XLSX/HWP/HWPX/Org/Markdown.
 6. **Edit safely (profile `edit`)** — take `symbol_id` and the file `rev` from `find_symbol`, then `edit_symbol` with `op` `replace`, `insert_before` or `insert_after` and `text`; or `op` `rename` with `file_path`, `line`, `character`, `new_name`. Edits check the BLAKE3 `rev` and Tree-sitter syntax before writing atomically.
-7. **Everything else (profile `full`)** — `query_graph`, `locate_and_expand`, `slim_log`, `index_status` (every list capped to 10 + `_count`), `render_view`, `mason` (`op` status|ensure), `emacs` (`op` open|magit_status|get_context|ediff_review).
+7. **Everything else (profile `full`)** — `query_graph`, `locate_and_expand`, `slim_log`, `index_status` (every list capped to 10 + `_count`), `render_view`, `mason` (`op` status|ensure), optional `emacs` (requires `--emacs`; `op` open|magit_status|get_context|ediff_review).
 
 ## Mason LSP, Unified LSP Gateway & Tree-sitter
 

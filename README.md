@@ -108,7 +108,7 @@ curl -fsSL https://raw.githubusercontent.com/hwiorn/scheherazade/main/scripts/in
 cargo install --locked --path crates/sch-cli
 ```
 
-Prebuilt binaries for macOS, Linux, and Windows (`x86_64` / `aarch64`, with `SHA256SUMS.txt`) are also available on [GitHub Releases](https://github.com/hwiorn/scheherazade/releases/latest).
+Prebuilt binaries for macOS, Linux, and Windows (`x86_64` / `aarch64`, with `SHA256SUMS.txt`) are also available on [GitHub Releases](https://github.com/hwiorn/scheherazade/releases/latest). The shell installers, npx wrapper and Emacs installer require a unique matching SHA-256 before installing a new download. A missing or invalid checksum leaves the existing binary untouched. Linux binaries target Debian 12 (glibc 2.36) and newer glibc runtimes.
 
 ### 4. Emacs (Auto-Binary Download)
 
@@ -194,6 +194,8 @@ delete active locks. Switch all CLI copies and the bundled Emacs Lisp together
   revision under a shared advisory lock and rename the file. On conflict, fetch a
   fresh symbol ID and revision before retrying. On a healthy index the post-edit
   refresh targets the edited file, with one short retry if another writer is busy.
+  Edits that preserve symbol positions, declarations and graph hints can
+  update revisions and search text without rewriting the graph.
   Project freshness can still report other pending changes. If `ok` is true but
   `reindex_deferred` is true, **do not repeat the edit**: retry indexing instead.
 - This serializes cooperating writers, not arbitrary editors. A non-cooperating
@@ -201,7 +203,8 @@ delete active locks. Switch all CLI copies and the bundled Emacs Lisp together
   save can be observed mid-write. Prefer atomic saves on a local filesystem.
   There is no cross-file transaction. An unexpected truncation of a previously
   nonempty file keeps the last good snapshot and reports
-  `<file_write_in_progress>`. A later scan confirms a deliberately empty file.
+  `<file_write_in_progress>`. A later scan confirms the same empty file after
+  at least 250 ms, even when multiple clients are indexing.
   If the file changes during extraction, retry indexing once the save settles.
 
 ### Inspect and reclaim space
@@ -240,7 +243,7 @@ in their reports.
 | `SCHEHERAZADE_DIR` | `.scheherazade` | Override local index dir name (must be `.scheherazade` or `.scheherazade-<suffix>`) |
 | `SCHEHERAZADE_NO_EMACS` | unset | Set to `1` to disable editor IPC, Emacs-only MCP tools/options and the dashboard editor endpoint |
 | `SCHEHERAZADE_NO_WATCH` | unset | Disable background file watcher (`1`) |
-| `SCHEHERAZADE_WATCH_DEBOUNCE_MS` | `2000` | Watch debounce in ms (100–60000); up to two paths use at most 300 ms. Continuous changes trigger a flush after three windows unless retrying or rebuilding. |
+| `SCHEHERAZADE_WATCH_DEBOUNCE_MS` | `2000` | Watch debounce in ms (100–60000); up to two paths use at most 300 ms. Repeated small saves request a flush after 170 ms; larger bursts are capped at three windows. Retries and active rebuilds can delay delivery. |
 | `SCHEHERAZADE_INDEX_THREADS` | auto | Override parallel indexing worker count |
 | `SCHEHERAZADE_LSP_INSTALL` | unset | Enable on-demand Mason LSP installation |
 | `SCHEHERAZADE_INSTALL_TIMEOUT_SECS` | `120` | Timeout for Mason LSP installation |

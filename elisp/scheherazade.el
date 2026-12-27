@@ -1,7 +1,7 @@
 ;;; scheherazade.el --- Bidirectional Emacs bridge for Scheherazade MCP -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.2.3
+;; Version: 0.9.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, lsp, mcp, ediff, magit, xref
 
@@ -77,7 +77,7 @@
   :group 'scheherazade)
 
 ;;;###autoload
-(defconst scheherazade-required-version "0.2.3"
+(defconst scheherazade-required-version "0.9.0"
   "Minimum `scheherazade' CLI version required by this Elisp package.")
 
 (defvar scheherazade--verified-bin-stamp nil
@@ -202,27 +202,25 @@
     tag))
 
 (defun scheherazade--verify-sha256 (archive-file sums-url archive-name)
-  "Verify ARCHIVE-FILE SHA-256 against SUMS-URL for ARCHIVE-NAME.
-Network fetch failure for optional checksums is ignored, but an actual
-SHA-256 mismatch ALWAYS signals an uncaught error and aborts install."
-  (let* ((sums (condition-case nil
-                   (scheherazade--http-get-string sums-url)
-                 (error nil)))
-         (expected
-          (when sums
-            (cl-loop for line in (split-string sums "\n" t)
-                     for parts = (split-string line)
-                     when (and (>= (length parts) 2)
-                               (string= (cadr parts) archive-name))
-                     return (car parts)))))
-    (when expected
-      (let ((actual (with-temp-buffer
-                      (set-buffer-multibyte nil)
-                      (insert-file-contents-literally archive-file)
-                      (secure-hash 'sha256 (current-buffer)))))
-        (unless (string= (downcase expected) (downcase actual))
-          (error "Scheherazade: SHA-256 mismatch for %s (expected %s, got %s)"
-                 archive-name expected actual))))))
+  "Require one matching SHA-256 for ARCHIVE-FILE as ARCHIVE-NAME at SUMS-URL."
+  (let* ((sums (scheherazade--http-get-string sums-url))
+         (entries (cl-loop for line in (split-string sums "\n" t)
+                           for parts = (split-string line)
+                           when (and (cadr parts)
+                                     (string= (string-remove-prefix "*" (cadr parts))
+                                              archive-name))
+                           collect parts))
+         (expected (caar entries)))
+    (unless (and (length= entries 1) (length= (car entries) 2)
+                 (string-match-p "\\`[[:xdigit:]]\\{64\\}\\'" expected))
+      (error "Scheherazade: missing or invalid SHA-256 for %s" archive-name))
+    (let ((actual (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally archive-file)
+                    (secure-hash 'sha256 (current-buffer)))))
+      (unless (string= (downcase expected) actual)
+        (error "Scheherazade: SHA-256 mismatch for %s (expected %s, got %s)"
+               archive-name expected actual)))))
 
 ;;;###autoload
 (defun scheherazade-install-binary (&optional version)
@@ -245,16 +243,17 @@ without extracting an archive, updates `scheherazade-binary', and adds
                            scheherazade-github-repo tag))
          (asset-url (format "%s/%s" base-url asset-name))
          (sums-url (format "%s/SHA256SUMS.txt" base-url))
-         (tmp-file (make-temp-file "scheherazade-bin-"))
-         (dest-bin (expand-file-name bin-name scheherazade-install-dir)))
+         (dest-bin (expand-file-name bin-name scheherazade-install-dir))
+         (tmp-file (progn
+                     (make-directory scheherazade-install-dir t)
+                     (make-temp-file (concat dest-bin "-")))))
     (unwind-protect
         (progn
           (message "Scheherazade: downloading %s..." asset-url)
           (url-copy-file asset-url tmp-file t)
           (scheherazade--verify-sha256 tmp-file sums-url asset-name)
-          (make-directory scheherazade-install-dir t)
-          (copy-file tmp-file dest-bin t)
-          (set-file-modes dest-bin #o755)
+          (set-file-modes tmp-file #o755)
+          (rename-file tmp-file dest-bin t)
           (setq scheherazade-binary dest-bin
                 scheherazade--verified-bin-stamp nil)
           (add-to-list 'exec-path scheherazade-install-dir)

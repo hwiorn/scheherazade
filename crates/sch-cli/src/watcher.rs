@@ -28,7 +28,7 @@ use sch_core::{Config, PendingEdit, detect_language};
 use sch_store::{RebuildOptions, Store};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -40,6 +40,13 @@ const MAX_DEBOUNCE: Duration = Duration::from_secs(60);
 /// A pending set this small fires after the quick quiet window.
 const QUICK_SYNC_MAX_PENDING: usize = 2;
 const QUICK_SYNC_QUIET: Duration = Duration::from_millis(300);
+/// Treat near-simultaneous notifications from a single save as one edit.
+const REPEAT_SAVE_GAP: Duration = Duration::from_millis(25);
+/// Repeated saves of up to two paths should not need three quiet windows.
+const REPEAT_SAVE_LIMIT: Duration = Duration::from_millis(170);
+/// Give a peer finishing a short flush two chances before resuming the
+/// regular exponential backoff. No extra attempts are added.
+const BURST_LOCK_RETRY: Duration = Duration::from_millis(40);
 /// Above this many pending paths a full scan is simpler and self-heals dropped events.
 const SCOPED_SYNC_MAX_PENDING: usize = 500;
 const EVENT_QUEUE_CAPACITY: usize = 1024;
@@ -194,7 +201,15 @@ impl WatchState {
         };
         // A continuous stream of saves otherwise never reaches the trailing edge.
         let first = *self.burst_started.get_or_insert(now);
-        self.due_at = Some((now + quiet).min(first + quiet * 3));
+        let limit = if self.full_scan_requested.is_none()
+            && self.pending.len() <= QUICK_SYNC_MAX_PENDING
+            && now.saturating_duration_since(first) >= REPEAT_SAVE_GAP
+        {
+            REPEAT_SAVE_LIMIT
+        } else {
+            quiet * 3
+        };
+        self.due_at = Some((now + quiet).min(first + limit));
     }
 
     pub fn next_due(&self) -> Option<Instant> {
@@ -286,7 +301,18 @@ impl WatchState {
             let retries = self.lock_retries.max(self.failure_retries);
             if retries > 0 {
                 let window = if outcome == Outcome::Locked && matches!(plan, FlushPlan::Scoped(_)) {
-                    quiet_window(self.pending.len(), debounce)
+                    if retries <= 2
+                        && self.failure_retries == 0
+                        && self.pending.len() <= QUICK_SYNC_MAX_PENDING
+                        && self
+                            .pending
+                            .values()
+                            .any(|p| p.last.saturating_duration_since(p.first) >= REPEAT_SAVE_GAP)
+                    {
+                        BURST_LOCK_RETRY
+                    } else {
+                        quiet_window(self.pending.len(), debounce)
+                    }
                 } else {
                     debounce
                 };
@@ -486,6 +512,7 @@ fn truncate_wal_when_idle(shared: &Shared, store: &Store, wal: &mut IdleWal, now
 /// State shared by the worker thread and the request threads.
 struct Shared {
     root: PathBuf,
+    queue: Arc<QueueFlags>,
     debounce: Duration,
     state: Mutex<WatchState>,
     catch_up: Mutex<CatchUp>,
@@ -530,15 +557,20 @@ pub fn pending_files() -> Vec<(String, u64)> {
         .collect()
 }
 
-/// The pending edits of this project for a freshness envelope, capped, with the total.
-pub fn pending_edits(root: &Path) -> (Vec<PendingEdit>, usize) {
+/// The path count excludes a full rescan or a notification still in delivery.
+/// Report those separately so a scoped sync cannot claim the whole tree is fresh.
+pub fn pending_edits(root: &Path) -> (Vec<PendingEdit>, usize, bool) {
     let Some(shared) = active_for(root) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, false);
     };
-    let mut edits = lock(&shared.state).snapshot(Instant::now());
-    let total = edits.len();
+    pending_snapshot(&shared, &lock(&shared.state))
+}
+
+fn pending_snapshot(shared: &Shared, state: &WatchState) -> (Vec<PendingEdit>, usize, bool) {
+    let mut edits = state.snapshot(Instant::now());
     edits.truncate(MAX_REPORTED_PENDING);
-    (edits, total)
+    let pending = state.has_work() || shared.queue.deliveries.load(Ordering::Acquire) != 0;
+    (edits, state.pending_len(), pending)
 }
 
 fn catch_up_gate_timeout() -> Duration {
@@ -573,11 +605,9 @@ pub fn trusted_freshness(root: &Path) -> Option<sch_core::FreshnessEnvelope> {
     if !trusted || state.degraded().is_some() {
         return None;
     }
-    let total = state.pending_len();
-    let mut edits = state.snapshot(Instant::now());
-    edits.truncate(MAX_REPORTED_PENDING);
+    let (edits, total, pending) = pending_snapshot(&shared, &state);
     Some(sch_core::FreshnessEnvelope {
-        stale: state.has_work() || state.syncing_since.is_some(),
+        stale: pending || state.syncing_since.is_some(),
         pending_edits: edits,
         pending_count: total,
         ..Default::default()
@@ -591,13 +621,24 @@ pub fn sync_completed(root: &Path, scope: Option<&[String]>, started: Instant) {
     }
 }
 
+/// Count a notification from before enqueue until the worker records it. Rejected,
+/// coalesced and shutdown-discarded messages release their counts the same way.
+struct Delivery(Arc<QueueFlags>);
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.0.deliveries.fetch_sub(1, Ordering::Release);
+    }
+}
+
 enum Msg {
-    Fs(Event),
+    Fs(Event, Delivery),
     Stop,
 }
 
 #[derive(Default)]
 struct QueueFlags {
+    deliveries: AtomicUsize,
     overflow: AtomicBool,
     stopping: AtomicBool,
 }
@@ -627,19 +668,21 @@ fn event_channel(capacity: usize) -> (EventSender, EventReceiver) {
 
 impl EventSender {
     fn notify(&self, event: notify::Result<Event>) {
-        let msg = match event {
+        let event = match event {
             Ok(e) if matches!(e.kind, EventKind::Access(_)) && !e.need_rescan() => return,
-            Ok(e) => Msg::Fs(e),
+            Ok(e) => e,
             Err(e) => {
                 tracing::warn!("watch error ({e}); scheduling a full scan");
                 rescan()
             }
         };
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(msg) {
+        self.flags.deliveries.fetch_add(1, Ordering::Release);
+        let msg = Msg::Fs(event, Delivery(Arc::clone(&self.flags)));
+        if let Err(TrySendError::Full(msg)) = self.tx.try_send(msg) {
             // Never block notify: coalesce dropped paths into one rescan. If the worker
             // raced us and drained the queue, the second try wakes it.
             if !self.flags.overflow.swap(true, Ordering::AcqRel) {
-                let _ = self.tx.try_send(rescan());
+                let _ = self.tx.try_send(msg);
             }
         }
     }
@@ -650,8 +693,8 @@ impl EventSender {
     }
 }
 
-fn rescan() -> Msg {
-    Msg::Fs(Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan))
+fn rescan() -> Event {
+    Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
 }
 
 impl EventReceiver {
@@ -659,12 +702,14 @@ impl EventReceiver {
         if self.flags.stopping.load(Ordering::Acquire) {
             return Ok(Msg::Stop);
         }
-        let msg = self.rx.recv_timeout(wait);
+        let mut msg = self.rx.recv_timeout(wait);
         if self.flags.stopping.load(Ordering::Acquire) {
             return Ok(Msg::Stop);
         }
-        if self.flags.overflow.swap(false, Ordering::AcqRel) {
-            return Ok(rescan());
+        if let Ok(Msg::Fs(event, _)) = &mut msg
+            && self.flags.overflow.swap(false, Ordering::AcqRel)
+        {
+            *event = rescan();
         }
         msg
     }
@@ -739,6 +784,7 @@ fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
 
     let shared = Arc::new(Shared {
         root: root.clone(),
+        queue: Arc::clone(&tx.flags),
         debounce: options.debounce,
         state: Mutex::new(WatchState::default()),
         catch_up: Mutex::new(CatchUp::default()),
@@ -954,7 +1000,7 @@ fn run_worker(
             wait = wait.min(until_clean);
         }
         match rx.recv_timeout(wait) {
-            Ok(Msg::Fs(event)) => {
+            Ok(Msg::Fs(event, _delivery)) => {
                 handle_event(config, shared, &mut watcher, &mut dir_watches, &event)
             }
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -1030,7 +1076,9 @@ fn hold_while_rebuilding(
 ) -> bool {
     while store.rebuild_running() {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(Msg::Fs(event)) => handle_event(config, shared, watcher, dir_watches, &event),
+            Ok(Msg::Fs(event, _delivery)) => {
+                handle_event(config, shared, watcher, dir_watches, &event)
+            }
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -1196,6 +1244,151 @@ mod tests {
     }
 
     #[test]
+    fn continuous_small_saves_have_a_bounded_cadence() {
+        // allium:ContinuousSaveFreshness
+        for (gap, files) in [(35, 1), (35, 2), (75, 1), (75, 2)] {
+            let start = Instant::now();
+            let mut s = WatchState::default();
+            let mut flushes = 0;
+            for t in 0..2000 {
+                let now = start + ms(t);
+                if t % gap == 0 {
+                    let path = if t / gap % files == 0 { "a.rs" } else { "b.rs" };
+                    s.record(path, now, ms(2000));
+                }
+                if s.is_due(now) {
+                    let age = now.duration_since(s.burst_started.unwrap());
+                    assert!((ms(150)..=ms(200)).contains(&age), "gap={gap} age={age:?}");
+                    let plan = s.begin_flush(now).unwrap();
+                    assert!(matches!(&plan, FlushPlan::Scoped(p) if p.len() == files as usize));
+                    s.finish(&plan, Outcome::Done, now, ms(2000));
+                    assert!(!s.has_work() && !s.is_due(now));
+                    flushes += 1;
+                }
+            }
+            assert!((7..=13).contains(&flushes), "gap={gap} flushes={flushes}");
+        }
+    }
+
+    #[test]
+    fn continuous_cap_excludes_lone_saves_duplicates_and_larger_batches() {
+        // allium:ContinuousSaveFreshness
+        let start = Instant::now();
+        let mut s = WatchState::default();
+        for _ in 0..20 {
+            s.record("a.rs", start, ms(2000));
+        }
+        assert_eq!(s.next_due(), Some(start + ms(300)));
+        s.record("b.rs", start + ms(75), ms(2000));
+        s.record("c.rs", start + ms(150), ms(2000));
+        assert_eq!(s.next_due(), Some(start + ms(2150)));
+        s.require_full_scan(start + ms(160), ms(2000));
+        assert_eq!(s.next_due(), Some(start + ms(2160)));
+    }
+
+    #[test]
+    fn scoped_edit_marks_undelivered_and_full_rescan_work_as_pending() {
+        // allium:ContinuousSaveFreshness
+        let _turn = lock(&WATCHER_TESTS);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = sch_core::Config::for_project(&root);
+        let mut store = sch_store::Store::open(&cfg.db_path).unwrap();
+        std::fs::write(root.join("edit.rs"), "pub fn edit() {}\n").unwrap();
+        crate::indexer::sync_index_force(&cfg, &mut store).unwrap();
+        let (tx, rx) = event_channel(2);
+        let shared = Arc::new(Shared {
+            root: root.clone(),
+            queue: Arc::clone(&tx.flags),
+            debounce: ms(100),
+            state: Mutex::new(WatchState::default()),
+            catch_up: Mutex::new(CatchUp::default()),
+            catch_up_done: Condvar::new(),
+        });
+        settle_catch_up(&shared, true);
+        *lock(&ACTIVE) = Some(shared.clone());
+        let _watch = WatchHandle {
+            tx: tx.clone(),
+            worker: None,
+            root: root.clone(),
+        };
+        let new_body = "pub fn edited() {}\n";
+        std::fs::write(root.join("edit.rs"), new_body).unwrap();
+        tx.notify(Ok(
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("other.rs"))
+        ));
+        let delivery = rx.recv_timeout(ms(10)).unwrap();
+        let edited = "edit.rs".to_string();
+        let post = crate::indexer::sync_edited_file(&cfg, &mut store, &edited).unwrap();
+        assert!(
+            post.stale,
+            "an event is waiting, even though the edited revision is current"
+        );
+        assert_eq!(post.pending_count, 0, "do not invent paths");
+        assert_eq!(
+            store.get_file_rev(&edited).unwrap().unwrap(),
+            sch_core::compute_rev(new_body.as_bytes())
+        );
+        drop(delivery);
+        lock(&shared.state).require_full_scan(Instant::now(), ms(100));
+        assert!(
+            crate::indexer::sync_edited_file(&cfg, &mut store, &edited)
+                .unwrap()
+                .stale
+        );
+        assert!(
+            !crate::indexer::sync_index_force(&cfg, &mut store)
+                .unwrap()
+                .stale
+        );
+    }
+
+    #[test]
+    fn continuous_delivery_is_stale_until_handled_even_after_overflow() {
+        // allium:ContinuousSaveFreshness
+        let _turn = lock(&WATCHER_TESTS);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (tx, rx) = event_channel(1);
+        let shared = Arc::new(Shared {
+            root: root.clone(),
+            queue: Arc::clone(&tx.flags),
+            debounce: ms(100),
+            state: Mutex::new(WatchState::default()),
+            catch_up: Mutex::new(CatchUp::default()),
+            catch_up_done: Condvar::new(),
+        });
+        settle_catch_up(&shared, true);
+        *lock(&ACTIVE) = Some(shared.clone());
+        let _watch = WatchHandle {
+            tx: tx.clone(),
+            worker: None,
+            root: root.clone(),
+        };
+        let stale = || trusted_freshness(&root).unwrap().stale;
+        let edit =
+            || Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("a.rs")));
+        assert!(!stale());
+        tx.notify(Ok(Event::new(EventKind::Access(AccessKind::Any))));
+        assert!(!stale(), "access events must not arm the queue");
+        tx.notify(edit());
+        assert!(stale(), "waiting for the worker");
+        let first = rx.recv_timeout(ms(10)).unwrap();
+        assert!(stale(), "dequeued but not handled yet");
+        tx.notify(edit());
+        drop(first);
+        assert!(stale(), "a newer notification is still queued");
+        for _ in 0..100 {
+            tx.notify(edit());
+        }
+        let overflow = rx.recv_timeout(ms(10)).unwrap();
+        assert!(matches!(&overflow, Msg::Fs(e, _) if e.need_rescan()));
+        assert!(stale(), "rescan is not recorded yet");
+        drop(overflow);
+        assert!(!stale(), "a coalesced delivery must not leak a stale flag");
+    }
+
+    #[test]
     fn continuous_saves_do_not_starve_scoped_or_full_sync() {
         // allium:WatcherPressure
         let start = Instant::now();
@@ -1231,6 +1424,35 @@ mod tests {
         }
         assert!(state.has_work());
         assert!(state.degraded().is_none());
+    }
+
+    #[test]
+    fn continuous_small_saves_recheck_a_peer_lock_before_a_full_quiet_period() {
+        // allium:ContinuousSaveFreshness
+        let mut s = WatchState::default();
+        let start = Instant::now();
+        s.record("a.rs", start, ms(2000));
+        s.record("a.rs", start + ms(75), ms(2000));
+        let plan = s.begin_flush(start + ms(170)).unwrap();
+        s.finish(&plan, Outcome::Locked, start + ms(180), ms(2000));
+        let first = s.next_due().unwrap();
+        assert!((start + ms(205)..=start + ms(240)).contains(&first));
+        s.record("a.rs", start + ms(195), ms(2000));
+        assert_eq!(
+            s.next_due(),
+            Some(first),
+            "do not spend the backoff on a new event"
+        );
+        let retry = s.begin_flush(first).unwrap();
+        s.finish(&retry, Outcome::Locked, first, ms(2000));
+        let second = s.next_due().unwrap();
+        assert_eq!(second - first, (first - (start + ms(180))) * 2);
+        let retry = s.begin_flush(second).unwrap();
+        s.finish(&retry, Outcome::Locked, second, ms(2000));
+        assert!(
+            s.next_due().unwrap() >= second + ms(1000),
+            "long running peers still back off"
+        );
     }
 
     #[test]
@@ -1353,7 +1575,7 @@ mod tests {
         let edit = || Ok(Event::new(EventKind::Modify(ModifyKind::Any)));
         tx.notify(edit());
         tx.notify(edit());
-        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Fs(e)) if e.need_rescan()));
+        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Fs(e, _)) if e.need_rescan()));
         assert!(matches!(
             rx.recv_timeout(ms(1)),
             Err(RecvTimeoutError::Timeout)
@@ -1409,6 +1631,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let shared = Shared {
             root,
+            queue: Arc::default(),
             debounce: ms(100),
             state: Mutex::new(WatchState::default()),
             catch_up: Mutex::new(CatchUp::default()),
@@ -1722,7 +1945,7 @@ mod tests {
     fn coverage_backend_errors_are_rescans_for_both_receiver_loops() {
         let (tx, rx) = event_channel(1);
         tx.notify(Err(notify::Error::generic("dropped directory events")));
-        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Fs(e)) if e.need_rescan()));
+        assert!(matches!(rx.recv_timeout(ms(10)), Ok(Msg::Fs(e, _)) if e.need_rescan()));
     }
 
     #[test]

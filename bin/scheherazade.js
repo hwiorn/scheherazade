@@ -105,15 +105,17 @@ function fetchBuffer(urlStr, redirectsLeft = MAX_REDIRECTS) {
 }
 
 function parseExpectedSha256(sumsText, assetName) {
+  let digest = null;
   for (const line of sumsText.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const parts = trimmed.split(/\s+/);
     if (parts.length >= 2 && parts[1].replace(/^\*/, "") === assetName) {
-      return parts[0].toLowerCase();
+      if (digest || parts.length !== 2 || !/^[a-f0-9]{64}$/i.test(parts[0])) return null;
+      digest = parts[0].toLowerCase();
     }
   }
-  return null;
+  return digest;
 }
 
 function isExecutable(filePath) {

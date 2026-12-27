@@ -13,6 +13,7 @@ mod maintenance;
 use maintenance::Bookkeeping;
 pub use maintenance::MaintenanceStatus;
 mod plain_refs;
+mod reuse;
 mod routes;
 mod sibling;
 mod symbol_scan;
@@ -680,14 +681,29 @@ impl Store {
         doc_items: &[DocFileBatchItem],
         policy: &str,
     ) -> Result<()> {
+        self.commit_index_batch(code_items, doc_items, policy, false)
+            .map(|_| ())
+    }
+
+    /// Commit extracted input, returning whether graph rows need resolution.
+    /// Callers recovering from a partial sync must disable graph reuse.
+    pub fn commit_index_batch(
+        &mut self,
+        code_items: &[CodeFileBatchItem],
+        doc_items: &[DocFileBatchItem],
+        policy: &str,
+        allow_reuse: bool,
+    ) -> Result<bool> {
         if code_items.is_empty() && doc_items.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let now = Self::now_unix();
         retry_busy(|| {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let can_reuse = allow_reuse && !code_items.is_empty() && reuse::healthy(&tx)?;
+            let mut graph_changed = false;
             {
                 let mut upsert_file = tx.prepare_cached(
                     "INSERT INTO files (path, kind, lang, size, mtime_ns, ctime_ns, inode, blake3, rev, indexed_at, extraction_policy)
@@ -713,6 +729,7 @@ impl Store {
                 )?;
 
                 for item in code_items {
+                    let preserved = can_reuse && reuse::preserve_graph(&tx, item, policy)?;
                     upsert_file.execute(params![
                         item.rel_path,
                         "code",
@@ -726,6 +743,10 @@ impl Store {
                         now,
                         policy
                     ])?;
+                    if preserved {
+                        continue;
+                    }
+                    graph_changed = true;
                     let file_id: i64 =
                         select_fid.query_row(params![item.rel_path], |r| r.get(0))?;
                     del_sym.execute(params![file_id])?;
@@ -778,7 +799,7 @@ impl Store {
                     docs::replace_file_sections(&tx, file_id, &item.sections)?;
                 }
             }
-            if !code_items.is_empty() {
+            if graph_changed {
                 tx.execute(
                     "INSERT INTO sch_meta (key, value) VALUES ('graph_dirty', '1')
                      ON CONFLICT(key) DO UPDATE SET value = '1'",
@@ -786,7 +807,7 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(graph_changed)
         })
     }
 
