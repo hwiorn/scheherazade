@@ -40,14 +40,14 @@ pub fn parse_cpu_max(raw: &str) -> Option<f64> {
     let mut parts = raw.split_whitespace();
     let quota: u64 = parts.next()?.parse().ok()?;
     let period: u64 = parts.next()?.parse().ok()?;
-    (period > 0 && quota > 0).then(|| quota as f64 / period as f64)
+    (period > 0 && quota > 0).then_some(quota as f64 / period as f64)
 }
 
 /// `cpu.cfs_quota_us` / `cpu.cfs_period_us` (cgroup v1); a quota of `-1` means unlimited.
 pub fn parse_cpu_quota_v1(quota: &str, period: &str) -> Option<f64> {
     let quota: i64 = quota.trim().parse().ok()?;
     let period: i64 = period.trim().parse().ok()?;
-    (quota > 0 && period > 0).then(|| quota as f64 / period as f64)
+    (quota > 0 && period > 0).then_some(quota as f64 / period as f64)
 }
 
 /// A cgroup byte value; `max` and garbage are "no value".
