@@ -1,6 +1,6 @@
 {
   "name": "scheherazade",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "High-speed local semantic code graph, document search, and MCP server written in pure Rust",
   "license": "MIT",
   "repository": {

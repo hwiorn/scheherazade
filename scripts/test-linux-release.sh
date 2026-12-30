@@ -9,7 +9,13 @@ test "$("$binary" --version)" = "scheherazade ${version#v}"
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
 export HOME="$fixture"
-echo 'pub fn release_smoke() {}' > "$fixture/lib.rs"
-"$binary" --project "$fixture" index --json > "$fixture/result.json"
+if "$binary" --project "$HOME" index --json > /dev/null 2>&1; then
+  echo 'unexpectedly indexed the home directory' >&2
+  exit 1
+fi
+test ! -e "$HOME/.scheherazade"
+mkdir "$fixture/project"
+echo 'pub fn release_smoke() {}' > "$fixture/project/lib.rs"
+"$binary" --project "$fixture/project" index --json > "$fixture/result.json"
 grep -Eq '"symbols":[[:space:]]*1([,}[:space:]]|$)' "$fixture/result.json"
 echo "Verified Scheherazade $version on $(uname -m) with $(getconf GNU_LIBC_VERSION)"
