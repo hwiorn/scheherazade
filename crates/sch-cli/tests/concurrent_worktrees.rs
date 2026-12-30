@@ -39,8 +39,10 @@ fn relative_worktrees_do_not_share_socket_identity() {
 #[test]
 fn index_lock_is_shared_across_tmpdirs_but_not_worktrees() {
     // allium:WorktreeIsolation
-    let left = tempfile::tempdir().unwrap();
-    let right = tempfile::tempdir().unwrap();
+    // These are normal project roots, not private dot-directories. The child
+    // processes have a different temporary directory than the test runner.
+    let left = tempfile::Builder::new().prefix("left-").tempdir().unwrap();
+    let right = tempfile::Builder::new().prefix("right-").tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let cfg = Config::for_project(left.path());
     let guard = try_acquire_named_lock("sync", &cfg.db_path)

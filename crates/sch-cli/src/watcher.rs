@@ -780,7 +780,20 @@ fn start(config: &Config, options: WatchOptions) -> Result<WatchHandle> {
     let root = config.project_root.clone();
     let (tx, rx) = event_channel(EVENT_QUEUE_CAPACITY);
     let event_tx = tx.clone();
-    let watcher: RecommendedWatcher = notify::recommended_watcher(move |res| event_tx.notify(res))?;
+    // SQLite writes happen during catch-up. Discard our own events before
+    // counting deliveries, or the first query can report phantom pending edits.
+    let state_dir = root.join(".scheherazade");
+    let watcher: RecommendedWatcher =
+        notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = &res
+                && !event.need_rescan()
+                && !event.paths.is_empty()
+                && event.paths.iter().all(|path| path.starts_with(&state_dir))
+            {
+                return;
+            }
+            event_tx.notify(res);
+        })?;
 
     let shared = Arc::new(Shared {
         root: root.clone(),

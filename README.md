@@ -21,6 +21,12 @@
 
 ---
 
+## Index safety
+
+Without `--project`, index-backed commands (including `mcp`) look upward for the nearest repository or build manifest. No marker means no database or watcher. For a standalone document collection use `scheherazade --project /path/to/docs index`. Home, its ancestors and filesystem roots are never accepted. Hidden directories and their descendants (including `.config`, `.cache` and `.worktrees`) require both `--project PATH` and `--allow-private-root`, except for direct temporary directory names outside home. Do not add this override to global MCP settings. To block specific roots and their descendants even with this flag, set `SCHEHERAZADE_EXCLUDE_ROOTS` to absolute paths separated by `:` (`;` on Windows).
+
+Two full scans can run at once per user cache. For isolated profiles set `SCHEHERAZADE_LOCK_DIR` to the same absolute, user-owned directory. After two seconds of contention, scans return the existing busy/stale response; retry later. A scan stops before parsing or pruning if eligible input exceeds 50,000 files or 512 MiB. Narrow the root, add `.scheherazadeignore` rules or set `SCHEHERAZADE_MAX_FILES` and `SCHEHERAZADE_MAX_BYTES` for a trusted project. Restart existing MCP processes after upgrading.
+
 ## Highlights
 
 - **One-call code navigation (`explore`)**: Returns definitions, callers, callees, auto-detected call flows, indirect test hops (up to 3 callers), blast radius, and dynamic/polymorphic boundary hints inside a strict character budget.

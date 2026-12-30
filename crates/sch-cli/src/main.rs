@@ -1,3 +1,4 @@
+mod admission;
 mod census;
 mod coverage_cmd;
 #[cfg(test)]
@@ -44,9 +45,13 @@ use std::sync::Arc;
     about = "Scheherazade: code navigation, document search and MCP for any editor"
 )]
 struct Cli {
-    /// Project root directory (defaults to current working directory)
+    /// Explicit project root (otherwise discover the nearest project marker)
     #[arg(long, global = true)]
     project: Option<PathBuf>,
+
+    /// Explicitly opt into indexing a private directory or temporary worktree
+    #[arg(long, global = true, requires = "project")]
+    allow_private_root: bool,
 
     /// Output JSON (for CLI-JSON parity with MCP tools)
     #[arg(long, global = true)]
@@ -275,9 +280,28 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let project_root = cli
-        .project
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let explicit = cli.project.is_some();
+    let mut project_root = match cli.project {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    if !matches!(
+        cli.command,
+        Commands::Hint
+            | Commands::SlimLog { .. }
+            | Commands::Mason { .. }
+            | Commands::Treesit { .. }
+            | Commands::Workspace { .. }
+            | Commands::LspGateway {
+                no_index_on_save: true,
+                ..
+            }
+            | Commands::Query {
+                kind: QueryKind::SocketPath
+            }
+    ) {
+        project_root = admission::resolve(&project_root, explicit, cli.allow_private_root)?;
+    }
     let mut config = Config::for_project(&project_root);
     config.emacs_enabled =
         cli.emacs && !std::env::var("SCHEHERAZADE_NO_EMACS").is_ok_and(|v| v == "1");

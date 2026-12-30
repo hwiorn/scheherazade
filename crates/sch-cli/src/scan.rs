@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 const NOISE_NAMES: &[&str] = &[
     ".git",
     ".scheherazade",
-    ".omnia",
     ".worktrees",
     "target",
     "node_modules",

@@ -23,7 +23,6 @@ pub(crate) struct Walked {
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
     ".scheherazade",
-    ".omnia",
     ".worktrees",
     "target",
     "node_modules",

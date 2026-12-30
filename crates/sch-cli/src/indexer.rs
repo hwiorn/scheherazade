@@ -716,6 +716,15 @@ fn run_sync_locked(
     } else {
         scope
     };
+    let _slot = if scope.is_none() {
+        let Some(slot) = crate::admission::scan_slot()? else {
+            return Ok(sync_busy());
+        };
+        Some(slot)
+    } else {
+        None
+    };
+    let mut budget = crate::admission::Budget::new()?;
     let existing = records_for_sync(store, scope)?;
     #[cfg(test)]
     test_hooks::RECORDS_LOADED.set(existing.len());
@@ -785,6 +794,7 @@ fn run_sync_locked(
             }
             continue;
         }
+        budget.charge(st.size)?;
         live_paths.insert(rel_str.clone());
 
         if !force_backfill

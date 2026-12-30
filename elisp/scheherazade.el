@@ -1,7 +1,7 @@
 ;;; scheherazade.el --- Bidirectional Emacs bridge for Scheherazade MCP -*- lexical-binding: t; -*-
 
 ;; Author: Tim Lee <hwiorn@gmail.com>
-;; Version: 0.9.0
+;; Version: 0.10.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, lsp, mcp, ediff, magit, xref
 
@@ -77,7 +77,7 @@
   :group 'scheherazade)
 
 ;;;###autoload
-(defconst scheherazade-required-version "0.9.0"
+(defconst scheherazade-required-version "0.10.0"
   "Minimum `scheherazade' CLI version required by this Elisp package.")
 
 (defvar scheherazade--verified-bin-stamp nil
